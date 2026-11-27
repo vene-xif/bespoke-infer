@@ -1292,3 +1292,75 @@
   kernel change) and `engine/LOG.md`; kernel-kb carries the profiled table, the index/deadend lines and the
   manifest entry. The fresh-vs-fork near-tie ulp sensitivity that L-019a tagged "tracked as L-019b" is a
   different, still-open plain-engine finding and stays tracked under L-019a.
+
+## L-020a · KVarN 8-bit + fixed-width decode fast paths, 131k prefill key-split, DSpark per-round seal (Stage 20a) - default stays balanced
+
+- **Date:** 2026-11-27/28
+- **Change (formats):** `kvarn8` (fmt 18) - the KVarN tile with 8-bit codes, same 17,408 B/tile as `q8_0` (a
+  pure quality arm, not a capacity one); `kvn_fmt` / `pool_plane_bytes` / `fmt_name` / `parse_fmt` / audit
+  extended to `12..18`, `fmt_name` now emits exact `kvarn2..8`. Decode fast paths in `kv.glsl`: N==4 reads the
+  32-code row as one dword (`kvn_codes8` single load, zero bit-offset math), N==8 reads codes as one aligned
+  `uvec2` and unpacks 8 bytes straight out of the returned register (`q[8]`-restructured `kvn_unpack8`);
+  N in {5,6,7} keeps the generic path. `kvarn_seal` needed no change (generic 64-code/thread packer,
+  `mask = (1u << N) - 1` covers N = 8).
+- **Change (prefill, `attn_pf`):** KVarN dense prefill at `--chunk 512` wedged the GPU (amdgpu compute ring
+  timeout, "logical device has been lost", ~297 s in) - one kernel scanning all 131k keys. Fix: KVarN visits
+  split the key range across `grid.z` over the tick's `(ck, nch)` chunk space (each dispatch scans its `ck`
+  keys and writes its own partial slot; windows that miss a row write empty `m = -1e30` partials), folded by
+  `attn_merge` on the existing chunked path; block formats keep the byte-identical single dispatch. The CB
+  replay key gained the chunk-count bucket (grid.z is baked into recordings; attn3 gets its grid from tick
+  indirect args and needs none). Same edit stages the per-128-tile KVarN axes (`Ak`/`Bk`/`Cv`) into LDS once
+  per tile - attn3's L-018 trick, double-slot for 16-key blocks straddling a tile boundary (kernel-kb
+  `records/2026-11-27_attn-pf-kvarn-prefill-key-split_attempt01.md`).
+- **Change (DSpark + KVarN):** per-round sealing of the accepted verify prefix (`spec_after_round -> seal_upto`):
+  pool keys stay inside `tail_cap` behind `pass_end`, so rejected (ghost) rows never enter the tail-read range
+  `[sealed, base)` - the ghost poisoning L-007 measured (checkpoint park/state rollback already restores
+  `sealed` + tail bit-exactly; `bench-depth` pre-seals the KVarN `sealed` BAR block, synthetic prefill-free
+  runs otherwise bail in `seal_after`). The seal machinery ships, but **`spec_attach` still refuses KVarN
+  pools**: lifting the refusal did not survive the gate battery (below). The guard message points at this entry;
+  serve logs `--draft ignored on a KVarN KV pool` at boot and serves non-speculative.
+- **KVarN seal round-trip (selftest, GPU seal -> host model vs bf16 truth):** kvarn8 39.4 dB (col) / 39.0 dB
+  (row) vs block q8_0 36.2 dB - above the block format, gate is block − 3 dB.
+- **KL vs same-engine bf16 reference (`ref/{short,long}.tokens`, top-1):**
+  | corpus | kvarn8 | q8_0 (L-018 table) |
+  | --- | ---: | ---: |
+  | short (181 pos) | 0.004608 (99.45 %) | 0.005051 (98.34 %) |
+  | long (3,462 pos) | 0.004797 (96.88 %) | 0.004024 (97.23 %) |
+  Same top-1 or better short-range, slightly behind long (the 8-bit tile pays the per-tile affine cost with no
+  byte saving; expected - `q8_0` remains the format at that budget).
+- **Dense decode (RX 6900 XT, `CHERRY_KV=<fmt>;swa=q8_0` `CHERRY_RESERVE_MIB=768`, no drafter, 12 steps;
+  ms/step 32k / 131k, KV pages at 131k):**
+  | recipe | 32k | 131k | pages |
+  | --- | ---: | ---: | ---: |
+  | q8_0 | 14.8 | 19.9 | 892 |
+  | balanced | 14.5 | 17.8 | 1,310 |
+  | kvarn4 | 14.3 | **17.2** | 1,748 |
+  | kvarn6 | 15.2 | 19.1 | 1,210 |
+  | kvarn8 | 15.5 | 20.5 | 925 |
+  The N==4 fast path moves kvarn4 19.07 -> 17.2 ms/step at 131k (−9.8 %, best of every recipe at depth, now
+  beating balanced); 32k 14.61 -> 14.3. kvarn6 reproduces L-018 (generic path untouched); kvarn8 pays the
+  extra code bits (~q8_0 class) with a slight unpacking overhead.
+- **131k prefill (`--chunk 512`, the chunk L-018 had to drop to 256; `forward g2/deep{32768,131072}.tokens
+  --last-only`, wall):** kvarn6 58.7 s / **348.6 s**, kvarn4 57.2 s / **311.0 s** - the chunk-512 wedge is
+  gone, no device losses across the whole stage.
+- **Gate battery (guard binary; balanced = `CHERRY_KV` unset, mixed = the 8-slot
+  `q6_0/kvarn5/kvarn4` recipe):** selftest 0 FAIL. balanced: spec-check `ref/long.tokens` widths 0,1,3,7
+  0 mismatches max |dlogit| 0.00e0 PASS; spec-mt `g2/deep131072.tokens` PASS (bit-identical, worst ratio
+  0.83); state-check 8/8, park-check 12/12 bit-identical. kvarn6 and mixed: state-check 8/8, park-check
+  12/12, and spec-check/spec-mt refuse cleanly at attach (the guard). serve with a KVarN `--kv` and
+  `--draft`: boots with `--draft ignored on a KVarN KV pool`, serves chat normally.
+- **Open issue (KVarN verify-vs-plain logit drift - why the refusal stands):** with the refusal lifted,
+  `full=kvarn6;swa=q8_0` spec-check stays greedy-stream clean (0 token mismatches, widths 0-7, both
+  corpora) but the verify row's logits drift from the plain decode row by max |dlogit| 0.28, and spec-mt
+  flips tight-gap positions on resumed turns (A2 13, B2 44 of 64). Bisection pinned the mechanism to the
+  `spec=2` visit alone: per-step dumps prove the committed tail-ring bytes, pool pages and sealed
+  frontiers bit-identical between the two streams (diffs only in stale slots >= len); `multi-check`
+  proves the KVarN attention reads batch-invariant (0.000e0); turning the per-round seal, the drafter
+  inject path, or the CB replay cache off changes nothing. Full evidence chain and the next probes
+  (a verify-shaped attn3 fixture gate first) in kernel-kb
+  `records/2026-11-28_spec-kvarn-verify-drift_attempt01.md`.
+- **Verdict: ADOPTED (formats + prefill), speculation+KVarN REJECTED (guard).** kvarn8, the N==4/N==8
+  fast paths (kvarn4 becomes the fastest recipe at 131k), the 131k `--chunk 512` key split and the
+  per-round seal machinery land. DSpark on KVarN stays refused exactly as in L-007, now with the seal
+  mechanism in place and the drift precisely fenced for a follow-up stage. Default stays balanced
+  (speculation + balanced unchanged, spec-mt PASS).

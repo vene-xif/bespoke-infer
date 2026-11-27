@@ -230,25 +230,25 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
         }
     }
     // L-006: the speculative buckets (committed passes with side passes, every draft width, every verify shape)
-    if e.has_draft() && spec_w > 0 && e.topk {
+    if e.has_draft() && spec_w > 0 && e.kvarn_pool() {
+        eprintln!("[serve] --draft ignored on a KVarN KV pool (engine LOG L-020a: verify-vs-plain drift); serving without speculation");
+    }
+    if e.has_draft() && spec_w > 0 && e.topk && !e.kvarn_pool() {
         let w = spec_w.min(7);
         let res = kv.seq(seqs[0]).res.unwrap();
-        if !e.spec_attach(res, 0, w, 0, None) {
-            eprintln!("KV config carries KVarN slots: speculation unsupported there (LOG L-007), decoding plain");
-        } else {
-            for &n in &[1usize, 2, 4, 8] {
-                e.run_cands_spec(&mk(0, 0, n, n), 1)?;
-            }
-            for wi in 1..=w {
-                // dummy round: garbage drafts are fine (the recorded passes are shape-only)
-                let drafts = vec![7u32; wi];
-                let mut rows = vec![(res, 0u32, 1000u32)];
-                rows.extend((0..wi).map(|j| (res, (1 + j) as u32, drafts[j])));
-                let outs: Vec<usize> = (0..wi + 1).collect();
-                e.run_cands_spec(&Batch { rows, outs, img_rows: vec![] }, 2)?;
-            }
-            e.spec_off()?;
+        e.spec_attach(res, 0, w, 0, None)?;
+        for &n in &[1usize, 2, 4, 8] {
+            e.run_cands_spec(&mk(0, 0, n, n), 1)?;
         }
+        for wi in 1..=w {
+            // dummy round: garbage drafts are fine (the recorded passes are shape-only)
+            let drafts = vec![7u32; wi];
+            let mut rows = vec![(res, 0u32, 1000u32)];
+            rows.extend((0..wi).map(|j| (res, (1 + j) as u32, drafts[j])));
+            let outs: Vec<usize> = (0..wi + 1).collect();
+            e.run_cands_spec(&Batch { rows, outs, img_rows: vec![] }, 2)?;
+        }
+        e.spec_off()?;
     }
     for s in seqs {
         kv.drop_seq(s);
@@ -333,26 +333,31 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                 let fresh = reused == 0 && kv.seq(a.seq).tokens.is_empty();
                 // hot: the drafter still holds `seq`'s state exactly at the reuse depth
                 if !fresh && e.borrow().drafter_state() == Some((seq, reused)) {
-                    if e.borrow_mut().spec_attach(res, reused, o.spec_w, 0, Some(seq)) {
-                        active[0].spec = true;
-                        eprintln!("[serve] speculation resumed hot at {reused} tokens (sequence {seq})");
+                    match e.borrow_mut().spec_attach(res, reused, o.spec_w, 0, Some(seq)) {
+                        Ok(()) => {
+                            active[0].spec = true;
+                            eprintln!("[serve] speculation resumed hot at {reused} tokens (sequence {seq})");
+                        }
+                        Err(err) => eprintln!("[serve] speculation disabled: {err:#}"),
                     }
                 } else if let Some(snap) = kv.dsnap_at(seq, reused) {
                     // keep the `e.borrow()` temp out of the block below (match scrutinees live to its end)
                     let r = e.borrow().drafter_restore(&snap);
                     match r {
                         Ok(()) => {
-                            if e.borrow_mut().spec_attach(res, reused, o.spec_w, 0, Some(seq)) {
-                                active[0].spec = true;
-                                eprintln!("[serve] speculation restored from the {reused}-token drafter snapshot (sequence {seq})");
+                            match e.borrow_mut().spec_attach(res, reused, o.spec_w, 0, Some(seq)) {
+                                Ok(()) => {
+                                    active[0].spec = true;
+                                    eprintln!("[serve] speculation restored from the {reused}-token drafter snapshot (sequence {seq})");
+                                }
+                                Err(err) => eprintln!("[serve] speculation disabled: {err:#}"),
                             }
                         }
                         Err(err) => eprintln!("[serve] drafter snapshot restore failed: {err:#}"),
                     }
-                } else if fresh {
-                    if e.borrow_mut().spec_attach(res, 0, o.spec_w, 0, Some(seq)) {
-                        active[0].spec = true;
-                    }
+                } else if fresh && !e.borrow().kvarn_pool() {
+                    e.borrow_mut().spec_attach(res, 0, o.spec_w, 0, Some(seq))?;
+                    active[0].spec = true;
                 }
             }
         }
@@ -697,6 +702,10 @@ fn cands_ok(a: &Active) -> bool {
 fn sample_next_cands(a: &mut Active, cands: &[(u32, f32)]) -> Result<Option<u32>> {
     let job = &a.job;
     let pos = (job.prompt.len() + a.generated.len()) as u64;
+    if std::env::var("CHERRY_DBG_TOP2").is_ok() {
+        let g = if cands.len() > 1 { cands[0].1 - cands[1].1 } else { f32::NAN };
+        eprintln!("top2: pos {pos} tok {} gap {g:.6} cand2 {}", cands[0].0, cands.get(1).map_or(0, |c| c.0));
+    }
     let tok = if job.params.temperature <= 0.0 {
         cands[0].0
     } else {
@@ -790,6 +799,12 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
             final_tok = bespoke_serve::sampler::draw(&p, bespoke_serve::sampler::uniform(a.job.params.seed, gp));
         }
     }
+    if std::env::var("CHERRY_DBG_TOP2").is_ok() {
+        for j in 0..=accepted {
+            let g = if cands[j].len() > 1 { cands[j][0].1 - cands[j][1].1 } else { f32::NAN };
+            eprintln!("top2: pos {} tok {} gap {g:.6} cand2 {}", pos0 + 1 + j, cands[j][0].0, cands.get(j).and_then(|c| c.get(1)).map_or(0, |c| c.0));
+        }
+    }
     // emit the accepted drafts, then the replacement / bonus (same stop / disconnect / max_tokens semantics
     // as `sample_next_cands`); `k` counts the accepted drafts actually emitted (feeds into the sequence tokens)
     let mut k = 0usize;
@@ -823,7 +838,7 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
         s.tokens.push(anchor);
         s.tokens.extend_from_slice(&drafts[..k]);
     }
-    e.spec_after_round(w + 1, k);
+    e.spec_after_round(w + 1, k)?;
     a.draft_n += w;
     a.draft_acc += accepted;
     if cont {
@@ -891,6 +906,15 @@ fn finish_done(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>) {
             st.draft_n,
             st.draft_accepted
         );
+        // L-020a debug: KVarN seal frontier per resident slot after each job
+        if std::env::var("CHERRY_KV_DEBUG").is_ok() {
+            if let Some(r) = kv.seq(a.seq).res {
+                let sv = e.card.sealed.read::<u32>(r * 8, 8);
+                eprintln!("kvn: seq {} len {} res {r} sealed {:?}", a.seq, kv.seq(a.seq).tokens.len(), sv);
+            } else {
+                eprintln!("kvn: seq {} len {} not resident", a.seq, kv.seq(a.seq).tokens.len());
+            }
+        }
         *a.job.stats.lock().unwrap() = Some(st.clone());
         bespoke_serve::contract::record(&st, a.job.out.is_closed());
         let s = kv.seq_mut(a.seq);

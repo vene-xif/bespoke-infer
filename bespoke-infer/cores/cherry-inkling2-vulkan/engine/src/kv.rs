@@ -294,6 +294,9 @@ impl Kv {
     /// Release the pages beyond position `len` and truncate the token list. A shared page that will receive new
     /// positions (the partial last page) is replaced by a private copy.
     pub fn truncate(&mut self, e: &Engine, i: usize, len: usize) -> Result<()> {
+        if std::env::var("CHERRY_KV_DEBUG").is_ok() {
+            eprintln!("kv: truncate seq {i} -> {len} (was {}, res {:?})", self.seqs[i].as_ref().unwrap().tokens.len(), self.seqs[i].as_ref().unwrap().res);
+        }
         let mut freed_dsnap = 0usize;
         let s = self.seqs[i].as_mut().unwrap();
         s.tokens.truncate(len);
@@ -545,6 +548,10 @@ impl Kv {
     /// (`Engine::reset_res`), which keeps this whole path `&Engine`-clean for the L-011 park flows.
     pub fn rollback(&mut self, e: &Engine, i: usize, pos: usize) -> Result<usize> {
         let r = self.seq(i).res.expect("rollback of a non-resident sequence");
+        if std::env::var("CHERRY_KV_DEBUG").is_ok() {
+            let ck = self.seq(i).ckpts.iter().filter(|c| c.pos <= pos).max_by_key(|c| c.pos).map(|c| c.pos);
+            eprintln!("kv: rollback seq {i} res {r} pos {pos} len {} ckpt {ck:?}", self.seq(i).tokens.len());
+        }
         let best = self.seq(i).ckpts.iter().filter(|c| c.pos <= pos).max_by_key(|c| c.pos).map(|c| (c.pos, c.slot));
         match best {
             Some((p, slot)) if p > 0 => {
@@ -565,6 +572,9 @@ impl Kv {
     /// conv are restored from its `dstate` host slot (L-011 C3, one `copy_state`); a fresh sequence starts with
     /// zero conv history.
     pub fn attach(&mut self, e: &Engine, i: usize, r: usize) -> Result<()> {
+        if std::env::var("CHERRY_KV_DEBUG").is_ok() {
+            eprintln!("kv: attach seq {i} len {} -> res {r} (dstate {:?})", self.seq(i).tokens.len(), self.seq(i).dstate);
+        }
         ensure!(self.res_owner[r].is_none() && self.seq(i).res.is_none() && self.seq(i).parked.is_none());
         let d = self.seq(i).dstate;
         self.res_owner[r] = Some(i);
@@ -597,6 +607,9 @@ impl Kv {
             Some(r) => r,
             None => return Ok(true),
         };
+        if std::env::var("CHERRY_KV_DEBUG").is_ok() {
+            eprintln!("kv: detach seq {i} res {r} len {}", self.seq(i).tokens.len());
+        }
         let pos = self.seq(i).tokens.len();
         let ck = self.seq(i).ckpts.iter().find(|c| c.pos == pos).map(|c| c.slot);
         let slot = match ck.or_else(|| {

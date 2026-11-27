@@ -5,6 +5,12 @@
 // once per row (KB keys per step), and every query runs an online softmax over the keys its row may see (lo..pos, sliding window
 // included). Rows of different sequences in one tile are handled in turn (one segment of same-sequence rows at a
 // time). Output: attn2's partial format; the whole range goes to chunk 0, chunks 1.. of the row are written empty.
+// KVarN slots (L-020a) instead run SPLIT over the key range: the engine dispatches grid.z = nch workgroups,
+// z owns the key window [klo + z*ck, klo + (z+1)*ck) of the tick's (ck, nch) chunking and writes ONLY partial
+// chunk z of its rows (a real partial, or the empty m = -1e30 / l = 0 / acc = 0 partial when the window misses
+// the row's range). This bounds one kernel's key scan - the unsplit 131k / chunk-512 attn_pf exceeded the
+// amdgpu compute TDR even with LDS-staged axes - and the split partials fold in attn_merge exactly like the
+// chunked attn3 decode. Block formats dispatch grid.z = 1 and keep the single-chunk path byte-identical.
 #include "kv.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
@@ -21,6 +27,14 @@ shared vec4 Vs[KB][36];
 uint sidx(uint v4) { return (v4 >> 3) * 9u + (v4 & 7u); }
 shared float Tb[3u * RT][KB + 1u];   // relative bias of (query, key) for the staged block
 shared uint seg_end;
+// L-020a: KVarN per-128-token-tile axes staged in LDS (attn3's L-018 trick for the prefill kernel - without
+// it the per-item axis fetches blew the 10 s amdgpu TDR at 131k / chunk 512). Half h: 0 = the tile of key
+// kb, 1 = the tile of key kb + KB - 1 (a KB block spans at most two tiles). AKS / BKS = Ak / Bk of the K
+// tile, CVS = Cv of the V tile (channel c of the staged tile). Restaged only when the kb window moves to
+// a new tile (staged = the kb >> 7 of the last staging).
+shared float AKS[2][128];
+shared float BKS[2][128];
+shared float CVS[2][128];
 
 // the bf16 tail row address of (res, kv, kvh, key) of this visit's tail slot
 uint64_t tail_row(uint res, uint kv, uint kvh, uint key) {
@@ -34,6 +48,9 @@ void main() {
     if (r_lo >= n) return;
     uint r_hi = min(n, r_lo + RT);
     uint ck = U32(p.tick).v[4u + 2u * p.which], nch = U32(p.tick).v[5u + 2u * p.which];
+    // KVarN split (L-020a): z = this dispatch's chunk index; the key scan is bounded to ck keys
+    bool ksplit = kvn_fmt(KQ);
+    uint z = gl_WorkGroupID.z;
     uint t = gl_LocalInvocationID.x;
     uint qi = t >> 2, sl = t & 3u;              // query index (row i = qi / 3, head j = qi % 3), dim slice
     uint ri = qi / 3u, hj = qi % 3u;
@@ -71,8 +88,33 @@ void main() {
         for (uint e = 0u; e < 4u; ++e) rq[e] = live ? V4(p.r + uint64_t(r) * 384u * 4u).v[(g * 3u + hj) * 4u + e] : vec4(0.0);
         float snk = live ? F32(p.sink).v[r * 24u + g * 3u + hj] : 0.0;
         Cache cc = Cache(p.base, p.page_bytes, p.slot_off, p.kind, p.slot, p.nsw, p.ring);
-        for (uint kb = klo; kb < khi; kb += KB) {
+        uint staged = 0xFFFFFFFFu; // tile index (kb >> 7) of the last KVarN axis staging (per segment)
+        // L-020a split: this dispatch's key window = chunk z (identity when not split)
+        uint kb_lo = ksplit ? min(khi, klo + z * ck) : klo;
+        uint kb_hi = ksplit ? min(khi, klo + (z + 1u) * ck) : khi;
+        for (uint kb = kb_lo; kb < kb_hi; kb += KB) {
             barrier();
+            // L-020a: KVarN tile-axis staging (attn3's L-018 trick): half h = t >> 7 loads the tile of key
+            // kb (h = 0) / of key kb + KB - 1 (h = 1). Restaged when the window enters a new tile on either
+            // end; the consumer picks the slot by the key's tile, so a block straddling a tile boundary
+            // needs both. tk >= sealed skips: no pool key of this block lives in that tile.
+            if (ksplit && (staged != kb >> 7u || (kb + KB - 1u) >> 7u != staged)) {
+                uint h = t >> 7u, c = t & 127u;
+                uint tk = (h == 0u ? kb >> 7u : (kb + KB - 1u) >> 7u) * 128u;
+                if (tk < sealed) {
+                    if (kvn_fmt(KQ)) {
+                        uint64_t cb = kvn_tile(cc, pt, 0u, tk, g) + 2048ul * kv_nbits(KQ);
+                        AKS[h][c] = F32(cb + c * 4ul).v[0];
+                        BKS[h][c] = f16_at(cb + 512ul + c * 2ul);
+                    }
+                    if (kvn_fmt(VQ)) {
+                        uint64_t cb = kvn_tile(cc, pt, 1u, tk, g) + 2048ul * kv_nbits(VQ);
+                        CVS[h][c] = F32(cb + c * 4ul).v[0];
+                    }
+                }
+                staged = kb >> 7u;
+                barrier();
+            }
             // stage K and V of keys kb..kb+KB-1: KB keys x 16 slices of 8 dims x (K, V), KB / 8 per thread
             for (uint s = 0u; s < KB / 8u; ++s) {
                 uint idx = t + 256u * s;
@@ -82,7 +124,27 @@ void main() {
                 for (uint e = 0u; e < 8u; ++e) v[e] = 0.0;
                 if (kpos < khi) {
                     if (kpos < sealed && kvn_fmt(kv_fmt_b(kv))) {
-                        kvn_row8(kv_fmt_b(kv), kvn_tile(cc, pt, kv, kpos, g), kpos & 127u, l8, kv == 0u, v);
+                        // L-020a: per-channel axes from the LDS-staged tile (zero global axis traffic in the
+                        // l loop); the row scalar (Ck / Av / Bv) and the codes are the per-item loads
+                        uint64_t tl = kvn_tile(cc, pt, kv, kpos, g);
+                        uint h = (kpos >> 7u) == (kb >> 7u) ? 0u : 1u, crow = kpos & 127u;
+                        float cs = 1.0, av = 0.0, bv = 0.0;
+                        vec4 la, lb, ba = vec4(0.0), bb = vec4(0.0);
+                        if (kv == 0u) {
+                            cs = f16_at(tl + 2048ul * kv_nbits(KQ) + 768ul + crow * 2ul);
+                            la = vec4(AKS[h][8u * l8], AKS[h][8u * l8 + 1u], AKS[h][8u * l8 + 2u], AKS[h][8u * l8 + 3u]);
+                            lb = vec4(AKS[h][8u * l8 + 4u], AKS[h][8u * l8 + 5u], AKS[h][8u * l8 + 6u], AKS[h][8u * l8 + 7u]);
+                            ba = vec4(BKS[h][8u * l8], BKS[h][8u * l8 + 1u], BKS[h][8u * l8 + 2u], BKS[h][8u * l8 + 3u]);
+                            bb = vec4(BKS[h][8u * l8 + 4u], BKS[h][8u * l8 + 5u], BKS[h][8u * l8 + 6u], BKS[h][8u * l8 + 7u]);
+                        } else {
+                            av = f16_at(tl + 2048ul * kv_nbits(VQ) + 512ul + crow * 2ul);
+                            bv = f16_at(tl + 2048ul * kv_nbits(VQ) + 768ul + crow * 2ul);
+                            la = vec4(CVS[h][8u * l8], CVS[h][8u * l8 + 1u], CVS[h][8u * l8 + 2u], CVS[h][8u * l8 + 3u]);
+                            lb = vec4(CVS[h][8u * l8 + 4u], CVS[h][8u * l8 + 5u], CVS[h][8u * l8 + 6u], CVS[h][8u * l8 + 7u]);
+                        }
+                        uint xw;
+                        uvec4 w = kvn_codes8(kv_fmt_b(kv), tl, crow, l8, xw);
+                        kvn_unpack8(kv_fmt_b(kv), tl, crow, l8, kv == 0u, w, xw, la, ba, lb, bb, cs, av, bv, v);
                     } else if (kpos >= sealed && kpos < base) {
                         tail_row8(tail_row(row_seq(p.tick, start), kv, g, kpos), l8, v);
                     } else {
@@ -145,14 +207,16 @@ void main() {
         }
         if (live) {
             uint nk = pos + 1u - lo;
-            uint chunks = ck == 0u ? 0u : min((nk + ck - 1u) / ck, nch);
             uint64_t b0 = (uint64_t(r) * 8u + g) * nch;
-            F32 dst = F32(p.part + b0 * 392u * 4u);
+            // split: each dispatch writes its own chunk slot z (m = -1e30 / l = 0 / acc = 0 when its
+            // window covered no key of the row); single-dispatch: chunk 0 plus the empty chunks 1..
+            F32 dst = F32(p.part + (b0 + (ksplit ? z : 0u)) * 392u * 4u);
             if (sl == 0u) { dst.v[hj] = m; dst.v[3u + hj] = l; }
             for (uint e = 0u; e < 8u; ++e) {
                 uint o = 8u + hj * 128u + sl * 32u + 4u * e;
                 dst.v[o] = acc[e].x; dst.v[o + 1u] = acc[e].y; dst.v[o + 2u] = acc[e].z; dst.v[o + 3u] = acc[e].w;
             }
+            uint chunks = ksplit || ck == 0u ? 0u : min((nk + ck - 1u) / ck, nch);
             for (uint c = 1u; c < chunks; ++c) {
                 F32 dc = F32(p.part + (b0 + c) * 392u * 4u);
                 if (sl == 0u) { dc.v[hj] = -1e30; dc.v[3u + hj] = 0.0; }

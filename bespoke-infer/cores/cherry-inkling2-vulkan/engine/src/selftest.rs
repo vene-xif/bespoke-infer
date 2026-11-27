@@ -1639,7 +1639,7 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     let mut seed = 787u64;
 
     // 0) KVarN seal round-trip (L-018): the fixture tile through the real seal + the loaders' dequant model
-    for &f in [14u32, 16].iter() {
+    for &f in [14u32, 16, 18].iter() {
         for gauge in [0u32, 1].iter() {
             let bad = kvarn_acc(g, arena, f, *gauge)?;
             fails += bad;
@@ -1734,8 +1734,8 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         eprintln!("{:5} ring addressing bytes {} {}", "kv_tail", bad, if bad == 0 { "ok" } else { "FAIL" });
     }
 
-    // 3) KVarN 2..6 bit: seal tile 0 from the tail, attention over pool tiles / tail / q8_0 batch
-    for nf in [12u32, 14, 15, 16] {
+    // 3) KVarN 2..8 bit: seal tile 0 from the tail, attention over pool tiles / tail / q8_0 batch
+    for nf in [12u32, 14, 15, 16, 18] {
         let mut f = mk_fix(nf, nf, 1, 1, 1, seed);
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let pool_s = arena.alloc(g, f.pool.len())?;

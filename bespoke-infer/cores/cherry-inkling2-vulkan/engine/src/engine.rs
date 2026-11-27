@@ -123,7 +123,7 @@ pub const TICK_WORDS: usize = OUTS_OFF + NMAX;
 pub const CONV_C: usize = 6656;
 
 /// KV cache formats (engine LOG L-007), matching kv.glsl's specialization constants:
-///   0 bf16, 1 q8_0, 2 q6_0, 3 q5_0, 4 q4_0, 5 q4_1, 6 iq4_nl, 12..16 KVarN 2..6 bit (pool only).
+///   0 bf16, 1 q8_0, 2 q6_0, 3 q5_0, 4 q4_0, 5 q4_1, 6 iq4_nl, 12..18 KVarN 2..8 bit (pool only).
 /// One (K, V) format pair per full-attention slot (the pool pages hold all 8 slots side by side, at
 /// `slot_off[s]`), one shared pair for the SWA rings and the batch scratch (block formats only; a
 /// KVarN slot's batch cells use the ring formats too). `tail` = bf16 recent-token ring capacity.
@@ -164,7 +164,7 @@ fn fmt_cell(f: u32) -> usize {
 }
 /// a pool plane of `fmt` for one 256-token page (block: 8 heads x 256 cells; KVarN: 8 heads x 2 tiles)
 fn pool_plane_bytes(f: u32) -> usize {
-    if (12..=16).contains(&f) {
+    if (12..=18).contains(&f) {
         16 * (2048 * (f - 10) as usize + 1024)
     } else {
         // cells (each fmt_cell bytes, the scale area padded out) followed by the scale region
@@ -180,7 +180,13 @@ fn fmt_name(f: u32) -> &'static str {
         4 => "q4_0",
         5 => "q4_1",
         6 => "iq4_nl",
-        12..=16 => "kvarn",
+        12 => "kvarn2",
+        13 => "kvarn3",
+        14 => "kvarn4",
+        15 => "kvarn5",
+        16 => "kvarn6",
+        17 => "kvarn7",
+        18 => "kvarn8",
         _ => "?",
     }
 }
@@ -197,7 +203,7 @@ fn parse_fmt(s: &str) -> Result<u32> {
         _ => {
             if let Some(n) = s.strip_prefix("kvarn") {
                 let n: u32 = n.trim().parse()?;
-                ensure!((2..=6).contains(&n), "kvarn needs 2..=6 bits, got {n}");
+                ensure!((2..=8).contains(&n), "kvarn needs 2..=8 bits, got {n}");
                 n + 10
             } else {
                 anyhow::bail!("unknown KV format {s:?}")
@@ -611,7 +617,7 @@ pub struct Card {
     pub recs: Vec<std::cell::RefCell<Rec>>,
     /// replayed command buffers by (microbatch slot, row bucket, output bucket, multi-row sequence, candidate path,
     /// speculation mode, shallow context, sparse attention)
-    pub cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool, bool, u8, bool, bool, bool), Rec>>,
+    pub cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool, bool, u8, bool, bool, bool, usize), Rec>>,
     /// speculative drafter (LOG L-006) and its replayed draft command buffers, keyed by draft width W
     pub draft: Option<crate::dspark::Draft>,
     pub dcache: std::cell::RefCell<std::collections::HashMap<usize, Rec>>,
@@ -1974,7 +1980,17 @@ impl Engine {
                 .u(if ts == usize::MAX { 0 } else { ts as u32 })
                 .u((c.kvf.ntslots() * 2 * c.tail_cap * 2048) as u32)
                 .f(1.0 / (hp.hd as f32).sqrt());
-            rec.dispatch(g, &pp, &pushp, (k.n.div_ceil(21) as u32, 8, 1));
+            // L-020a: KVarN visits split the key range over the tick's (ck, nch) chunk space (grid.z = nch,
+            // each dispatch scans its ck keys and writes its chunk slot - the kernel knows by the spec
+            // constant). One unsplit attn_pf over the full 131k key range exceeded the amdgpu compute TDR
+            // even with LDS-staged tile axes; bounded chunks run like the chunked attn3 decode, and
+            // attn_merge folds the partials the same way. Block formats keep grid.z = 1 unchanged.
+            let gz = if sp[0] >= 12 {
+                attn_chunk(k.n, if which == 0 { k.maxkeys.0 as usize } else { k.maxkeys.1 as usize }, if which == 0 { ckf_min() } else { 256 }).1 as u32
+            } else {
+                1
+            };
+            rec.dispatch(g, &pp, &pushp, (k.n.div_ceil(21) as u32, 8, gz));
         } else if qattn != 0 {
             // L-017b: the QSA visit gathers its keys from the compact sel list (no attn3 scan, no mask):
             // grid (splits, 8 kv heads, rows) is fixed per visit; partials land in the attn3 part layout
@@ -2312,7 +2328,11 @@ impl Engine {
         }
         let nb = n.next_power_of_two().min(NMAX);
         let ob = if nout == 0 { 0 } else { nout.next_power_of_two().min(NOUT) };
-        let key = (m, nb, ob, multi, cands, spec, shallow, sparse, qsa);
+        // L-020a: the KVarN attn_pf split bakes its grid.z (= the full-attention chunk count) into the
+        // recording, so the bucket of that count joins the replay key (attn3 reads its split from the
+        // tick's indirect args and needs no such bucketing)
+        let pfz = if c.kvf.kvarn() { attn_chunk(nb, maxkeys.0 as usize, ckf_min()).1 } else { 0usize };
+        let key = (m, nb, ob, multi, cands, spec, shallow, sparse, qsa, pfz);
         if let Some(r) = c.cache.borrow().get(&key) {
             return Ok(r.cb);
         }
@@ -2759,13 +2779,6 @@ impl Engine {
     /// the pass). The shared f32 K / V scratch is NOT a source: every visit's qkvr rewrites it, so after the
     /// batch it holds only the last visit's rows (the L-007 wrong-layer bug).
     fn seal_after(&mut self, batch: &Batch) -> Result<()> {
-        let c = &self.card;
-        let g = &c.g;
-        let ks: Vec<usize> = (0..8).filter(|&s| c.kvf.kfull[s] >= 12).collect();
-        let tail_cap = c.tail_cap as u32;
-        let tres = (c.kvf.ntslots() * 2 * c.tail_cap * 1024) as u32;
-        let mut rec = Rec::new(g, false)?;
-        rec.begin(g, false)?;
         let mut i = 0;
         while i < batch.rows.len() {
             let (res, pos0, _) = batch.rows[i];
@@ -2773,22 +2786,52 @@ impl Engine {
             while j < batch.rows.len() && batch.rows[j].0 == res {
                 j += 1;
             }
-            let nres = (j - i) as u32;
+            let end = pos0 + (j - i) as u32; // a committed pass: every row commits
+            self.seal_upto(res, end, end)?;
+            i = j;
+        }
+        if std::env::var("CHERRY_KV_DUMP").is_ok() {
+            let staging = self.host_alloc(4 << 20)?; // [8 tiles | ring rows | scratch rows | tick | ring dump]
+            self.kv_audit(batch, &staging)?;
+        }
+        Ok(())
+    }
+
+    /// Seal every KVarN tile of resident slot `res` fully covered by the committed length `committed`
+    /// (the sealed frontier advances to `committed / 128 * 128`). Seal sources are the bf16 tail ring,
+    /// which only spans the last `tail_cap` rows up to `pass_end` (a verify batch's pass end includes
+    /// the rejected ghosts; the committed prefix is what gets sealed - L-020a). Runs per committed
+    /// pass (seal_after) and per settled verify round (spec_after_round).
+    fn seal_upto(&mut self, res: usize, committed: u32, pass_end: u32) -> Result<()> {
+        let c = &self.card;
+        let g = &c.g;
+        let ks: Vec<usize> = (0..8).filter(|&s| c.kvf.kfull[s] >= 12).collect();
+        if ks.is_empty() {
+            return Ok(());
+        }
+        let tail_cap = c.tail_cap as u32;
+        let tres = (c.kvf.ntslots() * 2 * c.tail_cap * 1024) as u32;
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        {
             let pt0 = c.pt.addr + (res as u64) * (MAXPAGES as u64 * 4);
             for &slot in &ks {
                 let idx = c.kvf.tslot(slot);
                 let cur = c.sealed.read::<u32>(res * 8 + slot, 1)[0];
-                // seal tiles fully covered by [0, pos0 + nres) (positions committed by / before this pass)
-                let hi = (pos0 + nres) / 128 * 128;
+                // seal tiles fully covered by [0, committed)
+                let hi = committed / 128 * 128;
+                if std::env::var("CHERRY_KV_DEBUG").is_ok() && hi > cur {
+                    eprintln!("seal: res {res} slot {slot} {cur}->{hi} (committed {committed}, pass_end {pass_end})");
+                }
                 if hi > cur {
                     // L-018: every seal source row comes from the bf16 tail ring (the shared f32 scratch is
                     // rewritten by every visit's qkvr, so it cannot be a seal source after the batch ran).
-                    // The ring holds the last tail_cap rows: [pos0 + nres - tail_cap, pos0 + nres).
+                    // The ring holds the last tail_cap rows: [pass_end - tail_cap, pass_end).
                     let oldest = cur;
-                    if (pos0 + nres) as u64 > oldest as u64 + tail_cap as u64 {
+                    if pass_end as u64 > oldest as u64 + tail_cap as u64 {
                         anyhow::bail!(
                             "kvarn seal: ring window {tail_cap} cannot cover the {}-position gap since the last seal: raise the kv spec's tail= (>= pass rows + 128)",
-                            (pos0 + nres) - oldest
+                            pass_end - oldest
                         );
                     }
                     let t0 = cur / 128;
@@ -2811,7 +2854,6 @@ impl Engine {
                     c.sealed.write(res * 8 + slot, &[hi]);
                 }
             }
-            i = j;
         }
         rec.end(g)?;
         let f = g.fence()?;
@@ -2821,13 +2863,10 @@ impl Engine {
             g.device.destroy_fence(f, None);
             g.device.free_command_buffers(g.pool, &[rec.cb]);
         }
-        if std::env::var("CHERRY_KV_DUMP").is_ok() {
-            let staging = self.host_alloc(4 << 20)?; // [8 tiles | ring rows | scratch rows | tick | ring dump]
-            self.kv_audit(batch, &staging)?;
-        }
         Ok(())
     }
 
+    /// L-020a debug: raw copy-out of resident slot `res`'s tail ring (all tail slots, both planes) to
     /// L-018 root-cause audit (CHERRY_KV_DUMP=dir): reconstruct every KVarN pool tile sealed so far for this
     /// batch on the host with the exact `kvn_row8` loader model and compare against the exact truth rows - the
     /// bf16 tail ring (the only seal source; positions outside the ring window are skipped, their sources are
@@ -2856,7 +2895,7 @@ impl Engine {
         }
         let tail_cap = c.tail_cap;
         let ntslots = c.kvf.ntslots();
-        const TBM: usize = 2048 * 6 + 1024; // widest KVarN tile (6 bit)
+        const TBM: usize = 2048 * 8 + 1024; // widest KVarN tile (8 bit)
         let off_ring = 8 * TBM;
         for &(res, frontier) in &front {
             if res_only != usize::MAX && res != res_only {
@@ -3159,6 +3198,11 @@ impl Engine {
         self.card.draft.is_some()
     }
 
+    /// Whether any KV slot uses a KVarN format (speculation is refused on such pools, L-020a).
+    pub fn kvarn_pool(&self) -> bool {
+        self.card.kvf.kvarn()
+    }
+
     /// Committed positions the drafter's context KV can hold (its share of the VRAM above the pool floor).
     pub fn draft_ctx(&self) -> usize {
         self.card.draft.as_ref().map_or(0, |d| d.dctx)
@@ -3199,19 +3243,23 @@ impl Engine {
         Ok(())
     }
 
-    /// Attach speculation to resident slot `res` at `dlen` committed positions: valid only when every position
+    /// Attaches speculation to resident slot `res` at `dlen` committed positions: valid only when every position
     /// below `dlen` was forwarded in a spec=1 pass (attach before the job's first prefill chunk). `frow` is the
     /// f_rnn source row of the last committed pass (the next draft mixes taps of its last row).
-    /// Attaches speculation; returns false (and does nothing) when the card's KV config contains KVarN
-    /// full slots: those keep a bf16 tail ring that rejected verify candidates write into, and a reject
-    /// then poisons a live ring slot (spec-check, LOG L-007). KVarN is rejected on quality anyway - the
-    /// ring-shadow redesign for the spec path was not worth paying for a dead format.
+    /// **KVarN pools refuse speculation (L-020a):** with a KVarN slot the verify pass's logits drift from the
+    /// plain decode path by up to 0.28 (greedy streams stay identical for fresh-attach widths 0-7 at every
+    /// corpus tested, but multi-turn spec-mt over `g2/deep131072.tokens` flips 13/44 tight-gap positions on
+    /// resumed turns). The committed pool + tail-ring bytes are bit-identical between the two streams
+    /// (L-020a's ring/pool dump bisection); the drift is confined to the verify batch's read path and is
+    /// tracked open in LOG L-020a. Per-round sealing of the accepted prefix stays in place regardless
+    /// (`spec_after_round`) - it is what made the shallow-context streams hold.
     /// `tag` (L-014) is the host's sequence id: the drafter's VRAM then holds that sequence's state up to
     /// `dlen` (`drafter_state()`; a `None` tag marks the drafter as owned by no tracked sequence).
-    pub fn spec_attach(&mut self, res: usize, dlen: usize, w: usize, frow: usize, tag: Option<usize>) -> bool {
-        if self.card.kvf.kvarn() {
-            return false;
-        }
+    pub fn spec_attach(&mut self, res: usize, dlen: usize, w: usize, frow: usize, tag: Option<usize>) -> Result<()> {
+        anyhow::ensure!(
+            !self.card.kvf.kvarn(),
+            "DSpark speculation needs a non-KVarN KV pool (L-020a: verify-vs-plain logit drift up to 0.28 on KVarN slots; run without --draft or use the balanced recipe)"
+        );
         self.spec = Some(Spec { res, dlen, w: w.min(crate::dspark::DBLOCK - 1), frow, rewind: false, keep: 0 });
         self.dseq = tag;
         self.ddlen = dlen;
@@ -3222,7 +3270,7 @@ impl Engine {
             cw[3] = 0;
             d.ctl.write(0, &cw);
         }
-        true
+        Ok(())
     }
 
     /// After a committed (spec=1) pass of `rows` rows on the attached sequence: the last row is the next f_rnn
@@ -3238,20 +3286,37 @@ impl Engine {
     /// After a verify round of `rows` (= 1 + drafts) rows that accepted a prefix of `accepted` drafts: the last
     /// committed row is `accepted`; `accepted + 1` positions commit. A partial round leaves a pending conv
     /// rewind to row `accepted + 1` of the verify batch (applied by the next speculative pass).
-    pub fn spec_after_round(&mut self, rows: usize, accepted: usize) {
-        if let Some(sp) = &mut self.spec {
-            sp.frow = accepted;
-            sp.dlen += accepted + 1;
-            sp.rewind = accepted + 1 < rows;
-            sp.keep = accepted + 1;
-            self.ddlen = sp.dlen;
-            // L-017: a verify pass (spec 2) does not advance the indexer stream itself; the accepted
-            // prefix is what the stream continues from (rejected rows' appends get overwritten when
-            // the stream revisits those positions).
-            if sp.res < self.card.nres {
-                self.card.qsa_frontier[sp.res].set(sp.dlen as u32);
+    pub fn spec_after_round(&mut self, rows: usize, accepted: usize) -> Result<()> {
+        let (res, committed, pass_end) = match self.spec.as_mut() {
+            Some(sp) => {
+                sp.frow = accepted;
+                let pass_end = sp.dlen + rows; // end of the verify pass, rejected ghost rows included
+                sp.dlen += accepted + 1;
+                sp.rewind = accepted + 1 < rows;
+                sp.keep = accepted + 1;
+                self.ddlen = sp.dlen;
+                (sp.res, sp.dlen, pass_end)
             }
+            None => return Ok(()),
+        };
+        // L-020a (KVarN): seal the accepted prefix now. The verify pass itself does not seal (spec 2 skips
+        // seal_after), and if sealing waited for the next committed pass the tail-ring window (last
+        // tail_cap rows) would slide past `sealed` and the climbing ghost rows would poison the slots the
+        // [sealed, base) tail reads use - the L-007 failure that made spec_attach refuse KVarN. The seal
+        // sources are this pass's tail rows, still inside the window (tail_cap >= rows + 128 by the tail rule).
+        if std::env::var("CHERRY_KV_DEBUG").is_ok() {
+            eprintln!("round: res {res} rows {rows} acc {accepted} committed {committed} pass_end {pass_end}");
         }
+        if self.card.kvf.kvarn() && res < self.card.nres {
+            self.seal_upto(res, committed as u32, pass_end as u32)?;
+        }
+        // L-017: a verify pass (spec 2) does not advance the indexer stream itself; the accepted
+        // prefix is what the stream continues from (rejected rows' appends get overwritten when
+        // the stream revisits those positions).
+        if res < self.card.nres {
+            self.card.qsa_frontier[res].set(committed as u32);
+        }
+        Ok(())
     }
 
     /// Drop a pending conv rewind: the KV rollback / reset that follows restores the conv state itself.

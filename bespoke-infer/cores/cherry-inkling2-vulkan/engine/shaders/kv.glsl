@@ -9,7 +9,7 @@
 //   4: q4_0      64 B nibbles of u = q + 7 + 4 x f16 (d = amax / 7, q in [-7, 7])
 //   5: q4_1      64 B unsigned nibbles u in [0, 15] + 4 x f16 scales d = (max - min) / 15 + 4 x f16 mins m: v = u * d + m
 //   6: iq4_nl    64 B nibble indices into IQ4NL + 4 x f16 (d = amax / 127): v = IQ4NL[u] * d
-// 12..16: KVarN 2..6 bit — pool only (batch / ring cells of a KVarN slot are q8_0): the pool plane of a 256-token
+// 12..18: KVarN 2..8 bit — pool only (batch / ring cells of a KVarN slot are q8_0): the pool plane of a 256-token
 //        page holds 8 kv heads x 2 tiles of 128 tokens; a tile is `codes` (128 rows of 128 N-bit unsigned codes,
 //        N*16 B per row) followed by 1024 B of axes: K[t][c] = Ck[t] * (Ak[c] * q + Bk[c]) from per-channel pairs
 //        [c*8]: Ak f32 | Bk f16 in the low half of the next dword (L-018: one uvec4 read serves four channels),
@@ -32,8 +32,8 @@ layout(constant_id = 2) const uint KVB = 1u;  // batch scratch + ring K format
 layout(constant_id = 3) const uint VVB = 1u;  // batch scratch + ring V format
 // iq4_nl codebook (ggml's KVALUES_IQ4NL)
 const float IQ4NL[16] = float[](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
-bool kvn_fmt(uint f) { return f >= 12u && f <= 16u; }
-uint kv_nbits(uint f) { return f - 10u; }   // 12 -> 2 .. 16 -> 6
+bool kvn_fmt(uint f) { return f >= 12u && f <= 18u; }
+uint kv_nbits(uint f) { return f - 10u; }   // 12 -> 2 .. 18 -> 8
 uint kv_fmt_b(uint kv) { return kv == 0u ? KQ : VQ; }
 uint kv_fmt_bb(uint kv) { return kv == 0u ? KVB : VVB; }
 // data bytes / scale bytes / cell bytes of one 128-dim row of a block format (pool cells and batch / ring cells)
@@ -144,10 +144,22 @@ void kvn_kaxes8(uint f, uint64_t tile, uint l, out vec4 aka, out vec4 bka, out v
     bka = vec4(q0.x, q0.y, q1.x, q1.y);       // dims 8l .. 8l+3
     bkb = vec4(q2.x, q2.y, q3.x, q3.y);       // dims 8l+4 .. 8l+7
 }
-// codes of dims 8l..8l+7 of a row as one uvec4 (128 bits >= max 48-bit span for N<=6, scalar align=4).
-// Clamped to the last valid uvec4 of the row (N*4 - 4) so l=15 never over-reads past the row end.
+// codes of dims 8l..8l+7 of a row as one uvec4. Fast paths (L-020a): N == 4 is one whole dword at
+// row * 64 + l * 4 (8 nibbles, no bit-offset math); N == 8 is one uvec2 at row * 128 + l * 8 (8 bytes, the
+// N*16 B rows dword-aligned). Generic windowed path for N = 2, 3, 5, 6, 7: one aligned uvec4 (128 bits >=
+// the 56-bit span at N=7, scalar align=4), clamped to the last valid uvec4 of the row (N*4 - 4) so l=15
+// never over-reads past the row end.
 uvec4 kvn_codes8(uint f, uint64_t tile, uint row, uint l, out uint xw) {
     uint N = kv_nbits(f);
+    if (N == 4u) {
+        xw = 0u;
+        return uvec4(U32(tile + uint64_t(row) * 64ul + l * 4u).v[0], 0u, 0u, 0u);
+    }
+    if (N == 8u) {
+        xw = 0u;
+        uvec2 w2 = U2(tile + uint64_t(row) * 128ul + l * 8u).v[0];
+        return uvec4(w2.x, w2.y, 0u, 0u);
+    }
     uint64_t rb = uint64_t(N) * 16u;
     uint d0 = min((N * 8u * l) >> 5, N * 4u - 4u);
     xw = d0 * 32u;
@@ -159,21 +171,32 @@ uvec4 kvn_codes8(uint f, uint64_t tile, uint row, uint l, out uint xw) {
 void kvn_unpack8(uint f, uint64_t tile, uint row, uint l, bool chan, uvec4 w, uint xw,
                  vec4 aka, vec4 bka, vec4 akb, vec4 bkb, float cs, float av, float bv, out float v[8]) {
     uint N = kv_nbits(f);
-    uint mask = (1u << N) - 1u;
-    uint win = xw;                                                // bit offset of w.x inside the row
-    uint wd[4] = uint[4](w.x, w.y, w.z, w.w);
+    uint q[8];
+    if (N == 4u) {
+        // fast path (L-020a): w.x = the whole dword of 8 nibbles, dims 8l + j at bits 4j
+        for (uint j = 0u; j < 8u; ++j) q[j] = (w.x >> (4u * j)) & 15u;
+    } else if (N == 8u) {
+        // fast path (L-020a): w.xy = the 8 bytes of the row's dword pair, dim 8l + j at byte j
+        for (uint j = 0u; j < 4u; ++j) { q[j] = (w.x >> (8u * j)) & 255u; q[4u + j] = (w.y >> (8u * j)) & 255u; }
+    } else {
+        uint mask = (1u << N) - 1u;
+        uint win = xw;                                            // bit offset of w.x inside the row
+        uint wd[4] = uint[4](w.x, w.y, w.z, w.w);
+        for (uint j = 0u; j < 8u; ++j) {
+            uint rb2 = (l * 8u + j) * N - win;
+            uint di = rb2 >> 5, sh = rb2 & 31u;
+            q[j] = wd[di] >> sh;
+            if (sh + N > 32u) q[j] |= wd[di + 1u] << (32u - sh);
+            q[j] &= mask;
+        }
+    }
     float a0[8] = float[8](aka.x, aka.y, aka.z, aka.w, akb.x, akb.y, akb.z, akb.w);
     float a1[8] = float[8](bka.x, bka.y, bka.z, bka.w, bkb.x, bkb.y, bkb.z, bkb.w);
     for (uint j = 0u; j < 8u; ++j) {
-        uint rb2 = (l * 8u + j) * N - win;
-        uint di = rb2 >> 5, sh = rb2 & 31u;
-        uint q = wd[di] >> sh;
-        if (sh + N > 32u) q |= wd[di + 1u] << (32u - sh);
-        q &= mask;
         if (chan) {
-            v[j] = cs * (a0[j] * float(q) + a1[j]);              // a0 = Ak, a1 = Bk
+            v[j] = cs * (a0[j] * float(q[j]) + a1[j]);           // a0 = Ak, a1 = Bk
         } else {
-            v[j] = a0[j] * (av * float(q) + bv);                 // a0 = Cv
+            v[j] = a0[j] * (av * float(q[j]) + bv);              // a0 = Cv
         }
     }
 }

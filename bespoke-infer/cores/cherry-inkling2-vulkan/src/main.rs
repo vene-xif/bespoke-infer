@@ -135,7 +135,7 @@ enum Cmd {
         #[arg(long, default_value_t = 262144)]
         ctx: usize,
         /// KV format: the L-008 recipes near-lossless balanced compact (default), k8v6-style shorthands,
-        /// the L-007 names (q5_0 q4_0 q4_1 iq4_nl kvarn2..6), per-slot
+        /// the L-007 names (q5_0 q4_0 q4_1 iq4_nl kvarn2..8), per-slot
         /// "full=k4_0:q8_0,...;swa=q8_0:q8_0;tail=256", or "@file" (engine LOG L-007, L-008)
         #[arg(long, default_value = "balanced")]
         kv: String,
@@ -288,6 +288,16 @@ fn main() -> Result<()> {
                 for s in 0..seqs {
                     e.set_pages(s, &((s * pages_per) as u32..((s + 1) * pages_per) as u32).collect::<Vec<_>>());
                     e.reset_res(s)?;
+                }
+                // KVarN recipes (L-020a): this bench feeds no prefill, so nothing would ever seal and the
+                // first decode step's seal_after would bail on the tail-ring window. Pre-seal the frontier
+                // (BAR write, the same block seal_after updates): the decode then reads pool tiles below
+                // `sealed` and (zero) tail rows above it - the read-path shape of a real deep sequence.
+                if e.card.kvf.kvarn() {
+                    let hi = (d / 128 * 128) as u32;
+                    for s in 0..seqs {
+                        e.card.sealed.write(s * 8, &[hi; 8]);
+                    }
                 }
                 let mut times = vec![];
                 for st in 0..steps {
@@ -710,6 +720,9 @@ fn main() -> Result<()> {
             let toks: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             let ws: Vec<usize> = widths.split(',').map(|x| x.trim().parse::<usize>().unwrap()).collect();
             anyhow::ensure!(prompt + steps + 8 <= toks.len(), "token file too short ({} < {})", toks.len(), prompt + steps + 8);
+            for &w in &ws {
+                anyhow::ensure!(w < bespoke_cherry_inkling2::dspark::DBLOCK, "verify width {w} exceeds the drafter block (max drafts {})", bespoke_cherry_inkling2::dspark::DBLOCK - 1);
+            }
             let t0 = Instant::now();
             let mut e = if draft.to_str() == Some("NONE") {
                 Engine::new(&cli.model, &cli.device, 2, cli.pool_pages)?
@@ -730,8 +743,7 @@ fn main() -> Result<()> {
                 e.reset_res(0)?;
                 e.set_pages(0, &pages);
                 if w > 0 {
-                    anyhow::ensure!(e.spec_attach(0, 0, w, 0, None), "spec-check: KVarN full slots do not support \
-                        speculation (reject-time tail-ring poisoning; KVarN rejected on quality, LOG L-007)");
+                    e.spec_attach(0, 0, w, 0, None)?;
                 }
                 // prefill (the last row's candidates decide the first generated token)
                 let mut pos = 0usize;
@@ -793,7 +805,7 @@ fn main() -> Result<()> {
                             emitted.push((drafts[j], cd[j].clone()));
                         }
                     }
-                    e.spec_after_round(w + 1, acc);
+                    e.spec_after_round(w + 1, acc)?;
                     dn += w;
                     da += acc;
                     hist[acc] += 1;
@@ -1186,6 +1198,13 @@ fn spec_mt(model: &std::path::Path, device: &str, pool_pages: Option<usize>, tok
         if mism > 0 {
             let first = b.iter().zip(g).position(|(x, y)| x != y).unwrap_or(usize::MAX);
             eprintln!("spec-mt {name}: first divergence at generated position {first} (of {})", b.len());
+            if std::env::var("CHERRY_MT_DUMP").is_ok() {
+                for (p, (x, y)) in b.iter().zip(g).enumerate().skip(first.saturating_sub(2)) {
+                    if x != y {
+                        eprintln!("  pos {p}: base {x} spec {y}");
+                    }
+                }
+            }
         }
         let s = &bs[i];
         let spec = s.draft_n > 0;

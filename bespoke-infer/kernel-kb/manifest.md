@@ -105,3 +105,13 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 - `records/2026-11-27_mmv7-moe-waves-grid_attempt01.md` (new, adopted: waves=4 kept)
 - `index.md` (+1 line)
 - `deadends.md` (+1 line: in-process arm sweeps need AUX_NO_REPLAY=1)
+
+## 2026-11-27 L-020a KVarN prefill key-split + fast paths (cherry, gfx1030)
+
+- `records/2026-11-27_attn-pf-kvarn-prefill-key-split_attempt01.md` (new, adopted: grid.z key split + tile-axis LDS staging; 131k --chunk 512 prefill survives)
+- `index.md` (+1 line)
+- `deadends.md` (+1 line: unsplit KVarN attn_pf over the full key range wedges the ring)
+
+### 2026-11-28 - L-020a follow-through: speculation+KVarN refused (drift fenced)
+- `records/2026-11-28_spec-kvarn-verify-drift_attempt01.md` (new, open: full bisection evidence chain for the verify-vs-plain drift; next probes listed)
+- `index.md` (+1 line), `deadends.md` (+1 line: speculation on KVarN pools stays refused)
