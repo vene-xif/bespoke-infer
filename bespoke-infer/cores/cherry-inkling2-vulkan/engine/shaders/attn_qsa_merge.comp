@@ -1,0 +1,52 @@
+#version 460
+// L-017b: merge the nch split partials of attn_qsa (fixed, depth-independent split count - the attn3
+// partials indexed by the tick's dense nch do not exist on the QSA path). Math identical to
+// attn_merge.comp (zero-logit sink, exp-weighted max fold, optional inverse Hadamard, sigmoid gate),
+// with the chunk count taken from the push instead of the tick.
+#include "common.glsl"
+float ldg(uint64_t base, uint64_t i) { return GF32(base + i * 4u).v[0]; }
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P { uint64_t part, dst, tick, gate; uint nch, which, rot; } p;
+shared float H[128];
+shared float cm[1024];   // split maxes
+shared float ce[1024];   // exp(cm[c] - M)
+void main() {
+    uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y;
+    if (r >= tick_n(p.tick)) return;
+    uint g = h / 3u, j = h % 3u, d = gl_LocalInvocationID.x;
+    uint64_t b = (uint64_t(r) * 8u + g) * p.nch;
+    float M = 0.0, L, A = 0.0;   // M starts at the sink logit 0
+    float mloc = 0.0;   // the sink logit
+    for (uint c = d; c < p.nch; c += 128u) {
+        float mc = ldg(p.part, uint64_t((b + c) * 392u + j));
+        cm[c] = mc;
+        mloc = max(mloc, mc);
+    }
+    M = wg_max(mloc);
+    barrier();
+    float lloc = 0.0;
+    for (uint c = d; c < p.nch; c += 128u) {
+        float e = exp(cm[c] - M);
+        ce[c] = e;
+        lloc += ldg(p.part, uint64_t((b + c) * 392u + 3u + j)) * e;
+    }
+    L = exp(-M) + wg_sum(lloc);
+    barrier();
+    uint64_t base_d = b * 392u + 8u + uint64_t(j) * 128u + d;
+    for (uint c = 0u; c < p.nch; ++c) A += ldg(p.part, base_d + uint64_t(c) * 392u) * ce[c];
+    float o = A / L;
+    if ((p.rot & 4u) != 0u) {
+        // undo the Hadamard rotation of V (the normalized transform is its own inverse)
+        H[d] = o;
+        barrier();
+        for (uint st = 1u; st < 128u; st <<= 1) {
+            float a = H[d], bb = H[d ^ st];
+            barrier();
+            H[d] = (d & st) != 0u ? bb - a : a + bb;
+            barrier();
+        }
+        o = H[d] * 0.08838834764831845;
+    }
+    uint64_t oi = uint64_t(r) * 3072u + h * 128u + d;
+    stf(p.dst, oi, o * sigmoid(ldf(p.gate, oi)));
+}

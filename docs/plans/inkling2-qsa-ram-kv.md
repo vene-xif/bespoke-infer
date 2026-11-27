@@ -306,3 +306,22 @@ Phase B host-RAM pool landed as ONE pinned contiguous arena (the u64 chunk-addre
 host pool 19.22; bench-ram 256k/512k = 20.45/21.41; host arena lifted past the 4 GiB
 single-alloc guard for `Place::Host` only; pre-existing dense-prefill ring wedge found at
 160k-250k (HEAD repro, self-recovering resets).
+
+## 3.2 L-017b re-measurements (gather attention `attn_qsa`, fixed scorer, `--ram-kv`)
+
+Same corpora/method as §3 (deep32768/deep131072 rebuilt by tiling ref deep.tokens: the corpus
+changed since the 2026-11-27-morning rows, so absolute KL is NOT comparable across rows - both
+binaries were re-run on the new corpus where noted). Pairs are same-run arms. The machine
+drifted: dense cells here run ~14 % slower than the §3 morning rows (clock/thermal), all pairs
+below share a session. Same-pair rule applies; the rows live in the engine LOG L-017b measurements table (32k 16.60/16.37, 131k 20.14/16.66 dense/QSA, host pool 17.45; bench-ram 256k/512k 18.29/18.54).
+
+Read: with `attn_qsa` the chain costs 0.93 ms/step (AUX scale) instead of 3.06 - QSA is faster
+than dense already at 32k (-1.4 %) and -17 % at 131k; the host-pool penalty at 131k is +0.8 ms
+(was +2.3, §3 Phase B). `--ram-kv` boots the pool straight into pinned host RAM (VRAM freed
+3711 MiB at 1212 pages) instead of the mid-run `--ram-evict`.
+- 2026-11-27 (L-017b): Stage 17b landed. `attn_qsa`(+`_merge`) compact block-ID gather attention
+  (depth-invariant grid, O(K+window)/step, unselected rows never read) replaces attn3-spm+mask;
+  chain kernels rooflined (0.93 ms/step total); latent L-017 scorer bugs fixed (GLSL `>>`/`*`
+  precedence + LDS OOB -> indexer had been scoring ~NaN); `--ram-kv` boots the pool in pinned
+  host RAM (VRAM freed 3711 MiB). QSA now beats dense at 32k and 131k; all dense-default gates
+  green. kernel-kb attempt03 + deadend record.

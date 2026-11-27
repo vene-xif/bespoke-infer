@@ -951,9 +951,24 @@ impl Card {
             // the drafter needs the full pool floor: 1024 pages cover the 256k-context checkpoints
             ensure!(npages >= 1024, "drafter loaded but only {npages} KV pages left (need 1024): shrink the reserve or the draft window");
         }
-        let mut pa = Arena::new(Place::DeviceOnly, 0);
+        // L-017b: --ram-kv boots with the pool ALREADY host-resident (vs L-017's mid-run evict): the
+        // same page count, pinned host arena instead of VRAM, so every kernel reads the pool through
+        // its plain device address and the VRAM the pool would occupy stays free. QSA-gated: only
+        // masked (QSA) passes may read a host pool (segment_cb refuses the dense ones).
+        let ram_kv = std::env::var("CHERRY_RAM_KV").is_ok_and(|v| v != "0");
+        ensure!(!ram_kv || qsa_spec.is_some(), "CHERRY_RAM_KV needs --qsa <indexer>: only QSA-masked passes may read a host pool");
+        let mut pa = Arena::new(if ram_kv { Place::Host } else { Place::DeviceOnly }, 0);
         let pool = pa.alloc(&g, npages * page_bytes)?;
         std::mem::forget(pa);
+        if ram_kv {
+            // same guarantee qsa_ram_evict gives the bench-ram cells: never-written pages read as zeros
+            let zero = vec![0u8; 1 << 20];
+            for o in (0..npages * page_bytes).step_by(zero.len()) {
+                let n = zero.len().min(npages * page_bytes - o);
+                pool.write::<u8>(o, &zero[..n]);
+            }
+            eprintln!("{}: ram-kv: KV pool pinned in host RAM, VRAM freed: {} MiB", g.name, npages * page_bytes >> 20);
+        }
         let kvdesc = {
             let mut d = String::new();
             for s in 0..8 {
@@ -980,7 +995,7 @@ impl Card {
         }
         let tune = std::cell::RefCell::new(crate::tune::Tune::load(&g.pci));
         Ok(Card { kvf, page_bytes, slot_off, tail, tail_cap, sealed, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default(), draft, dcache: Default::default(), sparse, sparse_on: std::cell::Cell::new(sp_on), sparse_ctx,
-            qsa, qsa_on: std::cell::Cell::new(true), ram: std::cell::Cell::new(0), ram_host: Default::default(), qsa_frontier: (0..nres).map(|_| std::cell::Cell::new(0)).collect(), qsa_disarmed: (0..nres).map(|_| std::cell::Cell::new(false)).collect(), vision })
+            qsa, qsa_on: std::cell::Cell::new(true), ram: std::cell::Cell::new(if ram_kv { pool.addr } else { 0 }), ram_host: Default::default(), qsa_frontier: (0..nres).map(|_| std::cell::Cell::new(0)).collect(), qsa_disarmed: (0..nres).map(|_| std::cell::Cell::new(false)).collect(), vision })
     }
 
     /// the pool base every attention/commit/seal visit pushes: the VRAM pool, or once
@@ -1757,11 +1772,26 @@ impl Engine {
             None
         };
         if let (Some(i), Some(qs)) = (qsa_full, c.qsa.as_ref()) {
-            // KB computes this pass's completed blocks (reads the OLD tail; grid.y covers new blocks
-            // per run, 2 blocks per workgroup); KT then appends the run's last rows to the tail.
-            let push = Push::new().p(b.nrm[1].addr).p(qs.kt.addr).p(qs.kc.addr).p(qs.w.addr).p(k.tick).u(qs.nblk);
-            let pk = g.pipe("qsa_k", &[i as u32, 1])?;
-            rec.dispatch(g, &pk, &push, (8, (k.n / 4 + 3) as u32, 1));
+            // KB* computes this pass's completed blocks (reading the OLD tail), then KT appends the
+            // run's last rows to the tail. Two shapes (L-017b): the prefill KB is block-parallel
+            // (2 blocks/workgroup, whole 2304-dim dot per lane pair); the DECODE shape splits the dot
+            // EIGHT ways over grid.z into the kps partials + a finalize (a decode step appends <= 3
+            // blocks per run: the old single-workgroup-per-block stream was 1152 dependent dword
+            // iterations deep and latency-bound at ~34 GB/s). The sliced path stores partials in a
+            // 64-entry block window (blk & 63), so it needs <= 32 new blocks per run: n/4 + 3 <= 32,
+            // n <= 116 (decode rows and small tail chunks; bigger visits keep the prefill shape).
+            // CHERRY_QSA_KB=0 pins the old shape everywhere.
+            let sliced = k.n <= 116 && std::env::var("CHERRY_QSA_KB").map_or(true, |v| v != "0");
+            let push = Push::new().p(b.nrm[1].addr).p(qs.kt.addr).p(qs.kc.addr).p(qs.w.addr).p(k.tick).u(qs.nblk).p(qs.kps.addr);
+            if sliced {
+                let pk = g.pipe("qsa_k", &[i as u32, 2])?;
+                rec.dispatch(g, &pk, &push, (8, (k.n / 4 + 3) as u32 * 2, 8));
+                let pk = g.pipe("qsa_k", &[i as u32, 3])?;
+                rec.dispatch(g, &pk, &push, (8, (k.n / 4 + 3) as u32, 1));
+            } else {
+                let pk = g.pipe("qsa_k", &[i as u32, 1])?;
+                rec.dispatch(g, &pk, &push, (8, (k.n / 4 + 3) as u32, 1));
+            }
             let pk = g.pipe("qsa_k", &[i as u32, 0])?;
             rec.dispatch(g, &pk, &push, (1, 1, 1));
         }
@@ -1851,32 +1881,36 @@ impl Engine {
                 rec.dispatch(g, &pb, &push, (64, k.n as u32, 1));
             }
         }
-        // L-017: the trained QSA indexer's own select chain (full slot, decode batch, rows <= SPARSE_ROWS):
-        // per-row query, per-block scores (sink/local +1e6), deterministic histogram top-K, then the read
-        // mask at 4-key granularity for attn3 (QGRAN = 2). spm bit 0 rides the L-009 apply path unchanged.
-        let mut qmask = 0u64;
-        let mut qgran = 3u32;
+        // L-017 / L-017b: the trained QSA indexer's own select chain (full slot, decode batch, rows <=
+        // SPARSE_ROWS): per-row query, per-block scores (sink/local +1e6), deterministic histogram top-K
+        // emitting the compact sel[] block-id list. L-017b: qsa_mask + the attn3 whole-context spm scan
+        // are GONE - attn_qsa gathers exactly the sel blocks directly (grid fixed per visit, depth-
+        // independent), so this visit writes no mask and sets no spm bit (an AUX_NO_ATTN3 debug run
+        // simply falls back to dense attn2 over the selected slot).
+        let mut qattn = 0u32; // attn_qsa split count (0: this visit runs the dense attn3 path)
+        let mut qsel = 0u64;
+        let mut qcap = (0u32, 0u32); // (score capacity in blocks, budget K) for attn_qsa
         if let (Some(i), Some(qs)) = (qsa_full, c.qsa.as_ref()) {
             if !pf && k.n <= SPARSE_ROWS {
                 let ncap = k.n as u32;
                 let qi = qs.qi.addr + (i as u64) * (8 * 512 * 4);
                 let sco = qs.score.addr + (i as u64) * (8 * qs.nblk as u64 * 4);
-                // qsa_q: raw GEMV, 8 workgroups x 64 slots (the per-head RMS scale is folded into qsa_score)
+                // qsa_q: raw GEMV, grid (slot octet, half) x 16-lane slot groups (RMS folded into qsa_score)
                 let pq = g.pipe("qsa_q", &[i as u32])?;
                 let push = Push::new().p(b.nrm[0].addr).p(qi).p(qs.w.addr).p(k.tick).u(ncap);
-                rec.dispatch(g, &pq, &push, (8, 1, 1));
+                rec.dispatch(g, &pq, &push, (8, 2, 1));
                 let ps = g.pipe("qsa_score", &[i as u32])?;
                 let push = Push::new().p(qi).p(qs.kc.addr).p(qs.w.addr).p(sco).p(k.tick).u(qs.nblk).u(qs.cfg.sink).u(qs.cfg.local).u(ncap);
                 rec.dispatch(g, &ps, &push, (qs.nblk.div_ceil(256), k.n as u32, 1));
                 let pl = g.pipe("qsa_sel", &[i as u32])?;
                 let push = Push::new().p(sco).p(qs.sel.addr).p(k.tick).u(qs.nblk).u(qs.cfg.kblk).u(i as u32).u(ncap);
                 rec.dispatch(g, &pl, &push, (k.n as u32, 1, 1));
-                let pm = g.pipe("qsa_mask", &[i as u32])?;
-                let push = Push::new().p(qs.sel.addr).p(qs.mask.addr).p(k.tick).u(2048u32).u(qs.cfg.kblk).u(qs.cfg.sink).u(qs.cfg.local).u(i as u32).u(ncap);
-                rec.dispatch(g, &pm, &push, (k.n as u32, 1, 1));
-                spm |= 1;
-                qmask = qs.mask.addr;
-                qgran = 2;
+                // attn_qsa's key list is 4 x n_sel block slots + the exact window [max(kme, 4 nblk_g), pos]:
+                // <= 4K + 1056 keys worst case (the 1056 term covers cache-clamped bench depths, see the
+                // kernel), so the split count and grid are constant for the whole visit.
+                qattn = (4 * qs.cfg.kblk.min(qs.nblk) + 1056 + 511) / 512;
+                qsel = qs.sel.addr;
+                qcap = (qs.nblk, qs.cfg.kblk);
             }
         }
         let p = g.pipe("attn2", &sp)?;
@@ -1904,8 +1938,7 @@ impl Engine {
             .u((c.kvf.ntslots() * 2 * c.tail_cap * 2048) as u32)
             .f(1.0 / (hp.hd as f32).sqrt())
             // L-009: attn3 sparse fields (unused by attn2): mask, exact-mass dump buffer, spm bits.
-            // L-017: with the QSA chain live this visit's mask is the indexer's 4-key mask.
-            .p(if qmask != 0 { qmask } else { spv.map_or(0, |sb| sb.mask.addr) })
+            .p(spv.map_or(0, |sb| sb.mask.addr))
             .p(spv.filter(|sb| sb.mass).map_or(0, |sb| sb.mass_buf.addr))
             .u(spm);
         // the commit writes cache cells >= each row's base; attention reads cells < base and the batch planes. Ring
@@ -1942,6 +1975,31 @@ impl Engine {
                 .u((c.kvf.ntslots() * 2 * c.tail_cap * 2048) as u32)
                 .f(1.0 / (hp.hd as f32).sqrt());
             rec.dispatch(g, &pp, &pushp, (k.n.div_ceil(21) as u32, 8, 1));
+        } else if qattn != 0 {
+            // L-017b: the QSA visit gathers its keys from the compact sel list (no attn3 scan, no mask):
+            // grid (splits, 8 kv heads, rows) is fixed per visit; partials land in the attn3 part layout
+            // with nch = splits, folded by attn_qsa_merge. KQ/VQ/KVB/VVB specs as attn3; KMAX = 512 keys.
+            let pq = g.pipe("attn_qsa", &[sp[0], sp[1], sp[2], sp[3], 512, 4])?;
+            let pushq = Push::new()
+                .p(b.q.addr)
+                .p(b.tab.addr)
+                .p(b.bkv.addr)
+                .p(base)
+                .p(b.part.addr)
+                .p(k.tick)
+                .p(c.page_bytes as u64)
+                .p(so)
+                .p(qsel)
+                .u(NMAX as u32)
+                .u(slot)
+                .u(40)
+                .u(RING as u32)
+                .u(qcap.0)
+                .u(qcap.1)
+                .u(qattn)
+                .u(hp.extent as u32)
+                .f(1.0 / (hp.hd as f32).sqrt());
+            rec.dispatch(g, &pq, &pushq, (qattn, 8, k.n as u32));
         } else if !self.emu && std::env::var("AUX_NO_ATTN3").is_err() {
             // decode: a key per thread, K rows read whole (attn2 splits a key over 16 lanes)
             // shared arrays sized for the largest chunk this batch size can produce at the longest context
@@ -1950,7 +2008,7 @@ impl Engine {
             let ck = attn_chunk(k.n, MAXPAGES * 256, if which == 0 { ckf_min() } else { 256 }).0;
             let want = if which == 0 { k.maxkeys.0 as usize } else { k.maxkeys.1 as usize };
             let kmax = if want == 0 { ck } else { ck.min(want) }.next_power_of_two().clamp(256, 1024);
-            let p3 = g.pipe("attn3", &[sp[0], sp[1], sp[2], sp[3], kmax as u32, 4, qgran])?;
+            let p3 = g.pipe("attn3", &[sp[0], sp[1], sp[2], sp[3], kmax as u32, 4])?;
             rec.dispatch_indirect(g, &p3, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
         } else {
             rec.dispatch_indirect(g, &p, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
@@ -1961,9 +2019,17 @@ impl Engine {
             rec.dispatch(g, &pc, &pushc, (k.n as u32, 1, 1));
         }
         rec.group_end(g);
-        let p = g.pipe("attn_merge", &[])?;
-        let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).p(b.gte.addr).u(window).u(which).u(rot).u(spv.filter(|s| s.bg && !s.mass).map_or(0, |_| 1));
-        rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
+        if qattn != 0 {
+            // L-017b: the attn_qsa partials live in their own nch = qattn split space, not the tick's
+            // dense (ck, nch) - fold them with the sink / gate logic of attn_merge in the _merge variant.
+            let pm = g.pipe("attn_qsa_merge", &[])?;
+            let pushm = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).p(b.gte.addr).u(qattn).u(which).u(rot);
+            rec.dispatch(g, &pm, &pushm, (k.n as u32, 24, 1));
+        } else {
+            let p = g.pipe("attn_merge", &[])?;
+            let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).p(b.gte.addr).u(window).u(which).u(rot).u(spv.filter(|s| s.bg && !s.mass).map_or(0, |_| 1));
+            rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
+        }
 
         }
         // output projection (the gate is applied in attn_merge); post-attention convolution into the residual: the
@@ -2648,7 +2714,13 @@ impl Engine {
     pub fn qsa_ram_evict(&mut self, pages_copy: usize, pages_total: usize) -> Result<()> {
         let c = &self.card;
         anyhow::ensure!(c.qsa.is_some(), "the RAM pool needs --qsa (only masked passes can read it)");
-        ensure!(c.ram.get() == 0, "the KV pool is already host-resident");
+        if c.ram.get() != 0 {
+            // L-017b --ram-kv boot: the pool is already a pinned host arena covering npages; a
+            // request inside that footprint (the bench-ram path) is the no-op it describes
+            ensure!(pages_copy == 0 && pages_total <= c.npages, "the KV pool is already host-resident (evict({pages_copy}, {pages_total}) vs boot pool {} pages)", c.npages);
+            eprintln!("{}: KV pool already host-resident (--ram-kv): {pages_total} pages reused", c.g.name);
+            return Ok(());
+        }
         ensure!(pages_copy <= pages_total && pages_total > 0 && pages_total <= MAXPAGES, "bad eviction range {pages_copy}/{pages_total}");
         let pb = c.page_bytes;
         // One pinned host arena for the whole pool: Cache.base stays a plain device address (host

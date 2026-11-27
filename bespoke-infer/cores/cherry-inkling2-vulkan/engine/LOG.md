@@ -1054,3 +1054,67 @@
   ~64k depth, +10 % at 131k, top-1 1.000 there; `--ram-evict` (probe/bench) proves the host-RAM pool: 512k
   tokens at 21.4 ms/step. Default deployment unchanged: dense, bit-identical. Not adopted: host pool in
   production serve (v2), >131k real prefill (pre-existing wedge, separate entry).
+
+## L-017b · QSA gather attention + chain roofline + `--ram-kv` boot (Stage 17b) - dense default untouched
+- **Change:** `attn_qsa.comp` + `attn_qsa_merge.comp` replace the attn3-spm masked read on QSA decode
+  visits (deleting `qsa_mask.comp`, the 4-key mask slice and attn3's QGRAN plumbing): ONE
+  depth-invariant dispatch per visit over the compact `sel[]` list - workgroup (chunk, kv-head, row)
+  gathers KMAX=512 keys of [sel-blocks below kme] ++ [exact window kme..pos], kme =
+  (pos+1-1024)&~31 = attn3's spm read set exactly (`CHERRY_QSA_K=16384` -> every block selected ->
+  KL vs dense 2e-6, top-1 1.0: the gather reproduces dense attention bit-tight modulo summation
+  order), one attn3-shape partial + the `_merge` fold (sink 0, Hadamard rot&4, sigmoid gate).
+  nch = ceil((4*min(K,nblk)+1056)/512) is constant per visit: O(K+1024) attention work at any
+  depth and unselected KV rows never touched - the point for the host pool. AUX_NO_ATTN3 + QSA now
+  falls back to dense attn2 (documented).
+- **Chain roofline:** `qsa_k` decode split KBs (grid.z = 8 E-slices of the 2304-dot -> `kps` partials
+  arena, `Place::Host`-free 4 MiB) + KBf finalize (8-partial sum, RMS eps 1e-6, f16 pack); gate
+  `k.n <= 116` keeps the 64-entry blk&63 window collision-free, `CHERRY_QSA_KB=0` pins the prefill
+  shape. `qsa_q`: grid (8,2), 16-lane groups per slot, one 16 B f16x8 load/lane/iter, 4-xor fold.
+  `qsa_score`: wavefront per 4 blocks x 16-lane dim groups, one 16 B kc load/head-group, Q register
+  staged. `qsa_sel`: vec4 score walks + 4 per-wave histogram slices.
+- **Latent L-017 bugs found while validating (all fixed):** `qsa_score` SQR staging wrote
+  `SQR[t >> 6u * 4u]` - GLSL binds `*` tighter than `>>`, so all four waves wrote slots 0..3 and the
+  head sums read uninitialized 4..15; and the RMS loop's pair term `Q[e + 256]` read past the
+  512-float LDS array (neighbour garbage, double-count). Together: random per-workgroup NaN head
+  weights -> EVERY non-forced block score NaN -> the histogram select degenerated to forced
+  sink/local + a key-0-bin fill of the first ~444 blocks. L-017's gates passed anyway because the
+  exact 1024-window + forced blocks carry short-range quality (on the rebuilt deep32768 corpus the
+  old binary scores top-1 0.75 vs the fixed chain's 1.00 at identical inputs). Also fixed: `qsa_k`
+  KBf RMS `red[t>>6] = acc*acc` per-lane race (-> subgroupAdd); `qsa_sel` pass-2 histogram zeroing
+  covered 64/256 per slice; sliced-KB gate 244 -> 116 rows.
+- **`--ram-kv` boot (new CLI flag -> `CHERRY_RAM_KV`):** the KV pool boots as ONE pinned `Place::Host`
+  arena instead of VRAM (same page count, memset zero like `qsa_ram_evict` guarantees, boot line
+  "VRAM freed: 3711 MiB", sysfs 15744 -> 12033 MiB); `qsa_ram_evict` reuses the boot arena
+  (bench-ram works on a ram-kv boot); dense decode keeps refusing a host pool.
+- **Measurements (arms inside one run are fair pairs; the machine clock-drifted hard across the
+  day - the 32k dense arm measured 14.48...16.60 ms/step in four identical runs, dense@131k
+  17.90...20.14 - cross-run ms are indicative only):**
+  | depth | config | ms/step | KL mean | KL med/p90 | top-1 |
+  | --- | --- | ---: | ---: | --- | ---: |
+  | 32k | dense | 16.60 | - | - | - |
+  | 32k | QSA 512 | **16.37** | 0.660 | 0.147 / 0.857 | 0.938 |
+  | 32k | QSA 512, host pool | 17.14 | 0.505 | 0.154 / 0.845 | 0.938 |
+  | 131k | dense | 20.14 | - | - | - |
+  | 131k | QSA 512 | **16.66** | 0.246 | 0.050 / 0.484 | 0.938 |
+  | 131k | QSA 512, host pool | 17.45 | 0.251 | 0.053 / 0.500 | 0.938 |
+  | 256k | QSA 512, host pool (synthetic `bench-ram`) | 18.29 | timing only | - | - |
+  | 512k | QSA 512, host pool (synthetic `bench-ram`) | 18.54 | timing only | - | - |
+  Per-kernel (decode-only AUX_PROF, 32k, inflated scale): attn3-masked 1.10 + attn_merge 0.29 ->
+  attn_qsa 0.26 + attn_qsa_merge 0.02; qsa_k 0.88 -> 0.18, qsa_q 0.87 -> 0.09, qsa_score 0.32 ->
+  0.09, qsa_sel 0.37 -> 0.29, qsa_mask 0.01 -> gone: chain 3.06 -> 0.93 ms/step. QSA beats dense at
+  32k for the first time (-1.4 %) and by -17 % at 131k; host-pool penalty at 131k shrank to +0.8 ms
+  (was +2.3). 256k/512k real prefill stays blocked by the pre-existing dense-prefill ring wedge.
+- **Gates (deployed binary, CHERRY_KV=balanced CHERRY_KV_TAIL=0 CHERRY_RESERVE_MIB=768, QSA OFF,
+  all exit 0):** selftest ok incl. vision cos floors; selftest --filter vision 6/6; decode-check x 2
+  fresh processes all reps identical; multi-check (short/long/deep32768, len 64 chunk 16) max
+  |dlogit| 0.000e0; state-check bit-identical; park-check all moves bit-identical (ctx 2048 +
+  16384); spec-check on long + deep131072-head and deep131072@130992 widths 0,3,5,7: 0 mismatches,
+  max |dlogit| 0.00e0; spec-mt long + deep131072: PASS (hot + snapshot resumes >= 25 %). Dense
+  path: zero shader files changed (attn2/attn3/attn_merge/kv byte-identical to L-017); QSA-only
+  engine edits are env/flag-gated. `--ram-kv` boot verified standalone (1212 pages host pool,
+  VRAM 15744 -> 12033 MiB, "VRAM freed: 3711 MiB", bench-ram reuse path ok).
+- **Verdict:** **ADOPTED** - QSA decode is now faster than dense at every measured depth
+  (32k -1.4 %, 131k -17 %) and the host-RAM pool costs only +0.8 ms/step at 131k; 512k decodes at
+  18.5 ms/step (was 21.4). The NaN-scorer fix makes the trained indexer actually select for the
+  first time (same-corpus same-input top-1 1.000 vs the old binary's 0.75 at 32k). Dense default
+  untouched: all gates green, deploy boot byte-identical.

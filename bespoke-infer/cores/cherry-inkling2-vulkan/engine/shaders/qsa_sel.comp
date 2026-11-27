@@ -1,12 +1,16 @@
 #version 460
-// QSA top-K block selection (plan L-017): deterministic 2-pass 8+8-bit histogram select over the
-// score row's blocks [0, nblk_g) - the same algorithm as strata-inkling2's k_qsa_select_topk:
-// pass 1 finds the 8-bit bin holding the K-th largest, pass 2 the 8-bit sub-bin within it, then
-// emit strictly above the 16-bit threshold and fill at the threshold, capped at K. Scores are
-// non-negative (relu sums / the fixed 1e6), so IEEE bits of a non-negative float are order-
-// isomorphic to the value. sel[(row * 8 + slot) * K + k] = block id or -1.
-// When nblk_g <= K every block is selected (dense: the mask covers every sub-block, so the
-// attention reads everything exactly as the dense path would).
+// QSA top-K block selection (plan L-017, L-017b roofline): deterministic 2-pass 8+8-bit histogram
+// select over the score row's blocks [0, nblk_g) - the same selection ALGORITHM as strata-inkling2's
+// k_qsa_select_topk and L-017 (pass 1 finds the 8-bit bin holding the K-th largest, pass 2 the 8-bit
+// sub-bin within it, then emit strictly above the 16-bit threshold and fill at the threshold, capped
+// at K). Scores are non-negative (relu sums / the fixed 1e6), so IEEE bits of a non-negative float
+// are order-isomorphic to the value. sel[(row * 8 + slot) * K + k] = block id or -1.
+// When nblk_g <= K every block is selected (dense: attn_qsa reads every block, and the window path
+// covers the whole context).
+// L-017b roofline: the score row is walked vec4 (float4 per lane per iteration - 4x fewer dependent
+// iterations than the scalar row walk), and pass-1/2 histograms split into 4 LDS slices (one per
+// wave) to cut bank conflicts, merged after each pass. Determinism of the SELECTED SET is unchanged
+// (same thresholds; within-threshold-bin emission order was already atomic-order, as in L-017).
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 
@@ -21,11 +25,14 @@ layout(push_constant, scalar) uniform P {
     uint ncap;
 } p;
 
-shared uint hist[256];
+shared uint hist[4][256];   // per-wave slices (conflict-shrunk), merged for the bin scans
 shared uint s_hi;      // pass-1 winning bin and the count strictly above it
 shared uint s_cnt;
 shared uint s_thresh;  // 16-bit threshold key
 shared uint s_out;     // emission counter
+
+// 16-bit order key of a score (0 for the -0/0/never-scored entries: they lose to any positive)
+uint key16(float v) { return v > 0.0 ? (floatBitsToUint(v) >> 16) : 0u; }
 
 void main() {
     const uint r = gl_WorkGroupID.x;
@@ -42,57 +49,96 @@ void main() {
         return;
     }
     const uint64_t scb = p.score + uint64_t(r) * uint64_t(p.nblk) * 4ul;
+    const uint wave = t >> 6;
 
-    hist[t] = 0u;
+    for (uint i = t & 63u; i < 256u; i += 64u) hist[wave][i] = 0u;   // every wave zeroes its full slice
     barrier();
-    for (uint b = t; b < nblk_g; b += 256u) {
-        const uint key = F32(scb).v[b] > 0.0 ? (floatBitsToUint(F32(scb).v[b]) >> 16) : 0u;
-        atomicAdd(hist[key >> 8], 1u);
+    // pass 1: coarse histogram of the high byte, vec4 over the row
+    for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
+        vec4 v = vec4(0.0);
+        uint b = 4u * b4;
+        if (b + 3u < nblk_g) v = V4(scb).v[b4];
+        else {
+            if (b < nblk_g) v.x = F32(scb).v[b];
+            if (b + 1u < nblk_g) v.y = F32(scb).v[b + 1u];
+            if (b + 2u < nblk_g) v.z = F32(scb).v[b + 2u];
+        }
+        atomicAdd(hist[wave][key16(v.x) >> 8], 1u);
+        atomicAdd(hist[wave][key16(v.y) >> 8], 1u);
+        atomicAdd(hist[wave][key16(v.z) >> 8], 1u);
+        atomicAdd(hist[wave][key16(v.w) >> 8], 1u);
     }
     barrier();
     if (t == 0u) {
         uint acc = 0u, hi = 0u, c = 0u;
         for (uint i = 255u; i >= 1u; --i) {
-            if (acc + hist[i] >= K) { hi = i; break; }
-            acc += hist[i];
+            uint ci = hist[0][i] + hist[1][i] + hist[2][i] + hist[3][i];
+            if (acc + ci >= K) { hi = i; break; }
+            acc += ci;
         }
         s_hi = hi;
         s_cnt = acc;
     }
     barrier();
     const uint hi_bin = s_hi;
-    hist[t] = 0u;
+    for (uint i = t & 63u; i < 256u; i += 64u) hist[wave][i] = 0u;
     barrier();
-    for (uint b = t; b < nblk_g; b += 256u) {
-        const uint key = F32(scb).v[b] > 0.0 ? (floatBitsToUint(F32(scb).v[b]) >> 16) : 0u;
-        if ((key >> 8) == hi_bin) atomicAdd(hist[key & 255u], 1u);
+    // pass 2: fine histogram inside the winning coarse bin
+    for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
+        vec4 v = vec4(0.0);
+        uint b = 4u * b4;
+        if (b + 3u < nblk_g) v = V4(scb).v[b4];
+        else {
+            if (b < nblk_g) v.x = F32(scb).v[b];
+            if (b + 1u < nblk_g) v.y = F32(scb).v[b + 1u];
+            if (b + 2u < nblk_g) v.z = F32(scb).v[b + 2u];
+        }
+        uint kx = key16(v.x); if ((kx >> 8) == hi_bin) atomicAdd(hist[wave][kx & 255u], 1u);
+        uint ky = key16(v.y); if ((ky >> 8) == hi_bin) atomicAdd(hist[wave][ky & 255u], 1u);
+        uint kz = key16(v.z); if ((kz >> 8) == hi_bin) atomicAdd(hist[wave][kz & 255u], 1u);
+        uint kw = key16(v.w); if ((kw >> 8) == hi_bin) atomicAdd(hist[wave][kw & 255u], 1u);
     }
     barrier();
     if (t == 0u) {
         const uint rem = K - s_cnt;
         uint acc = 0u, lo = 0u;
         for (uint i = 255u; i >= 1u; --i) {
-            if (acc + hist[i] >= rem) { lo = i; break; }
-            acc += hist[i];
+            uint ci = hist[0][i] + hist[1][i] + hist[2][i] + hist[3][i];
+            if (acc + ci >= rem) { lo = i; break; }
+            acc += ci;
         }
         s_thresh = (hi_bin << 8) | lo;
         s_out = 0u;
     }
     barrier();
     const uint thresh = s_thresh;
-    for (uint b = t; b < nblk_g; b += 256u) {
-        const uint key = F32(scb).v[b] > 0.0 ? (floatBitsToUint(F32(scb).v[b]) >> 16) : 0u;
-        if (key > thresh) {
-            const uint i = atomicAdd(s_out, 1u);
-            if (i < K) I32(selb).v[i] = int(b);
+    for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
+        vec4 v = vec4(0.0);
+        uint b = 4u * b4;
+        if (b + 3u < nblk_g) v = V4(scb).v[b4];
+        else {
+            if (b < nblk_g) v.x = F32(scb).v[b];
+            if (b + 1u < nblk_g) v.y = F32(scb).v[b + 1u];
+            if (b + 2u < nblk_g) v.z = F32(scb).v[b + 2u];
         }
+        uint kx = key16(v.x); if (kx > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b); }
+        uint ky = key16(v.y); if (ky > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 1u); }
+        uint kz = key16(v.z); if (kz > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 2u); }
+        uint kw = key16(v.w); if (kw > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 3u); }
     }
     barrier();
-    for (uint b = t; b < nblk_g; b += 256u) {
-        const uint key = F32(scb).v[b] > 0.0 ? (floatBitsToUint(F32(scb).v[b]) >> 16) : 0u;
-        if (key == thresh) {
-            const uint i = atomicAdd(s_out, 1u);
-            if (i < K) I32(selb).v[i] = int(b);
+    for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
+        vec4 v = vec4(0.0);
+        uint b = 4u * b4;
+        if (b + 3u < nblk_g) v = V4(scb).v[b4];
+        else {
+            if (b < nblk_g) v.x = F32(scb).v[b];
+            if (b + 1u < nblk_g) v.y = F32(scb).v[b + 1u];
+            if (b + 2u < nblk_g) v.z = F32(scb).v[b + 2u];
         }
+        uint kx = key16(v.x); if (kx == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b); }
+        uint ky = key16(v.y); if (ky == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 1u); }
+        uint kz = key16(v.z); if (kz == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 2u); }
+        uint kw = key16(v.w); if (kw == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 3u); }
     }
 }

@@ -20,6 +20,10 @@ struct Cli {
     /// QSA indexer weights file (plan L-017): opt-in trained sparse attention; sets CHERRY_QSA
     #[arg(long)]
     qsa: Option<PathBuf>,
+    /// L-017b: boot with the KV pool in pinned host RAM instead of VRAM (needs --qsa): the page
+    /// count is unchanged, the VRAM it would occupy stays free, only QSA-masked passes may run
+    #[arg(long)]
+    ram_kv: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -268,6 +272,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Some(p) = &cli.qsa {
         std::env::set_var("CHERRY_QSA", p);
+    }
+    if cli.ram_kv {
+        std::env::set_var("CHERRY_RAM_KV", "1");
     }
     match cli.cmd {
         Cmd::BenchDepth { depths, seqs, steps } => {

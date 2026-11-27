@@ -67,8 +67,8 @@ pub struct Qsa {
     pub score: Slice,
     /// [row][slot][K] i32 selected blocks (-1 pad)
     pub sel: Slice,
-    /// [(row * 64 + slot * 8 + kvh)][2048] u32 mask words, 1 bit per 4-key sub-block (attn3 QGRAN=2)
-    pub mask: Slice,
+    /// L-017b decode block-key scratch [res][slot][64 blk][8 E-slice][128 dim] f32 (qsa_k KBs/KBf)
+    pub kps: Slice,
 }
 
 impl Qsa {
@@ -121,10 +121,11 @@ impl Qsa {
         let qi = warena.alloc(g, 8 * QSA_NFULL * (QSA_HIDX * QSA_DIDX * 4))?;
         let score = warena.alloc(g, 8 * QSA_NFULL * (nblk as usize) * 4)?;
         let sel = warena.alloc(g, 8 * QSA_NFULL * (cfg.kblk as usize) * 4)?;
-        // the attn3 mask slice stride is fixed at 2048 words (262144 keys / 4 / 32) for QGRAN = 2
-        const MASK_WORDS: usize = 262144 / 4 / 32;
-        let mask = s.alloc(g, 8 * 64 * MASK_WORDS * 4)?;
-        Ok(Qsa { cfg, nblk, warena, w, kc, kt, qi, score, sel, mask })
+        // L-017b: decode-side block-key partials (8 E-slices x 128 dims per (res, slot, block-window
+        // slot); a decode visit appends at most n/4 + 1 blocks per run, so the 64-entry window cannot
+        // alias within one visit). L-017's 4-key attn3 mask buffer is gone: attn_qsa reads sel directly.
+        let kps = s.alloc(g, nres * QSA_NFULL * 64 * 8 * QSA_DIDX * 4)?;
+        Ok(Qsa { cfg, nblk, warena, w, kc, kt, qi, score, sel, kps })
     }
 
     /// VRAM the caches take for `ctx` tokens on `nres` slots (pool-fit arithmetic).
@@ -136,7 +137,7 @@ impl Qsa {
             + 8 * QSA_NFULL * QSA_HIDX * QSA_DIDX * 4
             + 8 * QSA_NFULL * nblk * 4
             + 8 * QSA_NFULL * cfg.kblk as usize * 4
-            + 8 * 64 * (262144 / 4 / 32) * 4
+            + nres * QSA_NFULL * 64 * 8 * QSA_DIDX * 4
     }
 }
 
