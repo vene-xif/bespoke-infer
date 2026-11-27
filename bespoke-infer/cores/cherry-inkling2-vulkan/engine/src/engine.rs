@@ -3375,6 +3375,22 @@ impl Engine {
         };
         gpu::submit(&c.g, c.g.cq, cb, c.fences[0])?;
         gpu::wait(&c.g, c.fences[0], 500_000)?;
+        // L-019a: the draft pass above has now consumed the guarded conv rewind (it is prepended to the
+        // draft record and applied first), so retire the device-side flag right here. Every committed /
+        // verify pass is recorded with the rewind guard prepended (`record_into`, spec != 0) and obeys
+        // whatever `ctl[3]` says at replay time; without this clear the flag survives a fully-accepted
+        // round (whose draft wrote it while the round before had rejected) until either the next draft
+        // overwrites it or a flush happens. The one window where neither comes first is the speculation
+        // worker's room==1 tail: rounds stop (w capped to 0 by the token budget) while the job stays
+        // attached, and the final plain decode tick runs as a spec=1 committed pass - it would then
+        // replay the stale restore and roll the conv state back to the previous partial round's `keep`,
+        // computing this turn's LAST committed K/V row from stale conv taps. That row sits at the last
+        // position the next turn reuses (the turn's final token is sampled but never fed), so nothing
+        // ever rewrites it: every later turn on the prefix attends over one poisoned K/V row and
+        // diverges at the first near-tie (spec-mt deep131072: A2@43 / A3@43 / A4@28, deterministic).
+        // The verify pass of the round needs no re-apply: the draft pass ran first and the drafter
+        // never writes the target's conv state.
+        d.ctl.write(3, &[0u32; 1]);
         let ids = d.dids.read::<u32>(0, w * TOPK);
         c.tune.borrow_mut().save();
         Ok((0..w).map(|i| ids[i * TOPK]).collect())

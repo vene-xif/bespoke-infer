@@ -1186,3 +1186,60 @@
   gate that covers it is green. Commit carries shaders `attn3.comp`/`kv.glsl`/`kvarn_seal.comp`, `engine.rs`
   (tail-ring seal + tail_cap rule + CHERRY_KV_DUMP audit), `gpu.rs` (`copy_at` readbacks), `selftest.rs`
   (round-trip + populated fixtures), `main.rs` (`forward --stride`).
+
+## L-019a · spec-mt deep131072 losslessness red fix: stale guarded conv-rewind flag on the attached room==1 tail tick - FIXED
+
+- **Date:** 2026-11-27
+- **Root cause (the L-018 red - A2@gen43/A3@43/A4@28 prefix-reuse divergences - was one stale word, in the
+  engine loop, only reachable via a serve worker's attached plain tick):** `Engine::spec_draft` publishes the
+  pending conv-rewind to device ctl word 3 (`rewind`)/4 (`keep`) and `record_into` prepends the guarded
+  `d.rewind` to **every** pass recorded with `spec != 0`; `conv_rewind.comp` obeys `GU32(spec).v[3] != 0` at
+  replay. After a partial-accept round the flag stayed set for the round that consumes it, and a fully-accepted
+  round left it set past its consumer. When an attached job then hit `room == 1` (the worker caps
+  `w = min(spec_w, room-1)` to 0, so rounds stop while still attached), the last pending token was fed by a
+  plain decode tick recorded as a **spec=1 committed pass** - the stale ctl[3] made `spec_rewind_flush`'s
+  restore replay inside that commit pass: the tail row's K/V was computed from the *previous partial round's*
+  conv taps, so the committed K/V of the turn's last fed position was poisoned in every conv layer. That
+  position lives inside every later turn's reused prefix and is never rewritten -> deterministic late
+  divergence at the first near-tie (deep131072; the ref/long corpus just never hits one). A fresh-attach turn
+  never diverged because the tail-commit tick only exists at a spec'd job's end, and spec-check's engine-driven
+  rounds never produce one - which is why all pre-existing gates stayed green.
+- **Fix (one line):** `spec_draft` clears the device-side flag immediately after the draft pass
+  (`d.ctl.write(3, &[0u32; 1])` after the draft `submit+wait`): the draft pass is the single designed consumer
+  of a round's rewind, so verify-pass re-apply becomes a no-op and no stale-flag window can exist.
+  `spec_attach` (clears word 3), `spec_flush_rewind` and `spec_off` (clear after flush) unchanged.
+- **Evidence:** env-toggle bisection (removed with the fix): resumed turns decoding plain -> mismatches
+  bit-identical; attach + spec=1 prefill without draft rounds -> every turn clean; per-round verify-row log ->
+  the mismatched tokens were accepted drafts whose verify top-1 differed from the baseline row at the same
+  absolute position (real target-logit difference, not acceptance noise). Post-fix: spec-mt deep131072
+  0 mismatches on all six turns with both drafters (was 11/18/34 intuit, 47/42/34 stock).
+- **B2 acceptance "drop" was never a drafter bug:** B2's hot-attach acceptance == snapshot-restore == cold
+  fresh-attach (deep: 24.1 % / 24.1 % / 24.3 %; A-adjacent run makes B2 attach hot at 363 - identical).
+  Corpus-continuation acceptance varies by >30 % across regions (A2 48.7 % vs B2 24.1 % in one run); the old
+  floor (70 % of the *first* turn's acceptance) compared different content and false-failed B2.
+- **Gate redesign (`spec_mt`):** a third pass runs the same script with `max_seqs` 1, so every turn admits on a
+  fresh sequence - the per-turn fresh-attach acceptance anchor. Resumed-turn floors: >= 50 % of the SAME
+  turn's fresh-attach acceptance and >= 15 % absolute (guards the real failure mode - a drafter left aligned
+  to another conversation drafts at the random-guess rate, ~5-10 % measured). The floor deliberately does
+  not demand bit-exact drafter state after a snapshot restore: cold == hot == snapshot acceptance where the
+  hot path applies, and restore-vs-cold wobble (0.70x .. 1.35x) is bounded efficiency, not correctness.
+  The anchor pass is measurement-only: its branch turns (A4, B2) fork fresh, and a fresh full-prompt run vs
+  the checkpoint-fork world differs at deep131072 near-ties (first flip: A4 generated position 28) -
+  pre-existing plain-engine sensitivity (plain == spec within each world; state-check fork/park/rollback all
+  bit-identical), tracked as **L-019b**, not a speculation bug.
+- **Measured (deployed env `CHERRY_KV=balanced CHERRY_KV_TAIL=0 CHERRY_RESERVE_MIB=768`, boot exactly
+  1,088 KV pages / draft ctx 131,072; worst resumed/anchor acceptance ratio):**
+  | gate | intuit | stock |
+  | --- | --- | --- |
+  | spec-mt deep131072 --steps 64 | **PASS**, 0 mismatches x6 turns, worst 0.83 | **PASS**, 0 mismatches x6, worst 0.93 |
+  | spec-mt ref/long | **PASS**, 0 x6, worst 0.70 | - |
+  | spec-check long + deep131072-head widths 0,3,5,7 | 0 mismatches, max \|dlogit\| 0.00e0 | - |
+  Acceptance detail (deep, intuit): A1 40.5 % (== anchor), A2 hot 48.7 % (== anchor), B1 40.5 % (== anchor),
+  A3 snapshot 42.7 % vs anchor 51.4 %, A4 fork+snapshot **75.4 %** vs anchor 55.7 % (prefix contamination
+  had also been degrading drafts pre-fix), B2 snapshot 24.1 % vs anchor 24.3 %.
+- **Regression suite:** selftest, vision 6/6, decode-check x2, multi-check (short/long/deep32768),
+  state-check, park-check, spec-check both corpora - all green (engine change touches only the spec path).
+- **Verdict:** **ADOPTED** - multi-turn speculation losslessness is proven again on document-continuation
+  corpora for both drafters. Commit carries `engine/src/engine.rs` (the one-line flag clear) and `main.rs`
+  (fresh-anchor pass + acceptance floors). L-019b (fresh-vs-fork near-tie ulp sensitivity at 131k depth)
+  stays open as a plain-engine finding.
