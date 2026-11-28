@@ -492,8 +492,8 @@ impl Draft {
     /// 3 layer0 norm-rope + attention, 4 layer0 output + FFN, 5 layers 1..2 + final norm, 6 chain steps, 7 readback copy.
     pub fn record_range(&self, c: &Card, hp: &crate::model::Hp, emu: bool, rec: &mut Rec, w: usize, a: u32, b: u32) -> Result<()> {
         let g = &c.g;
-        let k8 = K { emu, c, hp, tick: self.dtick.addr, n: DBLOCK, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false };
-        let ko = K { emu, c, hp, tick: self.otick.addr, n: 1, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false };
+        let k8 = K { emu, c, hp, tick: self.dtick.addr, n: DBLOCK, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false, qsa_union: false };
+        let ko = K { emu, c, hp, tick: self.otick.addr, n: 1, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false, qsa_union: false };
         if a <= 0 && 0 < b {
             self.rewind(c, rec, g)?;
         }

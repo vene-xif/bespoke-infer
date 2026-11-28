@@ -6,7 +6,7 @@
 #include "common.glsl"
 float ldg(uint64_t base, uint64_t i) { return GF32(base + i * 4u).v[0]; }
 layout(local_size_x = 128) in;
-layout(push_constant, scalar) uniform P { uint64_t part, dst, tick, gate; uint nch, which, rot; } p;
+layout(push_constant, scalar) uniform P { uint64_t part, dst, tick, gate, uhead; uint nch, which, rot; } p;
 shared float H[128];
 shared float cm[1024];   // split maxes
 shared float ce[1024];   // exp(cm[c] - M)
@@ -15,9 +15,14 @@ void main() {
     if (r >= tick_n(p.tick)) return;
     uint g = h / 3u, j = h % 3u, d = gl_LocalInvocationID.x;
     uint64_t b = (uint64_t(r) * 8u + g) * p.nch;
+    uint nc = p.nch;
+    if (p.uhead != 0u) {
+        nc = U32(p.uhead).v[1] + 3u;
+        if (nc > p.nch) nc = p.nch;
+    }
     float M = 0.0, L, A = 0.0;   // M starts at the sink logit 0
     float mloc = 0.0;   // the sink logit
-    for (uint c = d; c < p.nch; c += 128u) {
+    for (uint c = d; c < nc; c += 128u) {
         float mc = ldg(p.part, uint64_t((b + c) * 392u + j));
         cm[c] = mc;
         mloc = max(mloc, mc);
@@ -25,7 +30,7 @@ void main() {
     M = wg_max(mloc);
     barrier();
     float lloc = 0.0;
-    for (uint c = d; c < p.nch; c += 128u) {
+    for (uint c = d; c < nc; c += 128u) {
         float e = exp(cm[c] - M);
         ce[c] = e;
         lloc += ldg(p.part, uint64_t((b + c) * 392u + 3u + j)) * e;
@@ -33,7 +38,7 @@ void main() {
     L = exp(-M) + wg_sum(lloc);
     barrier();
     uint64_t base_d = b * 392u + 8u + uint64_t(j) * 128u + d;
-    for (uint c = 0u; c < p.nch; ++c) A += ldg(p.part, base_d + uint64_t(c) * 392u) * ce[c];
+    for (uint c = 0u; c < nc; ++c) A += ldg(p.part, base_d + uint64_t(c) * 392u) * ce[c];
     float o = A / L;
     if ((p.rot & 4u) != 0u) {
         // undo the Hadamard rotation of V (the normalized transform is its own inverse)

@@ -146,9 +146,17 @@ reduction), `attn_pf` prefill, `attn2` fallback with
 the relative-bias table; sliding-window slots address 40 rings per set (`nsw = 40`);
 `CHERRY_ATTN_V1=1` selects the pre-L-003 attention kernels. The router's top-8 is a parallel rank-scatter.
 
-House style for gfx1030: fp32 math, codebooks and grids in LDS, native subgroup 32 (the engine requests wave64 only
-when the device supports it; RADV reports 32, so kernels run wave32), no repacking of GGUF blocks. Templates with
-tuned parameters; the autotuner sets them per exact shape and bucket (bespoke-infer rule).
+QSA decode uses per-row exact `sel[]` block lists. For 2..4 speculative verify rows of one sequence,
+L-024c D-UNION (`CHERRY_QSA_UNION=1`, default off until the end-to-end gates are green) merges those
+lists into ascending block entries with four-bit row masks. `attn_qsa_u` decodes each selected K/V key
+once for all active rows; the exact recent window stays in per-row `attn_qsa` chunks. `uhead[1] =
+ceil(U/32)` is the indirect grid and the window offset; all three writers/merge use the same fixed
+`nch_cap` partial stride. `nrow=1`, mixed sequences, prefill and ungatherable slots keep the original
+per-row path with a zero `uhead` pointer.
+
+House style for gfx1030: fp32 math, codebooks and grids in LDS, native subgroup 64 on RADV/NAVI21
+(four subgroups per 256-thread workgroup), no repacking of GGUF blocks. Templates with tuned parameters;
+the autotuner sets them per exact shape and bucket (bespoke-infer rule).
 
 | Family | Covers |
 |---|---|
@@ -264,3 +272,4 @@ Runs on the device's compute queue. One engine per machine.
 | Version | Date | Change | Why |
 |---|---|---|---|
 | 1 | 2026-11-24 | initial: single-GPU collapse of aux-inkling2-vulkan (all 48 slots one command buffer, 8 KV slots per page, 40 rings per set, NMB=1, desktop VRAM reserve, 256k pool, defaults slots=2 / kv=k6v6) | owner plan 2026-11-24 |
+| 1.1 | 2026-11-28 | L-024c exact D-UNION QSA gather for 2..4 same-sequence verify rows; one K/V decode per union key, fixed partial stride and indirect args barrier | remove duplicate host-pool reads without changing each row's selected key set |

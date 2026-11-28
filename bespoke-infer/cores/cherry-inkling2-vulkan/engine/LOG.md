@@ -2094,3 +2094,66 @@ no `/mnt/dura/inkling/lkg-L013` touch. Kernel-kb:
 gate now passes, but the 32k speed gate fails (+5.7 %) and no dense SWIZZLE arm beats s=1 by 3 %, so the
 plan's default-flip precondition is not met. No deploy, no :8088 restart, no bundle regeneration in this
 stage.
+
+## L-024c · exact D-UNION QSA gather: correct, GPUVM-safe, but rejected on speed (Stage 24c)
+
+2026-11-28. Built on `7331ea79`; service stopped for every GPU run. No deploy, no `:8088` restart,
+no bundle regeneration, and `/mnt/dura/inkling/lkg-L013` untouched. Kernel-kb:
+`records/2026-11-28_l024c-dunion_attempt01.md`.
+
+### Implementation
+
+- `qsa_union.comp`: per-row exact `sel[]` -> ascending union block entries with four-bit row masks;
+  `uhead[0]=U`, `uhead[1]=ceil(U/32)`, `qargs=(nu,8,1)`. Emission is guarded by
+  `pos < max_entries`, `max_entries=4*kblk+64`; invalid `nrow`, `nblk`, `k`, and `slot` fail closed.
+- `attn_qsa_u.comp`: 256 threads, `UC=32`, `NK=128`, 28,864 B LDS. One thread decodes each selected
+  K key once and dots all active rows; 16 lanes decode each V key once into `VT[16][128]`, then all
+  rows accumulate from LDS. `VSC==0xFFFFFFFF` skips the V read and writes zero. Per-sub-chunk outputs
+  stay in registers and are written once, avoiding partial-buffer read/modify/write across barriers.
+- `attn_qsa.comp`: appended `uhead` at byte 136 (144 B total); `kstride=0` window-only mode writes
+  chunks `nu..nu+2`. `attn_qsa_merge.comp`: `uhead` at byte 32 (52 B total), folds `nu+3` chunks;
+  the old path passes zero and keeps `nch=qattn`.
+- `engine.rs`: same-sequence 2..4-row gate, `kblk<=1024`, partial-byte bound, replay-key bit, explicit
+  `rec.barrier(g)` after `qsa_union`, then indirect `attn_qsa_u`. `nch_cap=ceil((4*kblk+64)/32)+3`
+  is shared by the union writer, window writer and merge. `nrow=1` never passes a union pointer.
+- Corrections found while proving the supplied blueprint: the scalar push is **148 B**, not 152 B
+  (`nrow` at 140, `scale` at 144); union entry indexing needs `c*UC`; V staging indexes `VT[grp]`,
+  not `VT[jj]`; block-format pool V must not enter the KVarN tail branch. These are covered by the
+  parity fixture rather than assumed.
+
+### Verification (RX 6900 XT, p0, `CHERRY_RESERVE_MIB=384`)
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3` + `spirv-val` | PASS for all four changed shaders; reflected push offsets 48 / 148 / 144 / 52 B |
+| `cargo build --release -p cherry-inkling2-vulkan -p bespoke-shell` | PASS |
+| `selftest --filter kv` | **0 FAIL**; new union scan/guards plus 7-format VRAM/host parity, key-set oracle, CPU reference, two byte-identical repeats all pass |
+| `spec-check ref/long --prompt 300 --steps 64 --widths 0,3 --draft intuit` | **0 mismatches**; max \|dlogit\| 3.51e-1 (pre-existing non-QSA-chain run variance) |
+| `spec-check ref/long --prompt 2040 --steps 64 --widths 0,3 --draft intuit` | **0 mismatches**; max \|dlogit\| 2.59e-1 |
+| `spec-check deep32768 --prompt 32000 --steps 64 --widths 0,3 --draft intuit` | Not a stable gate: union=1 runs gave 27 mismatches, then 0, then 48; union=0 gave 27, then 50, then 0. Toggle-off reproduces the same failure class and first divergence region; this is the recorded `qsa_sel` threshold-tie atomic-order nondeterminism, not a union-only mismatch. |
+| `spec-mt deep131072 --steps 64 --width 3 --draft intuit` | union=1 and union=0 **identical 259 failures**. These scripted turns stay at prompts 300..508 (`qsa_chain=false`), so D-UNION is never dispatched; the failure is independent of this change. |
+| `journalctl -b -k` since 20:45:52Z | **0** `amdgpu` page faults, timeouts, ring resets or device-loss lines |
+
+### 32k A/B (`AUX_PROF=1`, W=3, 64 emitted tokens, two interleaved runs per arm)
+
+Values below are medians converted from the profiler's ms/emitted-token to ms/verify-round using each
+run's acceptance histogram (`64 / sum(hist)`).
+
+| Cell | union=0 | union=1 |
+| --- | ---: | ---: |
+| `attn_qsa` (selected + window) | **7.738 ms/round** | 1.047 ms/round (window only) |
+| `qsa_union` | - | **21.160 ms/round** |
+| `attn_qsa_u` | - | **5.906 ms/round** |
+| union chain (`qsa_union + attn_qsa_u + window attn_qsa`) | **7.738** | **28.112 ms/round** |
+| total GPU sum | **32.978** | **52.976 ms/round** |
+| total wall | **41.271** | **63.226 ms/round** |
+
+The metadata kernel scans the full 262k-context `nblk=65536` capacity serially in thread 0 on every
+full-slot visit. Its 21.16 ms/round dominates the 5.91 ms/round shared gather and makes the chain
+**3.63x slower**; total GPU/wall are **1.61x / 1.53x slower**.
+
+**Verdict: REJECT for deployment; keep `CHERRY_QSA_UNION` default OFF.** The implementation is
+correct and GPUVM-safe in the kernel fixture, but the speed precondition fails decisively and the
+existing selection-tie / spec-mt gates are not green. Reopen only after a parallel or depth-bounded
+union metadata pass and deterministic D-DET selection gates. No live speeds were collected because
+the deploy condition was not met.

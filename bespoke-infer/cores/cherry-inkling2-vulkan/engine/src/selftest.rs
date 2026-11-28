@@ -1416,7 +1416,7 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
             .u(NMAX as u32).u(slot as u32).u(40).u(1056)
             .u(nsel as u32).u(nsel as u32).u(nch as u32).u(16)
             .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
-            .f(scale);
+            .f(scale).p(0u64);
         rec.dispatch(g, &p, &push, (nch as u32, 8, 1));
         rec.end(g)?;
         let fl = g.fence()?;
@@ -1560,6 +1560,353 @@ fn qsa_sel_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     }
     Ok((!ok) as usize)
 }
+
+fn qsa_submit(g: &Gpu, rec: &mut Rec) -> Result<()> {
+    rec.end(g)?;
+    let fl = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, fl)?;
+    gpu::wait(g, fl, 0)?;
+    unsafe { g.device.destroy_fence(fl, None) };
+    Ok(())
+}
+
+/// L-024c metadata / fail-closed gate for the sel -> union-header kernel.
+fn qsa_union_scan_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    use std::collections::BTreeMap;
+    let k = 128u32;
+    let nblk = 64u32;
+    let max_entries = 4 * k as usize + 64;
+    let sel = arena.alloc(g, 8 * 4 * k as usize * 4)?;
+    let uhead = arena.alloc(g, (8 + 4 * max_entries) * 4)?;
+    let qargs = arena.alloc(g, 12)?;
+    let tick = arena.alloc(g, 64)?;
+    tick.write(0, &[4u32, 1, 4, 0]);
+    let run = |nrow: u32, nblk: u32| -> Result<(Vec<u32>, Vec<u32>)> {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("qsa_union", &[])?;
+        let push = Push::new().p(sel.addr).p(uhead.addr).p(qargs.addr).p(tick.addr)
+            .u(nblk).u(k).u(0).u(nrow);
+        assert_eq!(push.0.len(), 48, "qsa_union push layout");
+        rec.dispatch(g, &p, &push, (1, 1, 1));
+        qsa_submit(g, &mut rec)?;
+        Ok((uhead.read::<u32>(0, 8 + max_entries), qargs.read::<u32>(0, 3)))
+    };
+    let mut bad = 0usize;
+    let rows = [
+        vec![3i32, 7, 11],
+        vec![3, 8, 11],
+        vec![3, 7, 12],
+        vec![8, 11, 12],
+    ];
+    let mut sw = vec![-1i32; 8 * 4 * k as usize];
+    for (r, row) in rows.iter().enumerate() {
+        sw[r * 8 * k as usize..r * 8 * k as usize + row.len()].copy_from_slice(row);
+    }
+    sel.write(0, &sw);
+    let (u1, a1) = run(4, nblk)?;
+    let (u2, a2) = run(4, nblk)?;
+    let mut want = BTreeMap::<u32, u32>::new();
+    for (r, row) in rows.iter().enumerate() {
+        for &b in row {
+            *want.entry(b as u32).or_default() |= 1u32 << r;
+        }
+    }
+    let nu = want.len().div_ceil(32) as u32;
+    let mut ok = u1[0] as usize == want.len() && u1[1] == nu
+        && a1 == [nu, 8, 1] && u1 == u2 && a1 == a2;
+    for (i, (&b, &mask)) in want.iter().enumerate() {
+        ok &= u1[8 + i] == ((mask << 16) | b);
+    }
+    if !ok {
+        bad += 1;
+        eprintln!("  qsa_union scan: U/nu {}/{} args {:?}, want {} / {nu}", u1[0], u1[1], a1, want.len());
+    }
+    for nrow in [1u32, 5] {
+        let (u, a) = run(nrow, nblk)?;
+        if u[0] != 0 || u[1] != 0 || a != [0, 8, 1] {
+            bad += 1;
+            eprintln!("  qsa_union nrow {nrow}: fail-closed header {:?}, args {:?}", &u[..2], a);
+        }
+    }
+    sw.fill(-1);
+    sw[0] = nblk as i32; // invalid id must be dropped
+    sw[8 * k as usize] = 1;
+    sel.write(0, &sw);
+    let (u, a) = run(4, nblk)?;
+    if u[0] != 1 || u[1] != 1 || u[8] != ((2u32 << 16) | 1) || a != [1, 8, 1] {
+        bad += 1;
+        eprintln!("  qsa_union OOB sel: header {:?}, first {:?}, args {:?}", &u[..2], u.get(8), a);
+    }
+    sw.fill(-1);
+    sw[0] = 65535;
+    sel.write(0, &sw);
+    let (u, a) = run(4, 65536)?;
+    if u[0] != 1 || u[1] != 1 || u[8] != ((1u32 << 16) | 65535) || a != [1, 8, 1] {
+        bad += 1;
+        eprintln!("  qsa_union block 65535: header {:?}, first {:?}, args {:?}", &u[..2], u.get(8), a);
+    }
+    eprintln!("{:9} scan/guards mismatches {} {}", "qsa_union", bad, if bad == 0 { "ok" } else { "FAIL" });
+    Ok(bad)
+}
+
+/// Fold QSA partials with the sink included, matching attn_qsa_merge's arithmetic.
+fn qsa_fold(part: &[f32], stride: usize, nc: usize, r: usize, g: usize, h: usize) -> (f32, f32, [f32; 128]) {
+    let b = (r * 8 + g) * stride;
+    let mut m = 0f32;
+    for c in 0..nc { m = m.max(part[(b + c) * 392 + h]); }
+    let mut l = (-m).exp();
+    let mut a = [0f32; 128];
+    for c in 0..nc {
+        let p = &part[(b + c) * 392..(b + c + 1) * 392];
+        let e = (p[h] - m).exp();
+        l += p[3 + h] * e;
+        for j in 0..128 { a[j] += p[8 + h * 128 + j] * e; }
+    }
+    (m, l, a)
+}
+
+/// L-024c end-to-end parity: per-row baseline vs exact union gather + window, all KV sources.
+fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail_s: &gpu::Slice, bkv_s: &gpu::Slice) -> Result<usize> {
+    use crate::engine::NMAX;
+    use std::collections::{BTreeMap, BTreeSet};
+    let n = 4usize;
+    let k = 128u32;
+    let slot = f.slot;
+    let pos0 = f.nk - n;
+    let kme = |pos: usize| if pos + 1 > 1024 { (pos + 1 - 1024) & !31 } else { 0 };
+    let nblk = f.nk.div_ceil(4) as u32;
+    let max_entries = 4 * k as usize + 64;
+    let nch_cap = max_entries.div_ceil(32) + 3;
+    let nch_base = (4 * k as usize + 1056 + 511) / 512;
+    let mut seed = 9000 + f.kf as u64 * 31 + f.slot as u64;
+    let q: Vec<f32> = (0..n * 3072).map(|_| lcg(&mut seed) * 3.0).collect();
+    let qs = arena.alloc(g, q.len() * 4)?;
+    qs.write(0, &q);
+    let tab = arena.alloc(g, 24 * 17 * 4)?;
+    tab.write(0, &vec![0f32; 24 * 17]);
+    let gate = arena.alloc(g, n * 3072 * 4)?;
+    gate.write(0, &vec![0f32; n * 3072]);
+    let pt = arena.alloc(g, 8)?;
+    pt.write(0, &(0..f.nk.div_ceil(256) as u32).collect::<Vec<_>>());
+    let mut tickw = vec![0u32; 16 + 12 * n];
+    tickw[0] = n as u32; tickw[1] = 1; tickw[2] = n as u32;
+    for r in 0..n {
+        let o = 16 + 12 * r;
+        tickw[o] = 0;
+        tickw[o + 1] = (pos0 + r) as u32;
+        tickw[o + 2] = f.base as u32;
+        tickw[o + 3] = 0;
+        tickw[o + 4] = n as u32;
+        tickw[o + 5] = pt.addr as u32;
+        tickw[o + 6] = (pt.addr >> 32) as u32;
+    }
+    let tick = arena.alloc(g, tickw.len() * 4)?;
+    tick.write(0, &tickw);
+    let mut sealw = vec![0u32; 8];
+    sealw[slot] = f.sealed as u32;
+    let seal_s = arena.alloc(g, 32)?;
+    seal_s.write(0, &sealw);
+    let sel = arena.alloc(g, 8 * n * k as usize * 4)?;
+    let mut sw = vec![-1i32; 8 * n * k as usize];
+    for r in 0..n {
+        for i in 0..124usize {
+            sw[(r * 8 + slot) * k as usize + i] = ((i * 7 + r) % 160) as i32;
+        }
+        sw[(r * 8 + slot) * k as usize + 124] = nblk as i32 - 1;
+        sw[(r * 8 + slot) * k as usize + 125] = nblk as i32;
+        sw[(r * 8 + slot) * k as usize + 126] = -1;
+        sw[(r * 8 + slot) * k as usize + 127] = -1;
+    }
+    sel.write(0, &sw);
+    let uhead = arena.alloc(g, (8 + 4 * max_entries) * 4)?;
+    let qargs = arena.alloc(g, 12)?;
+    let part_b = arena.alloc(g, n * 8 * nch_base * 392 * 4)?;
+    let part_u = arena.alloc(g, n * 8 * nch_cap * 392 * 4)?;
+    part_b.write(0, &vec![0f32; n * 8 * nch_base * 392]);
+    part_u.write(0, &vec![0f32; n * 8 * nch_cap * 392]);
+    let att_b = arena.alloc(g, n * 3072 * 4)?;
+    let att_u = arena.alloc(g, n * 3072 * 4)?;
+    let spec = [f.kf, f.vf, f.kbf, f.vbf, 512, 4];
+    let scale = 0.1f32;
+    let qsa_push = |kstride: u32, nch: u32, uhead: u64| {
+        let push = Push::new()
+            .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part_u.addr).p(tick.addr).p(tail_s.addr)
+            .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel.addr)
+            .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk).u(kstride).u(nch).u(16)
+            .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32).f(scale).p(uhead);
+        assert_eq!(push.0.len(), 144, "attn_qsa push layout");
+        push
+    };
+
+    // Baseline: one per-row gather dispatch and a uhead=0 merge.
+    {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("attn_qsa", &spec)?;
+        let mut push = Push::new()
+            .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part_b.addr).p(tick.addr).p(tail_s.addr)
+            .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel.addr)
+            .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk).u(k).u(nch_base as u32).u(16)
+            .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32).f(scale).p(0u64);
+        assert_eq!(push.0.len(), 144, "attn_qsa baseline push layout");
+        rec.dispatch(g, &p, &push, (nch_base as u32, 8, n as u32));
+        let pm = g.pipe("attn_qsa_merge", &[])?;
+        push = Push::new().p(part_b.addr).p(att_b.addr).p(tick.addr).p(gate.addr)
+            .p(0u64).u(nch_base as u32).u(0).u(0);
+        assert_eq!(push.0.len(), 52, "attn_qsa_merge baseline push layout");
+        rec.dispatch(g, &pm, &push, (n as u32, 24, 1));
+        qsa_submit(g, &mut rec)?;
+    }
+
+    let run_union = || -> Result<()> {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let pu = g.pipe("qsa_union", &[])?;
+        let push = Push::new().p(sel.addr).p(uhead.addr).p(qargs.addr).p(tick.addr)
+            .u(nblk).u(k).u(slot as u32).u(n as u32);
+        assert_eq!(push.0.len(), 48, "qsa_union push layout");
+        rec.dispatch(g, &pu, &push, (1, 1, 1));
+        rec.barrier(g);
+        let pua = g.pipe("attn_qsa_u", &[f.kf, f.vf, f.kbf, f.vbf, 32, 4])?;
+        let push = Push::new()
+            .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part_u.addr)
+            .p(tick.addr).p(tail_s.addr).p(f.page_bytes as u64).p(f.slot_off as u64)
+            .p(seal_s.addr).p(sel.addr).p(uhead.addr)
+            .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk).u(0).u(nch_cap as u32).u(16)
+            .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32).u(n as u32).f(scale);
+        assert_eq!(push.0.len(), 148, "attn_qsa_u push layout");
+        rec.dispatch_indirect(g, &pua, &push, &qargs);
+        let pw = g.pipe("attn_qsa", &spec)?;
+        rec.dispatch(g, &pw, &qsa_push(0, nch_cap as u32, uhead.addr), (3, 8, n as u32));
+        let pm = g.pipe("attn_qsa_merge", &[])?;
+        let push = Push::new().p(part_u.addr).p(att_u.addr).p(tick.addr).p(gate.addr)
+            .p(uhead.addr).u(nch_cap as u32).u(0).u(0);
+        assert_eq!(push.0.len(), 52, "attn_qsa_merge union push layout");
+        rec.dispatch(g, &pm, &push, (n as u32, 24, 1));
+        qsa_submit(g, &mut rec)
+    };
+    run_union()?;
+    let uh = uhead.read::<u32>(0, 8 + max_entries);
+    let qa = qargs.read::<u32>(0, 3);
+    let part1 = part_u.read::<f32>(0, n * 8 * nch_cap * 392);
+    let att1 = att_u.read::<f32>(0, n * 3072);
+    let base = part_b.read::<f32>(0, n * 8 * nch_base * 392);
+    let att_base = att_b.read::<f32>(0, n * 3072);
+    let nc = uh[1] as usize + 3;
+    let mut bad = 0usize;
+    if uh[0] as usize > max_entries || uh[1] as usize > max_entries.div_ceil(32)
+        || nc > nch_cap || qa != [uh[1], 8, 1] {
+        bad += 1;
+        eprintln!("  qsa_union header/args unsafe: U {}, nu {}, nc {nc}/{nch_cap}, args {:?}", uh[0], uh[1], qa);
+        return Ok(bad);
+    }
+    let mut want = BTreeMap::<u32, u32>::new();
+    for r in 0..n {
+        for &b in &sw[(r * 8 + slot) * k as usize..(r + 1) * 8 * k as usize] {
+            if b >= 0 && (b as u32) < nblk { *want.entry(b as u32).or_default() |= 1u32 << r; }
+        }
+    }
+    let mut meta_ok = uh[0] as usize == want.len();
+    for (i, (&b, &mask)) in want.iter().enumerate() {
+        meta_ok &= uh[8 + i] == ((mask << 16) | b);
+    }
+    if !meta_ok {
+        bad += 1;
+        eprintln!("  qsa_union parity metadata: U {} want {}, first {:?}", uh[0], want.len(), uh.get(8));
+    }
+    let rel = |a: f32, b: f32| (a - b).abs() / (b.abs() + 1e-2);
+    for r in 0..n {
+        let pos = pos0 + r;
+        let window = kme(pos);
+        let mut base_keys = BTreeSet::new();
+        for &b in &sw[(r * 8 + slot) * k as usize..(r + 1) * 8 * k as usize] {
+            if b >= 0 && (b as usize) < window / 4 {
+                base_keys.extend((b as usize) * 4..(b as usize) * 4 + 4);
+            }
+        }
+        base_keys.extend(window..=pos);
+        let mut union_keys = BTreeSet::new();
+        for i in 0..uh[0] as usize {
+            let ent = uh[8 + i];
+            if ((ent >> 16) & (1u32 << r)) == 0 { continue; }
+            let b = (ent & 0xFFFFu32) as usize;
+            for key in b * 4..b * 4 + 4 {
+                if key < window { union_keys.insert(key); }
+            }
+        }
+        union_keys.extend(window..=pos);
+        if base_keys != union_keys {
+            bad += 1;
+            eprintln!("  qsa_union r{r}: key-set oracle differs (base {}, union {})", base_keys.len(), union_keys.len());
+        }
+        for gidx in 0..8usize {
+            for h in 0..3usize {
+                let (mb, lb, ab) = qsa_fold(&base, nch_base, nch_base, r, gidx, h);
+                let (mu, lu, au) = qsa_fold(&part1, nch_cap, nc, r, gidx, h);
+                let mag = ab.iter().fold(0f32, |m, &x| m.max(x.abs()));
+                let accrel = ab.iter().zip(au.iter()).fold(0f32, |m, (&x, &y)| m.max((x - y).abs() / (mag + 1e-3)));
+                let oi = r * 3072 + (gidx * 3 + h) * 128;
+                let attrel = att_base[oi..oi + 128].iter().zip(&att1[oi..oi + 128]).fold(0f32, |m, (&x, &y)| m.max((x - y).abs() / (mag + 1e-3)));
+                if rel(mb, mu) > 1e-6 || rel(lb, lu) > 1e-6 || accrel > 1e-6 || attrel > 1e-6 {
+                    bad += 1;
+                    if bad < 12 {
+                        eprintln!("  qsa_union r{r} g{gidx} h{h}: mrel {:.2e} lrel {:.2e} accrel {accrel:.2e} attrel {attrel:.2e} (m {mb}/{mu}, l {lb}/{lu})",
+                                  rel(mb, mu), rel(lb, lu));
+                    }
+                }
+                // Independent CPU softmax over the exact union key set, including the sink.
+                let qv = &q[r * 3072 + (gidx * 3 + h) * 128..r * 3072 + (gidx * 3 + h + 1) * 128];
+                let mut m = 0f32;
+                for &key in &union_keys {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 { d += qv[e] * kr[e]; }
+                    m = m.max(d * scale);
+                }
+                let mut l = (-m).exp();
+                let mut acc = [0f32; 128];
+                for &key in &union_keys {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let vr = &f.vref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 { d += qv[e] * kr[e]; }
+                    let e = (d * scale - m).exp();
+                    l += e;
+                    for j in 0..128 { acc[j] += e * vr[j]; }
+                }
+                let refmag = acc.iter().fold(0f32, |m, &x| m.max(x.abs()));
+                let cpurel = acc.iter().zip(&att1[oi..oi + 128]).fold(0f32, |m, (&x, &y)| {
+                    m.max((0.5 * x / l - y).abs() / (0.5 * refmag / l + 1e-3))
+                });
+                if rel(mu, m) > 1e-3 || rel(lu, l) > 1e-3 || cpurel > 2e-3 {
+                    bad += 1;
+                    if bad < 12 {
+                        eprintln!("  qsa_union CPU r{r} g{gidx} h{h}: mrel {:.2e} lrel {:.2e} accrel {cpurel:.2e} (m {mu}/{m}, l {lu}/{l}, base-lrel {:.2e})",
+                                  rel(mu, m), rel(lu, l), rel(lb, l));
+                    }
+                }
+            }
+        }
+    }
+    if part1.iter().any(|x| !x.is_finite()) || att1.iter().any(|x| !x.is_finite()) || att_base.iter().any(|x| !x.is_finite()) {
+        bad += 1;
+        eprintln!("  qsa_union parity: non-finite partial/output");
+    }
+    run_union()?;
+    let part2 = part_u.read::<f32>(0, n * 8 * nch_cap * 392);
+    let att2 = att_u.read::<f32>(0, n * 3072);
+    if part1.iter().zip(&part2).any(|(a, b)| a.to_bits() != b.to_bits())
+        || att1.iter().zip(&att2).any(|(a, b)| a.to_bits() != b.to_bits()) {
+        bad += 1;
+        eprintln!("  qsa_union parity: repeated run not byte-identical");
+    }
+    eprintln!("{:9} fmt {}/{} pool {} D-UNION U {} nu {} nc {} mismatches {} {}", "qsa_union", f.kf, f.vf,
+              if pool_s.ptr.is_null() { "vram" } else { "host" }, uh[0], uh[1], nc, bad,
+              if bad == 0 { "ok" } else { "FAIL" });
+    Ok(bad)
+}
+
 
 /// Prefill attention over 3 rows (positions base .. base+2) against the same fixture; compares chunk-0 partials.
 fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice) -> Result<usize> {
@@ -2059,6 +2406,12 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         eprintln!("{:11} fmt {kf}/{vf} mismatches {} {}", "kv_commit", bad, if bad == 0 { "ok" } else { "FAIL" });
     }
 
+    // 3a3) L-024c: union metadata / fail-closed guards before the full parity matrix.
+    {
+        let bad = qsa_union_scan_case(g, arena)?;
+        fails += bad;
+    }
+
     // 3a1) L-020a4: the QSA gather kernel over a fixture that crosses every source: sel blocks below
     // kme (KVarN tiles + bf16 tail rows), the exact window [kme, pos] (tail rows + bf16 batch cells),
     // several 512-key splits, full and sparse sel lists, and one host-pinned pool placement.
@@ -2075,6 +2428,11 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         let bad = qsa_case(g, arena, &mut f, &pool_s, &tail_s, &bkv_s)?;
         fails += (bad > 0) as usize;
         eprintln!("{:9} fmt {kf}/{vf} pool {} mismatches {} {}", "attn_qsa", if host { "host" } else { "vram" }, bad, if bad == 0 { "ok" } else { "FAIL" });
+
+        let bad = qsa_union_case(g, arena, &f, &pool_s, &tail_s, &bkv_s)?;
+        fails += bad;
+
+
     }
 
     // 3a2) L-021c: qsa_sel's first histogram visit (nblk_g = 513) must never emit the tail quad's

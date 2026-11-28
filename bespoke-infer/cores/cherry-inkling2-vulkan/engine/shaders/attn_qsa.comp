@@ -27,6 +27,7 @@ layout(push_constant, scalar) uniform P {
     uint nmax, slot, nsw, ring, nblk, kstride, nch;
     uint extent, tail_cap, tslot, tres;
     float scale;
+    uint64_t uhead;
 } p;
 // KQ / VQ / KVB / VVB (constant_id 0..3) come from kv.glsl, exactly as in attn3.
 layout(constant_id = 4) const uint KMAX = 512u; // keys per split chunk (a multiple of 256)
@@ -76,8 +77,14 @@ void main() {
     uint kme = pos + 1u > QW ? (pos + 1u - QW) & ~31u : 0u;
     uint total = 4u * n_sel + (pos + 1u - kme);
     uint s0 = c * KMAX;
-    uint64_t dst = p.part + (((uint64_t(r) * 8u + g) * p.nch + c) * 392u) * 4u;
-    if (s0 >= total) {   // empty split: zero partial, merge weights it by exp(-1e30 - M) = 0
+    // L-024c window-only mode: kstride == 0 and uhead != 0 means partial chunks nu .. nu+2.
+    uint wbase = (p.kstride == 0u && p.uhead != 0u) ? U32(p.uhead).v[1] : 0u;
+    if (c + wbase >= p.nch) {
+        if (t < 6u) F32(p.part + (((uint64_t(r) * 8u + g) * p.nch + c) * 392u) * 4u).v[t] = t < 3u ? -1e30 : 0.0;
+        return;
+    }
+    uint64_t dst = p.part + (((uint64_t(r) * 8u + g) * p.nch + c + wbase) * 392u) * 4u;
+    if (s0 >= total) {
         if (t < 6u) F32(dst).v[t] = t < 3u ? -1e30 : 0.0;
         uint64_t d0 = dst + 8u * 4u;
         for (uint i = t; i < 384u; i += 256u) F32(d0).v[i] = 0.0;

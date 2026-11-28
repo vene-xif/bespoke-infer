@@ -136,3 +136,8 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 - `records/2026-11-28_qsa-depth-tail-exp-nan-fix_attempt01.md` (new, adopted: tail-quad lane guards, invalid-key V staging, exp score gate; two selftest regressions)
 - `index.md` (+1 line), `deadends.md` (+1 line: exact-zero |dlogit| cannot be reached by guard-only fixes because threshold-bin ties are atomic-order)
 - code trail (not KB files): `cores/cherry-inkling2-vulkan/engine/shaders/qsa_sel.comp`, `attn_qsa.comp`, `engine/src/selftest.rs`, `engine/LOG.md` (L-021c entry)
+
+### 2026-11-28 - L-024c: exact D-UNION QSA gather (rejected on speed)
+- `records/2026-11-28_l024c-dunion_attempt01.md` (new, rejected: correct/GPUVM-safe seven-format parity; serial metadata makes the union chain 3.63x slower)
+- `index.md` (+1 line), `deadends.md` (+1 line: serial full-capacity union bitmap scan)
+- code trail (not KB files): `cores/cherry-inkling2-vulkan/engine/shaders/qsa_union.comp`, `attn_qsa_u.comp`, `attn_qsa.comp`, `attn_qsa_merge.comp`, `engine/src/engine.rs`, `engine/src/dspark.rs`, `engine/src/selftest.rs`, `engine/SPEC.md`, `engine/LOG.md` (L-024c entry; default-off toggle, no deploy)
