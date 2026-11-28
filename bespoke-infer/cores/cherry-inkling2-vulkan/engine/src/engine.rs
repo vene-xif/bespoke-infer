@@ -674,7 +674,7 @@ pub struct Card {
     pub recs: Vec<std::cell::RefCell<Rec>>,
     /// replayed command buffers by (microbatch slot, row bucket, output bucket, multi-row sequence, candidate path,
     /// speculation mode, shallow context, sparse attention)
-    pub cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool, bool, u8, bool, bool, bool, usize), Rec>>,
+    pub cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool, bool, u8, bool, bool, bool, bool, usize), Rec>>,
     /// speculative drafter (LOG L-006) and its replayed draft command buffers, keyed by draft width W
     pub draft: Option<crate::dspark::Draft>,
     pub dcache: std::cell::RefCell<std::collections::HashMap<usize, Rec>>,
@@ -1106,6 +1106,9 @@ pub struct K<'a> {
     /// the trained QSA indexer drives this microbatch (plan L-017): block-key appends on every full-slot
     /// visit, and score/select/mask + the attn3 mask on full-slot decode batches (rows <= SPARSE_ROWS)
     pub qsa: bool,
+    /// L-021b: the score/select/gather chain is skipped below 4 * QSA budget blocks (all keys fit
+    /// in the card's cache even on a host-resident pool); block-key appends still run.
+    pub qsa_chain: bool,
 }
 
 impl K<'_> {
@@ -1970,11 +1973,14 @@ impl Engine {
         // are GONE - attn_qsa gathers exactly the sel blocks directly (grid fixed per visit, depth-
         // independent), so this visit writes no mask and sets no spm bit (an AUX_NO_ATTN3 debug run
         // simply falls back to dense attn2 over the selected slot).
+        // L-021b: `qsa_chain` is false for armed batches below 4*kblk keys: the block-key append above
+        // still runs (so qsa_frontier stays seamless past the boundary), but score/select/gather are
+        // skipped and dense attn3 reads the whole bounded context.
         let mut qattn = 0u32; // attn_qsa split count (0: this visit runs the dense attn3 path)
         let mut qsel = 0u64;
         let mut qcap = (0u32, 0u32); // (score capacity in blocks, budget K) for attn_qsa
         if let (Some(i), Some(qs)) = (qsa_full, c.qsa.as_ref()) {
-            if !pf && k.n <= SPARSE_ROWS {
+            if k.qsa_chain && !pf && k.n <= SPARSE_ROWS {
                 let ncap = k.n as u32;
                 let qi = qs.qi.addr + (i as u64) * (8 * 512 * 4);
                 let sco = qs.score.addr + (i as u64) * (8 * qs.nblk as u64 * 4);
@@ -2390,7 +2396,10 @@ impl Engine {
     /// The command buffer of microbatch slot `m` with `n` rows and `nout` logit rows: recorded once
     /// per (row bucket, output bucket) and replayed (every per-tick value comes from the tick block); recorded every
     /// time when profiling or debugging.
-    fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool) -> Result<vk::CommandBuffer> {
+    /// L-021b: below 4 * kblk keys a QSA-armed batch reads the full KV densely (8 slots <= 34 MiB,
+    /// cache-resident even when the pool is pinned in host RAM) instead of paying the indexer chain.
+    /// Only armed (`qsa`) batches may do that: a host pool stays hard-refused for every other dense pass.
+    fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool, qsa_chain: bool) -> Result<vk::CommandBuffer> {
         let c = &self.card;
         // L-007: the attn3 arrays are sized per command buffer by the deepest row of the batch, so the replay
         // cache keeps shallow batches (all rows < 256 keys: the depth-0 decode hot path) apart from deep ones
@@ -2401,14 +2410,15 @@ impl Engine {
         // the oracle probe writes masks from the host between steps: cached replays would race those BAR writes
         // (no barrier orders them), so oracle runs record-and-submit every step (AUX_DEBUG-style recording)
         let oracle_live = c.sparse.as_ref().is_some_and(|s| c.sparse_on.get() && s.method == 4);
-        // L-017 Phase B: a host-resident pool answers only masked (QSA) passes; a dense pass over
-        // it would read O(depth^2/chunk) bytes over PCIe, so refuse instead of crawling
+        // L-017 Phase B: a host-resident pool answers only QSA-armed passes; dense passes on an
+        // unarmed stream would read O(depth^2/chunk) bytes over PCIe. An armed short pass is the
+        // L-021b exception: `qsa_chain == false` means every key is <= 4*kblk and the dense read is bounded.
         if c.ram.get() != 0 && !qsa {
             anyhow::bail!("the KV pool is host-resident (L-017 Phase B): only QSA-masked passes may run");
         }
         if self.prof || self.emu || oracle_live || c.recs[m].borrow().step.is_some() || std::env::var("AUX_NO_REPLAY").is_ok() {
             let mut rec = c.recs[m].borrow_mut();
-            self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse, qsa)?;
+            self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain)?;
             return Ok(rec.cb);
         }
         let nb = n.next_power_of_two().min(NMAX);
@@ -2417,21 +2427,21 @@ impl Engine {
         // recording, so the bucket of that count joins the replay key (attn3 reads its split from the
         // tick's indirect args and needs no such bucketing)
         let pfz = if c.kvf.kvarn() { attn_chunk(nb, maxkeys.0 as usize, ckf_min()).1 } else { 0usize };
-        let key = (m, nb, ob, multi, cands, spec, shallow, sparse, qsa, pfz);
+        let key = (m, nb, ob, multi, cands, spec, shallow, sparse, qsa, qsa_chain, pfz);
         if let Some(r) = c.cache.borrow().get(&key) {
             return Ok(r.cb);
         }
         let mut rec = Rec::new(&c.g, false)?;
-        self.record_into(&mut rec, m, nb, ob, multi, cands, spec, maxkeys, sparse, qsa)?;
+        self.record_into(&mut rec, m, nb, ob, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain)?;
         let cb = rec.cb;
         c.cache.borrow_mut().insert(key, rec);
         Ok(cb)
     }
 
-    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool) -> Result<()> {
+    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool, qsa_chain: bool) -> Result<()> {
         let c = &self.card;
         let g = &c.g;
-        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa };
+        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain };
         rec.begin(g, self.prof)?;
         if std::env::var("AUX_POISON_SCRATCH").is_ok() {
             // debugging: per-visit scratch must be written before it is read within a visit; NaN-fill it at every
@@ -2783,7 +2793,14 @@ impl Engine {
                 eprintln!("qsa: batch runs {runs} failed the stream check -> dense, frontier unchanged (rows {at:?})");
             }
         }
-        let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys, qsa)?;
+        // L-021b: below 4*kblk keys (2048 with the shipped K=512) every full slot fits in the card's
+        // cache even when the pool lives in host RAM. Skip qsa_q/score/sel/attn_qsa and their ~31
+        // dispatches per layer; keep the qsa_k appends above so the frontier crosses 2048 seamlessly.
+        // CHERRY_QSA_SHORT=0 pins the shipped L-021 chain for A/B measurements.
+        let short_dense = std::env::var("CHERRY_QSA_SHORT").map_or(true, |v| v != "0")
+            && self.card.qsa.as_ref().is_some_and(|q| maxkeys.0 <= 4 * q.cfg.kblk);
+        let qsa_chain = qsa && !short_dense;
+        let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys, qsa, qsa_chain)?;
         let c = &self.card;
         gpu::submit(&c.g, c.g.cq, cb, c.fences[0])?;
         // spin a while before blocking: decode-step latency is the point

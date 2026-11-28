@@ -748,6 +748,18 @@ fn main() -> Result<()> {
             anyhow::ensure!(pages.len() <= e.npages(), "prompt too long for the pool");
             let mut base: Vec<(u32, Vec<(u32, f32)>)> = vec![];
             let mut fails = 0usize;
+            // AUX_PROF=1: a per-width GPU-time table over the decode rounds only (the prefill
+            // dispatches are cleared below), so spec=2 verify can be compared against W=0.
+            let dump_prof = |e: &mut bespoke_cherry_inkling2::engine::Engine, rounds: usize| {
+                if !e.prof { return; }
+                let mut v: Vec<_> = std::mem::take(&mut e.profile).into_iter().collect();
+                v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+                for (k, (ns, c)) in &v {
+                    eprintln!("   prof {k:16} {:8.3} ms/step {c:6}", ns / 1e6 / rounds.max(1) as f64);
+                }
+                let sum: f64 = v.iter().map(|(_, (ns, _))| *ns).sum();
+                eprintln!("   prof {:16} {:8.3} ms/step", "sum", sum / 1e6 / rounds.max(1) as f64);
+            };
             for &w in &ws {
                 e.spec_off()?;
                 e.reset_res(0)?;
@@ -765,6 +777,7 @@ fn main() -> Result<()> {
                     decide = cd.into_iter().next().unwrap();
                     pos += ch.len();
                 }
+                e.profile.clear(); // AUX_PROF: time decode rounds only, not the prefill chunks
                 let mut pending = decide[0].0;
                 let mut emitted: Vec<(u32, Vec<(u32, f32)>)> = vec![];
                 let t1 = Instant::now();
@@ -782,6 +795,7 @@ fn main() -> Result<()> {
                     }
                     base = std::mem::take(&mut emitted);
                     eprintln!("W={w}: {} steps in {:.2}s = {:.1} ms/step (baseline)", steps, t1.elapsed().as_secs_f64(), t1.elapsed().as_secs_f64() * 1e3 / steps as f64);
+                    dump_prof(&mut e, steps);
                     continue;
                 }
                 while emitted.len() < steps {
@@ -853,6 +867,7 @@ fn main() -> Result<()> {
                 }
                 fails += mism + if emitted.len() >= steps && base.len() >= steps { 0 } else { 1 };
                 eprintln!("W={w}: {} steps in {:.2}s = {:.1} ms/step ({:.1} tok/s), drafted {dn} accepted {da} = {:.1}%, {mism} mismatches (max |dlogit| {max_dl:.2e}), accept len {:?}", steps, el, el * 1e3 / steps as f64, steps as f64 / el, 100.0 * da as f64 / dn as f64, &hist);
+                dump_prof(&mut e, emitted.len());
             }
             anyhow::ensure!(fails == 0, "spec-check FAILED: {fails} mismatching positions");
             eprintln!("spec-check PASS: greedy streams bit-identical for widths {widths}");

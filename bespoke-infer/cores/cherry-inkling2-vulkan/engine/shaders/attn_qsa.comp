@@ -53,6 +53,9 @@ uint qsa_key(uint gs, uint n_sel, uint kme, uint64_t selb) {
 }
 
 void main() {
+    // L-021b experiment: rows as the fastest grid axis was measured neutral (attn_qsa 4.49 -> 4.41
+    // ms/step at 32k spec=2); host-RAM reads do not reuse across verify rows in L2. Keep the
+    // original (nch, 8, rows) mapping.
     uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y, r = gl_WorkGroupID.z;
     if (r >= tick_n(p.tick)) return;
     uint pos = row_pos(p.tick, r), base = row_base(p.tick, r), r0 = row_r0(p.tick, r);
@@ -84,7 +87,8 @@ void main() {
     if (t < 96u) QS[t >> 5][t & 31] = V4(p.q + (uint64_t(r) * 3072u + (g * 3u + (t >> 5)) * 128u) * 4u).v[t & 31u];
     barrier();   // QS is written by threads 0..95 and read by all of phase 1
     // slot -> key: slots [0, 4*n_sel) walk the sel block list (4 consecutive slots per block = its 4
-    // contiguous keys), slots past it walk the exact window
+    // contiguous keys), slots past it walk the exact window. L-021b measured sharing row 0's sel[]
+    // across verify rows: attn_qsa -45 % but 8/12 greedy mismatches, so it stays per-row and exact.
     uint64_t selb = p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(p.kstride) * 4ul;
     // phase 1: scores for the chunk's keys (K row loads exactly as attn3: pool fast path / batch planes)
     float mloc[3] = float[](-1e30, -1e30, -1e30);

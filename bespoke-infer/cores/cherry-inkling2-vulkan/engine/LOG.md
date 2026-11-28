@@ -1871,3 +1871,83 @@
 - **Verdict: ADOPT as the default bundle** (QSA + host KV + Intuit W3 + L-020b p0), with the
   pre-existing single-shot >=~100k live-prefill wedge recorded as the one unmet plan gate.
   Kernel-kb: no new kernel; the change is QSA stream state plumbing + serving defaults.
+
+## L-021b · spec=2 verify under `--qsa --ram-kv`: short-context chain bypass, deep bottleneck profiled (Stage 21b)
+
+- **Date:** 2026-11-28. **Bundle unchanged:** `configs/shell-cherry-inkling2.toml` (L-021 p0 recipe,
+  Intuit W3, QSA v3t, host-RAM KV pool, `CHERRY_RESERVE_MIB=384`). Service stopped before all
+  measurements; deployed with `deploy/install.sh`, restarted with `inkling2_bespoke start`.
+  Git tag/dir `lkg-L013` untouched.
+
+### Step 1 — `AUX_PROF=1` before the change (GPU ns per dispatch, decoded step only)
+
+`spec-check --widths 0,3 --draft intuit`, 16 steps at `--prompt 300`, 12 steps at
+`--prompt 32000` of `g2/deep32768.tokens`; the new per-width profile table in `main.rs` clears
+the prefill stamps before timing. All numbers ms/step of emitted tokens (a W=3 round emits ~3-4).
+
+| cell | no `--qsa` (VRAM pool) | `--qsa --ram-kv` | delta |
+| --- | ---: | ---: | ---: |
+| 300, W=0 GPU sum | 13.04 | 13.62 (qsa_k 0.18, qsa_q 0.09, score 0.08, sel 0.01, attn_qsa 0.40) | +0.58 |
+| 300, W=3 GPU sum | 10.19 (attn3 0.45) | 10.49 (attn_qsa 0.15 + attn3 0.35 + chain 0.49) | +0.30 |
+| 32k, W=0 GPU sum | 14.20 (attn3 2.27) | 16.93 (attn_qsa 3.09, qsa_k 0.18, qsa_q 0.13, score 0.06, sel 0.30, merge 0.03) | +2.73 |
+| 32k, W=3 GPU sum | 17.85 (attn3 2.52) | 20.99 (attn_qsa 4.49, qsa_k 0.30, qsa_q 0.14, score 0.07, sel 0.19, merge 0.02) | +3.14 |
+
+Read: at <= 2048 tokens the chain is pure overhead (every block is forced sink/local, so selection
+buys no read saving). At 32k the cost is the host-pool K/V gather in `attn_qsa`, not the small
+GEMVs; `qsa_k` does **not** scale 4x with verify rows (0.30 vs 0.18 ms/step).
+
+### Step 2 — changes
+
+1. **Adopted: short-context QSA attention bypass.** `run_cb` computes `qsa_chain = qsa &&
+   max_pos <= 4 * q.cfg.kblk` (2048 tokens at K=512) and passes it through `segment_cb` /
+   `record_into` (and the replay-cache key) into `record_into`'s indexer gate. Below the
+   threshold `qsa_q`, `qsa_score`, `qsa_sel`, `attn_qsa` and `attn_qsa_merge` are skipped and
+   plain `attn3` reads all keys (8 slots x 2048 tokens ~= 34 MiB, cache-resident even with a
+   pinned host pool). **`qsa_k` is never skipped**, including on spec=2 verify: it is the sole
+   writer of `kc`, and `qsa_frontier` must cross 2048 without a hole; `spec_after_round` still
+   resets the stream to the accepted length. `segment_cb` still hard-refuses a dense pass over a
+   host pool whenever the batch is not QSA-armed. `CHERRY_QSA_SHORT=0` pins the old chain for A/B.
+2. **Measured and rejected, no shipped change:** (a) rows as the fastest `attn_qsa` grid axis to
+   reuse overlapping `sel[]` blocks across the four verify rows: `attn_qsa` 4.49 -> 4.41
+   ms/step (~2 %, noise), W=3 wall 27.5 -> 27.2; pinned host-pool reads do not reuse across
+   workgroups in L2. (b) opt-in row-0 `sel[]` sharing for verify rows 1..3: `attn_qsa` 4.49 ->
+   2.41 ms/step but `spec-check` **8/12 mismatches**, max |dlogit| 9.30, acceptance dropped and
+   W=3 wall rose to 30.9 ms/step. Both toggles/shader fields were deleted, not left default-off.
+   A real 32k+ win needs a per-row-exact union gather (dedup `sel[]` into VRAM + per-row
+   membership), which is beyond this stage; see kernel-kb `2026-11-28_qsa-spec2-short-bypass`.
+3. `spec-check` gained an `AUX_PROF=1` per-width GPU-time table (diagnostic only).
+
+### Pre-deploy gates (fresh release binary, p0, `CHERRY_RESERVE_MIB=384`)
+
+| Gate | Result |
+| --- | --- |
+| `selftest --device 03:00.0` | exit 0, **0 FAIL** (mmv/attn/KVarN/vision all ok) |
+| `spec-check ref/long --prompt 300 --steps 32 --widths 0,3 --draft intuit` (`--qsa --ram-kv`) | PASS, 0 mismatches, **0.00e0** max \|dlogit\| |
+| `spec-check ref/long --prompt 2040 --steps 8` / `--prompt 2060 --steps 6`, widths 0,3 | PASS, **0 mismatches** (both sides straddle 2048; W=0/W=3 wall 18.3/24.9 and 18.7/13.1 ms/step) |
+| `spec-mt g2/deep131072 --steps 64 --width 3 --draft intuit` | PASS, **6/6**, 0 mismatches, worst resumed/fresh acceptance ratio 1.00 |
+| `state-check ref/long` | exit 0, **8/8 bit-identical** |
+| `park-check ref/long --ctx 2048,16384` | exit 0, **12/12 bit-identical** |
+
+- **Pre-existing, reproduced on the shipped L-021 binary:** `spec-check --prompt 2040 --steps 32`
+  and `--prompt 2060 --steps 32` both fail with `-3.402e38` logits from token ~2052 on (15 and
+  1/5 mismatches depending on acceptance). The deployed pre-change binary produces the same
+  failure; it is not caused by this change. Short runs that stay inside the valid stream are green.
+
+### Live `:8088` (after deploy; same prompt A/B for the short cell)
+
+| Cell | Before (L-021) | After (L-021b) | Delta |
+| --- | ---: | ---: | ---: |
+| 298-token chat prompt, 256 tok, temp 0, same-prompt A/B on the identical binary with `CHERRY_QSA_SHORT=0` vs default | 59.3 tok/s (4.31 s, 337 drafted / 142 accepted) | **63.5 tok/s** (4.03 s, 323 / 147) | **+7.1 %** |
+| `--prompt "word "*32000`, 32 tok, temp 0 (L-021 log line) | 43.5 tok/s (28 drafted / 20 accepted) | **41.5 tok/s** (27 / 21, prefill 39.32 s) | -4.6 % (acceptance mix; no deep gain) |
+| `tools/e2e_stress.py --only 11` | - | **10 PASS / 0 FAIL** in 28 s; 0 QSA-disarm errors, 0 panic/NaN, core ready after fork 3 / detach 6 | - |
+| VRAM after S11 | - | 12,960 / 16,368 MiB (**3,407 MiB free**) | - |
+
+The plan's quoted 81.2 tok/s at 298 tokens used a different code prompt (not in the repo); its
+acceptance was 159/288 vs 142-147/323-337 here, so it is not a like-for-like comparison. The
+same-prompt A/B above is the honest short-context result. The deep target (>75-90 tok/s at 32k)
+was **not** met: the profiled host-pool gather dominates and the two safe cancel paths available
+here were neutral (grid) or lossy (sel sharing).
+
+- **Verdict: ADOPT the short-context bypass** (lossless, +7.1 % same-prompt live, no regression in
+  any correctness gate); **no deep change adopted** because no bit-exact candidate paid for itself.
+  Kernel-kb: `records/2026-11-28_qsa-spec2-short-bypass_attempt01.md` + two deadend lines.
