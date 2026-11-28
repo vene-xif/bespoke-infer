@@ -9,7 +9,8 @@
 //   4: q4_0      64 B nibbles of u = q + 7 + 4 x f16 (d = amax / 7, q in [-7, 7])
 //   5: q4_1      64 B unsigned nibbles u in [0, 15] + 4 x f16 scales d = (max - min) / 15 + 4 x f16 mins m: v = u * d + m
 //   6: iq4_nl    64 B nibble indices into IQ4NL + 4 x f16 (d = amax / 127): v = IQ4NL[u] * d
-// 12..18: KVarN 2..8 bit — pool only (batch / ring cells of a KVarN slot are q8_0): the pool plane of a 256-token
+// 12..18: KVarN 2..8 bit — pool only (a KVarN slot's batch cells are `bf16`, L-020a3: the verify batch's in-flight
+//        tokens must match their exact bf16 tail-ring cells; ring cells stay at the SWA formats): the pool plane of a 256-token
 //        page holds 8 kv heads x 2 tiles of 128 tokens; a tile is `codes` (128 rows of 128 N-bit unsigned codes,
 //        N*16 B per row) followed by 1024 B of axes: K[t][c] = Ck[t] * (Ak[c] * q + Bk[c]) from per-channel pairs
 //        [c*8]: Ak f32 | Bk f16 in the low half of the next dword (L-018: one uvec4 read serves four channels),

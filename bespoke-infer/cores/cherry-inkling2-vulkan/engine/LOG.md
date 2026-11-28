@@ -1423,3 +1423,49 @@
   equivalent at both depths.
 - **Verdict: ADOPTED.** The gate to L-020b (AutoQuant sweep with KVarN in the candidate set) is open.
   Not deployed (serve configs untouched); default stays balanced.
+
+## L-020a3 · spec=2 verify batch cells -> bf16 on KVarN slots (verify-drift root cause 1) + `CHERRY_KV_SEAL_LAG` (Stage 20a3) - default stays balanced
+
+- **Date:** 2026-11-28
+- **Part 1 (RESOLVED, was L-020a's open drift):** `KvCfg::spec(Kind::Full(i))` returned the SWA ring format
+  for a KVarN slot's *batch* planes (pre-KVarN "batch always in the cheap format" carry-over): the spec=2
+  verify pass read its in-flight rows from q8_0 `bkv` cells while plain decode read the same tokens from
+  the exact bf16 tail ring - up to 0.28 logit drift (spec-mt flips on resumed turns). Fix: KVarN-slot
+  visits use fmt 0 (bf16) for `kb`/`vb` in `spec()` and in `bkv_bytes` (256 B/cell, ~4 MiB at NMAX);
+  writer and readers take the same `sp` tuple per visit, so the switch is coherent. Post-fix: spec-check
+  `ref/long.tokens` and `g2/deep131072 --prompt 508` widths 0-7 fresh-attach all max |dlogit| 0.00e0,
+  `spec-mt ref/long.tokens` 0 mismatches - the whole <=0.28 class is gone. New regression gate
+  `selftest::attn_verify_case`: one sequence's rows base..base+3 as a single (1,8,n) attn3 grid vs per-row
+  solo visits, bit-identical to each other and a CPU softmax reference, kvarn fmt 12/14/15/16/18 (green,
+  also re-run with `CHERRY_KV_SEAL_LAG=512`).
+- **Part 1b (OPEN, ships the refusal):** deep131072 `spec-mt` A3 (checkpoint-prefix reuse + snapshot
+  resume) still diverges at the first seal-tile-boundary-crossing verify round post-restore (position ~563,
+  deterministic, identical at width 1 and 3, passes `AUX_NO_ATTN3=1`); `spec_verify_cap` (cap verify rows
+  to the sealable tile remainder) moved other failures instead of removing them and was reverted.
+  `spec_attach` keeps refusing KVarN pools; full working model, negative evidence and the new
+  `CHERRY_SEAL_DUMP` tile-dump probe in kernel-kb `2026-11-28_spec-kvarn-verify-drift_attempt01.md`.
+- **Change (Part 2, `CHERRY_KV_SEAL_LAG`):** the KVarN seal frontier now lags the committed length -
+  `seal_upto` seals up to `(committed - seal_lag) / 128 * 128`, so the last `seal_lag .. seal_lag + 127`
+  positions stay exact bf16 in the tail ring until they age past `pos - seal_lag` (lag 0 = old behavior,
+  still the default). Clamped in `from_env` to `tail_cap - (128 + 512)` so a 512-row prefill pass never
+  slides the ring window past the frontier (lag <= 640 at tail 1040); the seal-time window check stays
+  the backstop. `bench-depth` pre-seals at the lagged frontier so the bench reads the same pool/tail split.
+- **Tools fix (enabled the Part 2 sweep):** `forward` streams logits to disk per batch and applies the
+  `--stride` filter inside `Batch.outs` - peak host RAM for a deep dump dropped 26.2 GiB -> ~51 MiB at
+  chunk 512 / stride 8 (the bf16 deep32768 ref dump OOM-killed the runner before this).
+- **KL (deep32768 stride 8 = 4100 positions, chunk 512; ref `full=bf16;swa=q8_0`, cand `full=kvarn4;swa=q8_0`):**
+
+  | lag | KL mean | p50 | p99 | max | top1 |
+  | --- | --- | --- | --- | --- | --- |
+  | 0 (default) | 0.003066 | 0.000098 | 0.036373 | 1.770 | 98.90 % |
+  | 256 | **0.002472** | 0.000109 | **0.030716** | **0.478** | **99.00 %** |
+  | 512 | 0.002734 | 0.000088 | 0.032158 | 1.052 | 98.76 % |
+
+  No non-finite rows; dumps deleted after scoring.
+- **Decode (RX 6900 XT, `bench-depth --depths 131072 --seqs 1 --steps 12`, `CHERRY_RESERVE_MIB=1024`,
+  ms/step median, 3 interleaved reps):** lag 0: 17.0 / 17.0 / 17.0; lag 512: 17.3 / 17.3 / 17.3
+  (+0.3 ms, ~1.8 %).
+- **Verdict: knob OPT-IN, default stays 0.** Lag buys mean KL -20 % and a much smaller worst row
+  (max 1.77 -> 0.48 at 256) for ~2 % decode; within kvarn4's KL band, so no default change. 256 is the
+  sweet spot for quality-first configs (512 is worse than 256 on mean/p99 and pays the full speed cost).
+  Not deployed; serve configs and default recipe untouched.

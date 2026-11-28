@@ -1747,9 +1747,10 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         eprintln!("{:5} ring addressing bytes {} {}", "kv_tail", bad, if bad == 0 { "ok" } else { "FAIL" });
     }
 
-    // 3) KVarN 2..8 bit: seal tile 0 from the tail, attention over pool tiles / tail / q8_0 batch
+    // 3) KVarN 2..8 bit: seal tile 0 from the tail, attention over pool tiles / tail / bf16 batch
+    // (L-020a3: the batch cells of a KVarN slot are bf16 - production `spec()` pairs kvarn with 0)
     for nf in [12u32, 14, 15, 16, 18] {
-        let mut f = mk_fix(nf, nf, 1, 1, 1, seed);
+        let mut f = mk_fix(nf, nf, 0, 0, 1, seed);
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let pool_s = arena.alloc(g, f.pool.len())?;
         pool_s.write(0, &f.pool);
@@ -1765,6 +1766,146 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         let bad = pf_case(g, arena, &f, &pool_s, &tail_s, &bkv_s)?;
         fails += (bad > 0) as usize;
         eprintln!("{:5} kvarn fmt {nf} prefill mismatches {} {}", "attn_pf", bad, if bad == 0 { "ok" } else { "FAIL" });
+        let bad = attn_verify_case(g, arena, &f, &pool_s, &tail_s, &bkv_s)?;
+        fails += (bad > 0) as usize;
+        eprintln!("{:5} kvarn fmt {nf} verify-shape mismatches {} {}", "attn3", bad, if bad == 0 { "ok" } else { "FAIL" });
     }
     Ok(fails)
+}
+
+/// L-020a3 verify-shape gate: the spec=2 verify batch - `n` rows of ONE sequence, shared `base` / `r0`,
+/// the in-flight keys read from the bf16 batch cells - must give every row partials BIT-IDENTICAL to its
+/// solo n=1 visit on the same fixture, and matching the CPU reference. This is the read shape whose
+/// q8_0 batch cells drifted from the plain decode's bf16 tail reads (up to 0.28 logit, LOG L-020a).
+fn attn_verify_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice) -> Result<usize> {
+    use crate::engine::NMAX;
+    let n = 4usize;
+    assert!(f.base + n <= f.nk && f.kbf == 0 && f.vbf == 0);
+    let mut seed = 555 + f.kf as u64 * 17 + (n as u64) * 5;
+    let q: Vec<f32> = (0..n * 3072).map(|_| lcg(&mut seed) * 3.0).collect();
+    let qs = arena.alloc(g, q.len() * 4)?;
+    qs.write(0, &q);
+    let tab = arena.alloc(g, 24 * 17 * 4)?;
+    tab.write(0, &vec![0f32; 24 * 17]); // zero bias table: the arena does not zero
+    let pt = arena.alloc(g, 8)?;
+    pt.write(0, &[0u32, 1]);
+    let mut sealw = vec![0u32; 8];
+    sealw[f.slot] = f.sealed as u32;
+    let seal_s = arena.alloc(g, 32)?;
+    seal_s.write(0, &sealw);
+    let p3 = g.pipe("attn3", &[f.kf, f.vf, 0, 0, 1024])?;
+
+    // tick: `rows` rows of the single sequence run at positions pos0..pos0+rows-1 (verify shape: one
+    // shared base and r0; the solo runs use rows = 1 at the same base, so identical bkv indexing).
+    // `qbase` selects the query buffer (attn3 reads row r's query at qbase + r * 3072).
+    let run = |rows: usize, pos0: usize, qbase: u64, tick: &crate::gpu::Slice, part: &crate::gpu::Slice| -> Result<()> {
+        let mut w = vec![0u32; 16 + 12 * rows];
+        w[0] = rows as u32;
+        w[1] = 1;
+        w[2] = rows as u32;
+        w[4] = 1024;
+        w[5] = 1;
+        for r in 0..rows {
+            let pos = pos0 + r;
+            let o = 16 + 12 * r;
+            w[o] = 0; // seq
+            w[o + 1] = pos as u32;
+            w[o + 2] = f.base as u32;
+            w[o + 3] = 0; // r0
+            w[o + 4] = rows as u32;
+            w[o + 5] = pt.addr as u32;
+            w[o + 6] = (pt.addr >> 32) as u32;
+            w[o + 7] = 0; // ring
+        }
+        tick.write(0, &w);
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = Push::new()
+            .p(qbase).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(tail_s.addr)
+            .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr)
+            .u(NMAX as u32).u(0).u(f.slot as u32).u(40).u(1056).u(0).u(16).u(0).u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
+            .f(0.1)
+            .p(0u64).p(0u64).u(0);
+        rec.dispatch(g, &p3, &push, (1, 8, rows as u32));
+        rec.end(g)?;
+        let fl = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, fl)?;
+        gpu::wait(g, fl, 0)?;
+        unsafe { g.device.destroy_fence(fl, None) };
+        Ok(())
+    };
+
+    let qs1 = arena.alloc(g, 3072 * 4)?;
+    let tick_multi = arena.alloc(g, (16 + 12 * n) * 4)?;
+    let ticks_solo = arena.alloc(g, n * (16 + 12) * 4)?;
+    let part = arena.alloc(g, n * 8 * 392 * 4)?;
+    let solo_all = arena.alloc(g, n * 8 * 392 * 4)?;
+    run(n, f.base, qs.addr, &tick_multi, &part)?;
+    let multi = part.read::<f32>(0, n * 8 * 392);
+    let mut bad = 0usize;
+    for j in 0..n {
+        // solo n=1: the same row j (query q[j], position base + j) visited alone
+        qs1.write(0, &q[j * 3072..j * 3072 + 3072]);
+        let solo = solo_all.sub(j * 8 * 392 * 4, 8 * 392 * 4);
+        run(1, f.base + j, qs1.addr, &ticks_solo.sub(j * (16 + 12) * 4, (16 + 12) * 4), &solo)?;
+        let solo = solo.read::<f32>(0, 8 * 392);
+        // 1) bit-identity: the verify-batch row equals the solo n=1 visit's partial
+        let mut bit = 0;
+        for e in 0..8 * 392 {
+            if multi[(j * 8 * 392 + e) as usize].to_bits() != solo[e].to_bits() {
+                bit += 1;
+            }
+        }
+        if bit > 0 {
+            bad += 1;
+            eprintln!("  verify r{j}: {bit} partial words differ, first {} vs {}", multi[(j * 8 * 392) as usize], solo[0]);
+        }
+        // 2) CPU reference over keys [0, base + j] (pool tiles / bf16 tail / bf16 batch via kref / vref)
+        let pos = f.base + j;
+        for gidx in 0..8usize {
+            for hj in 0..3usize {
+                let h = gidx * 3 + hj;
+                let qv = &q[j * 3072 + h * 128..j * 3072 + h * 128 + 128];
+                let mut m = f32::MIN;
+                for key in 0..=pos {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 {
+                        d += qv[e] * kr[e];
+                    }
+                    m = m.max(d * 0.1);
+                }
+                let mut l = 0f32;
+                let mut acc = [0f32; 128];
+                for key in 0..=pos {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let vr = &f.vref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 {
+                        d += qv[e] * kr[e];
+                    }
+                    let ex = (d * 0.1 - m).exp();
+                    l += ex;
+                    for (o, a) in acc.iter_mut().enumerate() {
+                        *a += ex * vr[o];
+                    }
+                }
+                let b = (j * 8 * 392 + gidx * 392) as usize;
+                let rel = |a: f32, e: f32| (a - e).abs() / (e.abs() + 1e-2);
+                let mut mag = 0f32;
+                for e in 0..128 {
+                    mag = mag.max(acc[e].abs());
+                }
+                let mut maxerr = 0f32;
+                for e in 0..128 {
+                    maxerr = maxerr.max((multi[b + 8 + hj * 128 + e] - acc[e]).abs() / (mag + 1e-3));
+                }
+                if rel(multi[b + hj], m) > 1e-3 || rel(multi[b + 3 + hj], l) > 1e-3 || maxerr > 2e-3 {
+                    bad += 1;
+                    eprintln!("  verify r{j} g{gidx} h{hj}: m {} vs {m} | l {} vs {l} | accrel {maxerr:.2e}", multi[b + hj], multi[b + 3 + hj]);
+                }
+            }
+        }
+    }
+    Ok(bad)
 }

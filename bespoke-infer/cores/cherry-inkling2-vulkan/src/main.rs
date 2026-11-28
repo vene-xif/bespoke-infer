@@ -294,7 +294,9 @@ fn main() -> Result<()> {
                 // (BAR write, the same block seal_after updates): the decode then reads pool tiles below
                 // `sealed` and (zero) tail rows above it - the read-path shape of a real deep sequence.
                 if e.card.kvf.kvarn() {
-                    let hi = (d / 128 * 128) as u32;
+                    // L-020a3: pre-seal at the CHERRY_KV_SEAL_LAG-delayed frontier so the bench reads the
+                    // same pool/tail split a lagged real decode would (lag 0: unchanged behavior)
+                    let hi = ((d - e.card.kvf.seal_lag.min(d)) / 128 * 128) as u32;
                     for s in 0..seqs {
                         e.card.sealed.write(s * 8, &[hi; 8]);
                     }
@@ -777,7 +779,6 @@ fn main() -> Result<()> {
                 while emitted.len() < steps {
                     let pos0 = prompt + emitted.len();
                     let drafts = e.spec_draft_round(pending, pos0, w)?;
-                    
                     let mut rows = vec![(0usize, pos0 as u32, pending)];
                     rows.extend((0..w).map(|j| (0usize, (pos0 + 1 + j) as u32, drafts[j])));
                     let cd = e.run_cands_spec(&Batch { rows, outs: (0..w + 1).collect(), img_rows: vec![] }, 2)?;
@@ -854,17 +855,31 @@ fn main() -> Result<()> {
                 .map(|(ci, ch)| {
                     let p0 = ci * chunk;
                     let last = p0 + ch.len() == toks.len();
-                    let outs = if last_only { if last { vec![ch.len() - 1] } else { vec![] } } else { (0..ch.len()).collect() };
+                    let outs = if last_only {
+                        if last { vec![ch.len() - 1] } else { vec![] }
+                    } else {
+                        (0..ch.len()).filter(|&i| (p0 + i) % stride == 0).collect()
+                    };
                     Batch { rows: ch.iter().enumerate().map(|(i, &t)| (0usize, (p0 + i) as u32, t)).collect(), outs, img_rows: vec![] }
                 })
                 .collect();
-            let lgs = if pipe { e.run_many(&batches)? } else { batches.iter().map(|b| e.run(b)).collect::<Result<Vec<_>>>()? };
-            for (pi, row) in lgs.into_iter().flatten().enumerate() {
-                if pi % stride != 0 {
-                    continue;
+            let mut write_rows = |rows: Vec<Vec<f32>>| -> Result<()> {
+                for row in rows {
+                    let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    f.write_all(&bytes)?;
                 }
-                let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
-                f.write_all(&bytes)?;
+                Ok(())
+            };
+            if pipe {
+                for grp in batches.chunks(4) {
+                    for rows in e.run_many(grp)? {
+                        write_rows(rows)?;
+                    }
+                }
+            } else {
+                for b in &batches {
+                    write_rows(e.run(b)?)?;
+                }
             }
             eprintln!("{} positions in {:.2}s", toks.len(), t1.elapsed().as_secs_f64());
             if std::env::var("AUX_ITEM_STATS").is_ok() {
