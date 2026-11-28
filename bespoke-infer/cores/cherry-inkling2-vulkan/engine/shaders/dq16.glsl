@@ -24,6 +24,19 @@ void dq16_tables(uint64_t tabs, uint t, uint nt) {
         for (uint i = t; i < 32u; i += nt) WT[i] = U32(tabs).v[T_IQ4NL + i];
         for (uint i = t; i < 256u; i += nt) WT[32u + i] = floatBitsToUint(ue4m3(i));
     }
+    // WTf fill above; function continues? no, end here after guard
+#ifdef DQ16_WTF
+    if (WTF_ON && FMT == 9u) {
+        for (uint i = t; i < 512u; i += nt) {
+            uint u = U32(tabs).v[T_IQ3XXS + (i >> 1u)];
+            uint ph = i & 1u;
+            WTf[i] = packHalf2x16(vec2(float((u >> (8u * (2u * ph))) & 255u),
+                                       float((u >> (8u * (2u * ph + 1u))) & 255u)));
+        }
+        if (t < 4u) WSm[t] = t == 0u ? 0u : t == 1u ? 0x00008000u
+                            : t == 2u ? 0x80000000u : 0x80008000u;
+    }
+#endif
 }
 
 // 8 grid bytes (lo, hi) with sign byte s, times db

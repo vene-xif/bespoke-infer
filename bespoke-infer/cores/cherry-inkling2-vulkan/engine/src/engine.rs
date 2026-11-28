@@ -58,6 +58,9 @@ fn f16_supported() -> bool {
 pub fn gemm2_f16() -> u32 {
     (f16_supported() && std::env::var("CHERRY_GEMM2_F16").is_ok_and(|v| v == "1")) as u32
 }
+pub fn gemm2_wtf() -> u32 {
+    (gemm2_f16() == 1 && std::env::var("CHERRY_GEMM2_WTF").is_ok_and(|v| v == "1")) as u32
+}
 fn gemm2_swizzle(moe: bool) -> u32 {
     if moe { return 1; }
     std::env::var("CHERRY_GEMM2_SWIZZLE").ok()
@@ -1245,7 +1248,7 @@ impl K<'_> {
     pub fn gemm(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, label: &'static str) -> Result<()> {
         let ks = split_k(t.rows(), t.k());
         ensure!(ks == 1 || ks * NMAX * t.rows() * 4 <= self.c.bufs.gsplit.bytes, "split-K buffer too small");
-        let p = self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32, 0, 0, 8, wskip(), gemm2_f16(), gemm2_swizzle(false)])?;
+        let p = self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32, 0, 0, 8, wskip(), gemm2_f16(), gemm2_swizzle(false), 0])?;
         let push = Push::new()
             .p(t.addr)
             .p(x)
@@ -1370,7 +1373,7 @@ impl K<'_> {
         // gate_up items of 32 tokens: 16 rows x 4 tokens per thread (same FMA per shared read as 8 x 8)
         let rm: u32 = if tn == 32 && xdiv != 1 { std::env::var("AUX_GU_RM").ok().and_then(|v| v.parse().ok()).unwrap_or(8) } else { 8 };
         let raw = raw && rm == 8;
-        let p = self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk, 1, raw as u32, ko, rm, wskip(), gemm2_f16(), gemm2_swizzle(true)])?;
+        let p = self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk, 1, raw as u32, ko, rm, wskip(), gemm2_f16(), gemm2_swizzle(true), gemm2_wtf()])?;
         let push = Push::new()
             .p(t.addr)
             .p(x)

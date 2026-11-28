@@ -281,7 +281,7 @@ impl Draft {
         let xn_ctx = f32(scratch, g, NMAX * D)?;
         let kc = f32(scratch, g, NMAX * 1024)?;
         let vc = f32(scratch, g, NMAX * 1024)?;
-        let part = f32(scratch, g, 512 * 8 * 24 * 130)?;
+        let part = f32(scratch, g, 513 * 8 * 24 * 130)?;
         let state = f32(scratch, g, DRANK)?;
         let frnn = f32(scratch, g, D)?;
         let joint_in = f32(scratch, g, 2 * DRANK + 2 * D)?;
