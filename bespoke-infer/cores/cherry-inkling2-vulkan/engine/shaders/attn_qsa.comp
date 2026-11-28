@@ -219,7 +219,9 @@ void main() {
         uint slot = t + 256u * u;
         bool valid = slot < nk;
         for (uint h = 0u; h < 3u; ++h) {
-            float e = valid ? exp(S[h][slot] - m[h]) : 0.0;
+            // L-021c: an all-skipped split has m[h] == S[h][slot] == -1e30; exp(0) would fake a
+            // full 512-key mass in a split that read nothing. Skipped slots carry no score.
+            float e = (valid && m[h] > -1e29 && S[h][slot] > -1e29) ? exp(S[h][slot] - m[h]) : 0.0;
             S[h][slot] = e;
             esum[h] += e;
         }
@@ -232,9 +234,15 @@ void main() {
     for (uint h = 0u; h < 3u; ++h) lsum[h] = (red[h][0] + red[h][1]) + (red[h][2] + red[h][3]);
     // stage the V addressing of the chunk (pool block | KVarN tile | bf16 tail | batch, four modes
     // exactly as attn3.comp's stage_v; keys via qsa_key - the one slot -> key source of truth)
+    // L-021c: skipped sel slots (key >= kme), -1 / OOB sel ids (key > pos) are NOT attention
+    // keys. Their phase-1 scores are -1e30 and their exp weights are 0; staging an address for
+    // them would let phase 3 read past bkv and turn 0 * NaN into a NaN logit. VSC == 0xFFFFFFFFu
+    // is the invalid-slot sentinel (mode 3 with a 1 GiB scale offset is unreachable).
     for (uint j = t; j < nk; j += 256u) {
         uint gs = s0 + j;
         uint key = qsa_key(gs, n_sel, kme, selb);
+        bool vkey = !(gs < 4u * n_sel && key >= kme) && key <= pos;
+        if (!vkey) { VAD[j] = 0ul; VSC[j] = 0xFFFFFFFFu; continue; }
         if (key < sealed) {
             if (kvn_fmt(VQ)) {
                 VAD[j] = kvn_tile(cc, pt, 1u, key, g);
@@ -266,6 +274,7 @@ void main() {
     [[unroll]] for (uint h = 0u; h < 3u; ++h)
         [[unroll]] for (uint e = 0u; e < 8u; ++e) a[h][e] = 0.0;
     for (uint j = grp; j < nk; j += 16u) {
+        if (VSC[j] == 0xFFFFFFFFu) continue;   // L-021c: skipped / -1 / OOB key: no V read, no NaN
         float vf[8];
         uint64_t vd = VAD[j];
         uint mode = VSC[j] >> 30;

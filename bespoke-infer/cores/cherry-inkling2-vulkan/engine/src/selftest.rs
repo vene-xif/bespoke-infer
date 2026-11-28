@@ -1383,10 +1383,22 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
     let mut bad = 0usize;
     // full sel list (every 4-key block below kme, the QSA block unit: key = 4*block + gs&3) and a
     // sparse subset: the kernel must read exactly the selected keys plus the window, and both runs
-    // must match their own reference
+    // must match their own reference.
     let full: Vec<i32> = (0..(kme / 4) as i32).collect();
     let sparse: Vec<i32> = full.iter().step_by(2).copied().collect();
-    for sel in [full.as_slice(), sparse.as_slice()] {
+    // L-021c: the third list makes split 0 an all-skipped split: 64 `-1` sentinels (key wraps past
+    // pos), 56 real block ids whose keys are >= kme, and 8 ids >= nblk_g (keys > pos). None of
+    // these keys may score, stage a V row, or contribute mass.
+    let nblk_g = f.nk / 4;
+    let mut skipped: Vec<i32> = vec![-1; 64];
+    skipped.extend((kme / 4) as i32..(kme / 4) as i32 + 56);
+    skipped.extend(nblk_g as i32..nblk_g as i32 + 8);
+    assert_eq!(skipped.len(), 128, "the skipped split must fill exactly one 512-key chunk");
+    for (ntag, sel, all_skipped) in [
+        ("full", full.as_slice(), false),
+        ("sparse", sparse.as_slice(), false),
+        ("skipped", skipped.as_slice(), true),
+    ] {
         let nsel = sel.len();
         let total = 4 * nsel + (pos + 1 - kme);
         let nch = total.div_ceil(512);
@@ -1412,11 +1424,32 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
         gpu::wait(g, fl, 0)?;
         let got = part.read::<f32>(0, 8 * nch * 392);
         unsafe { g.device.destroy_fence(fl, None) };
+        if all_skipped {
+            // Split 0's 512 slots are all skipped: m must stay at -1e30, lsum exactly 0, every
+            // partial finite. Catches both exp(-1e30 - -1e30) = 1 and 0 * NaN from a bad V fetch.
+            for gidx in 0..8usize {
+                let b = gidx * nch * 392;
+                let bad_split = got[b + 3] != 0.0 || got[b + 4] != 0.0 || got[b + 5] != 0.0
+                    || got[b] > -1e29 || got[b..b + 392].iter().any(|x| !x.is_finite());
+                if bad_split {
+                    bad += 1;
+                    if bad < 12 {
+                        eprintln!("  attn_qsa skipped g{gidx}: m {} l {} l1 {} l2 {}",
+                                  got[b], got[b + 3], got[b + 4], got[b + 5]);
+                    }
+                }
+            }
+        }
         // the reference reads exactly the key set attn_qsa gathers: sel-block keys (all < kme by
         // construction of the list) then the window [kme, pos]
-        let mut keys: Vec<usize> = sel.iter().flat_map(|&b| (b as usize) * 4..(b as usize) * 4 + 4).collect();
+        // L-021c: only block ids with every key below kme are read from the sel list; -1 and
+        // out-of-bounds ids must be excluded from the reference too.
+        let mut keys: Vec<usize> = sel.iter()
+            .filter(|&&b| b >= 0 && (b as usize) < kme / 4)
+            .flat_map(|&b| (b as usize) * 4..(b as usize) * 4 + 4)
+            .collect();
         keys.extend(kme..=pos);
-        let ntag = if nsel == full.len() { "full" } else { "sparse" };
+        // ntag names the scenario (full / sparse / skipped)
         for gidx in 0..8usize {
             for hj in 0..3usize {
                 let h = gidx * 3 + hj;
@@ -1484,6 +1517,48 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
         }
     }
     Ok(bad)
+}
+
+/// L-021c: qsa_sel's first histogram visit with a tail quad (pos = 2052 -> nblk_g = 513, K = 512).
+/// Every score is 0, so pass 4 emits at the threshold for every block: the tail quad must contribute
+/// only block 512, never the three padding lanes (>= nblk_g) that attn_qsa would gather past pos.
+fn qsa_sel_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    let nblk = 513u32;
+    let k = 512u32;
+    let score = arena.alloc(g, nblk as usize * 4)?;
+    score.write(0, &vec![0f32; nblk as usize]);
+    let sel = arena.alloc(g, 8 * k as usize * 4)?;
+    let mut tickw = vec![0u32; 16 + 12];
+    tickw[0] = 1;         // tick_n (rows)
+    tickw[1] = 1;         // nout
+    tickw[16 + 0] = 0;    // seq
+    tickw[16 + 1] = 2052; // pos -> nblk_g = 513
+    tickw[16 + 2] = 2052; // base (unused by qsa_sel)
+    tickw[16 + 3] = 0;    // r0
+    tickw[16 + 4] = 1;    // nseq
+    let tick = arena.alloc(g, tickw.len() * 4)?;
+    tick.write(0, &tickw);
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let p = g.pipe("qsa_sel", &[0u32])?;
+    let push = Push::new().p(score.addr).p(sel.addr).p(tick.addr)
+        .u(nblk).u(k).u(1u32).u(1u32);   // score, sel, tick, nblk, K, slot, ncap
+    rec.dispatch(g, &p, &push, (1, 1, 1));
+    rec.end(g)?;
+    let fl = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, fl)?;
+    gpu::wait(g, fl, 0)?;
+    let got = sel.read::<i32>(0, 8 * k as usize);
+    unsafe { g.device.destroy_fence(fl, None) };
+    let picked = &got[k as usize..2 * k as usize];   // sel[(row * 8 + slot) * K + i], slot 1
+    let uniq: std::collections::HashSet<i32> = picked.iter().copied().collect();
+    let ok = picked.iter().all(|&b| b >= 0 && (b as u32) < nblk) && uniq.len() == k as usize;
+    if !ok {
+        eprintln!("  qsa_sel nblk_g 513: out-of-range {} / duplicate {} / first {:?}",
+                  picked.iter().filter(|&&b| b < 0 || b as u32 >= nblk).count(),
+                  k as usize - uniq.len(), &picked[..8]);
+    }
+    Ok((!ok) as usize)
 }
 
 /// Prefill attention over 3 rows (positions base .. base+2) against the same fixture; compares chunk-0 partials.
@@ -2000,6 +2075,14 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         let bad = qsa_case(g, arena, &mut f, &pool_s, &tail_s, &bkv_s)?;
         fails += (bad > 0) as usize;
         eprintln!("{:9} fmt {kf}/{vf} pool {} mismatches {} {}", "attn_qsa", if host { "host" } else { "vram" }, bad, if bad == 0 { "ok" } else { "FAIL" });
+    }
+
+    // 3a2) L-021c: qsa_sel's first histogram visit (nblk_g = 513) must never emit the tail quad's
+    // padding lanes as block ids >= nblk_g.
+    {
+        let bad = qsa_sel_case(g, arena)?;
+        fails += bad;
+        eprintln!("{:9} nblk 513 mismatches {} {}", "qsa_sel", bad, if bad == 0 { "ok" } else { "FAIL" });
     }
 
     // 3b) kv_tail is format-free: one case pins the ring addressing and the push layout

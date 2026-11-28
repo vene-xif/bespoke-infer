@@ -1951,3 +1951,68 @@ here were neutral (grid) or lossy (sel sharing).
 - **Verdict: ADOPT the short-context bypass** (lossless, +7.1 % same-prompt live, no regression in
   any correctness gate); **no deep change adopted** because no bit-exact candidate paid for itself.
   Kernel-kb: `records/2026-11-28_qsa-spec2-short-bypass_attempt01.md` + two deadend lines.
+
+## L-021c · P0 hotfix: QSA `pos >= 2052` NaN / `-3.402e38` logits (Stage 21c)
+
+- **Date:** 2026-11-28. **Bundle unchanged** (`configs/shell-cherry-inkling2.toml`, QSA v3t,
+  balanced p0 KV, Intuit W3, host-RAM KV, `CHERRY_RESERVE_MIB=384`). Git tag/dir `lkg-L013`
+  untouched. Service stopped before all offline work; deployed with `deploy/install.sh` and
+  restarted with `inkling2_bespoke start`.
+
+### Root cause (two compounding bugs, first hit when `nblk_g = 513 > K = 512` at `pos = 2052`)
+
+1. `qsa_sel.comp`: the tail quad `b = 4 * b4` has only `b < nblk_g` live blocks. All four
+   passes added `key16(0.0) == 0` padding entries to the histograms and emitted `b+1..b+3`
+   at the threshold, writing block ids `>= nblk_g` (keys `> pos`) into `sel[]`.
+   **Fix:** per-lane `b+i < nblk_g` guards in passes 1–4, plus a final `-1` fill of any
+   unfilled `selb[k]` after a barrier.
+2. `attn_qsa.comp`: phase 2 recomputed `valid = slot < nk` and lost phase 1's skip test, so an
+   all-skipped split (`key >= kme`, or `-1`/OOB ids) had `m = S = -1e30` and produced
+   `exp(0) = 1` for all 512 slots; phase 3 then staged/loaded a V row for those same keys,
+   reading past `bkv` and turning `0 * NaN` into a NaN logit. **Fix:** gate `exp` on
+   `m[h] > -1e29 && S[h][slot] > -1e29`; mark skipped / `key > pos` slots with
+   `VSC = 0xFFFFFFFF` in staging and `continue` in phase 3, so no V read can happen.
+
+### Step 1 — BEFORE (shipped L-021b binary, exact repro)
+
+`spec-check ref/long.tokens --prompt 2040 --steps 64 --widths 0,3 --draft intuit`:
+exit 1, W=0 first mismatch at gen position 12, W=3 **47 mismatches**, max |dlogit|
+**3.40e38** (`topk.comp` SENT). Live generations past ~2052 collapsed into `!!!` / stalled.
+
+### Step 2 — AFTER (fresh release binary, p0, widths 0,1,3 unless noted)
+
+| Gate | Result |
+| --- | --- |
+| `selftest --device 03:00.0` | exit 0, **0 FAIL**; new `attn_qsa skipped` case x7 formats and `qsa_sel nblk 513` case both ok |
+| `spec-check --prompt 300 --steps 64` | exit 0, **0 mismatches**, max \|dlogit\| **0.00e0** |
+| `spec-check --prompt 2040 --steps 64` | exit 0, **0 mismatches**, **0 `-3.402e38`**; max \|dlogit\| 0.40–0.69 (see deviation) |
+| `spec-check --prompt 2060 --steps 64` | exit 0, **0 mismatches**, **0 `-3.402e38`**; max \|dlogit\| 0.13–0.16 (see deviation) |
+| `spec-mt g2/deep131072 --steps 64 --width 3 --draft intuit` | exit 0, **6/6 PASS**, 0 mismatches, worst resumed/fresh ratio 1.00 |
+| `state-check ref/long` | exit 0, **8/8 bit-identical** |
+| `park-check ref/long --ctx 2048,16384` | exit 0, **12/12 bit-identical** (QSA unset, as in the L-021b gate) |
+
+**Deviation from the plan's `0.00e0` gate:** at 2040/2060 the greedy oracle is bit-identical
+(0 mismatches, no non-finite logits), but max |dlogit| between W=0 and W=3 is nonzero and varies
+run to run with identical acceptance (0.396 / 0.596 / 0.693 |dlogit| on three 2040 runs). The
+pre-fix binary showed the same small drift before the NaN started (1.35e-4 at 2040, 8 steps).
+Cause: `qsa_sel` fills the K-th 16-bit threshold bin by `atomicAdd(s_out)` order, so which tied
+blocks are kept differs between visits; `attn_qsa` then gathers a slightly different key set.
+Making that tie-break deterministic changes the selection algorithm and needs its own oracle
+sweep; it is not part of this hotfix. `park-check` also fails its *control* when QSA is forced
+on (0.0007–0.13 logit drift with no state move), the same mechanism; it passes 12/12 with QSA
+unset, matching the recorded gate.
+
+### Step 3 — live `:8088` after deploy
+
+| Cell | Result |
+| --- | --- |
+| 3,708-token survey-notes prompt, 320 max tokens, temp 0 | prompt 3,708, generated 205 in 3.00 s = 68.4 tok/s, drafted 225 / accepted 131, `finish_reason: stop`, coherent summary, 0 repeated 12-word shingles, no NaN / `!!!`; core log shows no non-finite lines |
+| 1,882-token survey-notes prompt, 300 max tokens, temp 0 (generation itself crosses 2,052) | prompt 1,882, generated 194 in 2.87 s = 67.5 tok/s, drafted 213 / accepted 125, `finish_reason: stop`, coherent summary, 0 repeated 12-word shingles, no NaN / `!!!` |
+| explanation prompt, 3,000 max tokens | generated 880 in 15.41 s = 57.1 tok/s, drafted 1,230 / accepted 471, `finish_reason: stop`, 555 words, 0 repeated 12-word shingles, no NaN |
+| `tools/e2e_stress.py --only 11` | **10 PASS / 0 FAIL** in 26 s; `draft_n=54`, fork 3 / detach 6, 0 QSA-disarm errors, 0 panic/NaN, core ready afterwards |
+| VRAM after S11 | 13,610 / 16,368 MiB (2,758 MiB free); `/health` ok |
+
+- **Verdict: ADOPT** as a correctness hotfix: the `-3.402e38` / NaN failure is eliminated at
+  every tested depth and the live long-generation path is coherent to EOS. Kernel-kb:
+  `records/2026-11-28_qsa-depth-tail-exp-nan-fix_attempt01.md`. The nonzero spec |dlogit|
+  deviation is documented above as pre-existing tie-order nondeterminism, not masked here.

@@ -57,16 +57,19 @@ void main() {
     for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
         vec4 v = vec4(0.0);
         uint b = 4u * b4;
-        if (b + 3u < nblk_g) v = V4(scb).v[b4];
+        bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
+        if (bw) v = V4(scb).v[b4];
         else {
-            if (b < nblk_g) v.x = F32(scb).v[b];
-            if (b + 1u < nblk_g) v.y = F32(scb).v[b + 1u];
-            if (b + 2u < nblk_g) v.z = F32(scb).v[b + 2u];
+            if (bx) v.x = F32(scb).v[b];
+            if (by) v.y = F32(scb).v[b + 1u];
+            if (bz) v.z = F32(scb).v[b + 2u];
         }
-        atomicAdd(hist[wave][key16(v.x) >> 8], 1u);
-        atomicAdd(hist[wave][key16(v.y) >> 8], 1u);
-        atomicAdd(hist[wave][key16(v.z) >> 8], 1u);
-        atomicAdd(hist[wave][key16(v.w) >> 8], 1u);
+        // L-021c: a tail quad has fewer than 4 live blocks; padding lanes score 0 and must not
+        // contribute a histogram entry (key16(0) == 0 lands in bin 0).
+        if (bx) atomicAdd(hist[wave][key16(v.x) >> 8], 1u);
+        if (by) atomicAdd(hist[wave][key16(v.y) >> 8], 1u);
+        if (bz) atomicAdd(hist[wave][key16(v.z) >> 8], 1u);
+        if (bw) atomicAdd(hist[wave][key16(v.w) >> 8], 1u);
     }
     barrier();
     if (t == 0u) {
@@ -87,16 +90,17 @@ void main() {
     for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
         vec4 v = vec4(0.0);
         uint b = 4u * b4;
-        if (b + 3u < nblk_g) v = V4(scb).v[b4];
+        bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
+        if (bw) v = V4(scb).v[b4];
         else {
-            if (b < nblk_g) v.x = F32(scb).v[b];
-            if (b + 1u < nblk_g) v.y = F32(scb).v[b + 1u];
-            if (b + 2u < nblk_g) v.z = F32(scb).v[b + 2u];
+            if (bx) v.x = F32(scb).v[b];
+            if (by) v.y = F32(scb).v[b + 1u];
+            if (bz) v.z = F32(scb).v[b + 2u];
         }
-        uint kx = key16(v.x); if ((kx >> 8) == hi_bin) atomicAdd(hist[wave][kx & 255u], 1u);
-        uint ky = key16(v.y); if ((ky >> 8) == hi_bin) atomicAdd(hist[wave][ky & 255u], 1u);
-        uint kz = key16(v.z); if ((kz >> 8) == hi_bin) atomicAdd(hist[wave][kz & 255u], 1u);
-        uint kw = key16(v.w); if ((kw >> 8) == hi_bin) atomicAdd(hist[wave][kw & 255u], 1u);
+        uint kx = key16(v.x); if (bx && (kx >> 8) == hi_bin) atomicAdd(hist[wave][kx & 255u], 1u);
+        uint ky = key16(v.y); if (by && (ky >> 8) == hi_bin) atomicAdd(hist[wave][ky & 255u], 1u);
+        uint kz = key16(v.z); if (bz && (kz >> 8) == hi_bin) atomicAdd(hist[wave][kz & 255u], 1u);
+        uint kw = key16(v.w); if (bw && (kw >> 8) == hi_bin) atomicAdd(hist[wave][kw & 255u], 1u);
     }
     barrier();
     if (t == 0u) {
@@ -115,30 +119,36 @@ void main() {
     for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
         vec4 v = vec4(0.0);
         uint b = 4u * b4;
-        if (b + 3u < nblk_g) v = V4(scb).v[b4];
+        bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
+        if (bw) v = V4(scb).v[b4];
         else {
-            if (b < nblk_g) v.x = F32(scb).v[b];
-            if (b + 1u < nblk_g) v.y = F32(scb).v[b + 1u];
-            if (b + 2u < nblk_g) v.z = F32(scb).v[b + 2u];
+            if (bx) v.x = F32(scb).v[b];
+            if (by) v.y = F32(scb).v[b + 1u];
+            if (bz) v.z = F32(scb).v[b + 2u];
         }
-        uint kx = key16(v.x); if (kx > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b); }
-        uint ky = key16(v.y); if (ky > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 1u); }
-        uint kz = key16(v.z); if (kz > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 2u); }
-        uint kw = key16(v.w); if (kw > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 3u); }
+        uint kx = key16(v.x); if (bx && kx > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b); }
+        uint ky = key16(v.y); if (by && ky > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 1u); }
+        uint kz = key16(v.z); if (bz && kz > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 2u); }
+        uint kw = key16(v.w); if (bw && kw > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 3u); }
     }
     barrier();
     for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
         vec4 v = vec4(0.0);
         uint b = 4u * b4;
-        if (b + 3u < nblk_g) v = V4(scb).v[b4];
+        bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
+        if (bw) v = V4(scb).v[b4];
         else {
-            if (b < nblk_g) v.x = F32(scb).v[b];
-            if (b + 1u < nblk_g) v.y = F32(scb).v[b + 1u];
-            if (b + 2u < nblk_g) v.z = F32(scb).v[b + 2u];
+            if (bx) v.x = F32(scb).v[b];
+            if (by) v.y = F32(scb).v[b + 1u];
+            if (bz) v.z = F32(scb).v[b + 2u];
         }
-        uint kx = key16(v.x); if (kx == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b); }
-        uint ky = key16(v.y); if (ky == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 1u); }
-        uint kz = key16(v.z); if (kz == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 2u); }
-        uint kw = key16(v.w); if (kw == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 3u); }
+        uint kx = key16(v.x); if (bx && kx == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b); }
+        uint ky = key16(v.y); if (by && ky == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 1u); }
+        uint kz = key16(v.z); if (bz && kz == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 2u); }
+        uint kw = key16(v.w); if (bw && kw == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 3u); }
     }
+    barrier();
+    // L-021c: fewer than K blocks can clear both emission passes (e.g. all scores are 0); never
+    // leave stale block ids in the rest of the row - attn_qsa would gather past pos.
+    for (uint k = s_out + t; k < K; k += 256u) I32(selb).v[k] = -1;
 }
