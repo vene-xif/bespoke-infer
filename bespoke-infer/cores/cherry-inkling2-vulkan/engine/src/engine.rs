@@ -2011,7 +2011,7 @@ impl Engine {
                 let push = Push::new().p(qi).p(qs.kc.addr).p(qs.w.addr).p(sco).p(k.tick).u(qs.nblk).u(qs.cfg.sink).u(qs.cfg.local).u(ncap);
                 rec.dispatch(g, &ps, &push, (qs.nblk.div_ceil(256), k.n as u32, 1));
                 let pl = g.pipe("qsa_sel", &[i as u32])?;
-                let push = Push::new().p(sco).p(qs.sel.addr).p(qs.ubit.addr).p(k.tick).u(qs.nblk).u(qs.cfg.kblk).u(i as u32).u(ncap);
+                let push = Push::new().p(sco).p(qs.sel.addr).p(k.tick).u(qs.nblk).u(qs.cfg.kblk).u(i as u32).u(ncap);
                 rec.dispatch(g, &pl, &push, (k.n as u32, 1, 1));
                 // attn_qsa's key list is 4 x n_sel block slots + the exact window [max(kme, 4 nblk_g), pos]:
                 // <= 4K + 1056 keys worst case (the 1056 term covers cache-clamped bench depths, see the
