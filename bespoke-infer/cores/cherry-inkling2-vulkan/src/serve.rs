@@ -5,7 +5,8 @@
 //! are parked in host memory when resident slots or pool pages run out.
 
 use anyhow::Result;
-use bespoke_cherry_inkling2::engine::{Batch, Engine, NMAX, NOUT};
+use bespoke_cherry_inkling2::engine::{Batch, Engine, PendingSnap, NMAX, NOUT};
+use bespoke_cherry_inkling2::gpu;
 use bespoke_cherry_inkling2::kv::Kv;
 use bespoke_cherry_inkling2::vision::IMG_TOK;
 use bespoke_serve::server::{Job, JobStats};
@@ -42,6 +43,44 @@ const DEEP_PF_FROM: usize = 32768;
 const DEEP_PF_CHUNK: usize = 512;
  /// chunks of one prompt per run_many call when nobody is decoding
  const PF_CHUNKS: usize = 4;
+
+/// L-025 F-C: the debug flags are read once at boot, not scanned on every token / round. `std::env::var` on the
+/// hot path takes a lock and walks the environment; these four are the only ones on the worker loop.
+fn dbg_top2() -> bool {
+    static V: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("CHERRY_DBG_TOP2").is_ok());
+    *V
+}
+fn dbg_tokens() -> bool {
+    static V: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("CHERRY_DBG_TOKENS").is_ok());
+    *V
+}
+fn dbg_kv() -> bool {
+    static V: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("CHERRY_KV_DEBUG").is_ok());
+    *V
+}
+
+/// L-025 F-B: finish at most one deferred end-of-turn snapshot and hand it to the KV bookkeeping. The single
+/// `Option` slot is the whole staging state machine; no other code may touch the pending DMA destination.
+fn finish_dsnap(e: &Engine, kv: &mut Kv, pending: &mut Option<(usize, PendingSnap)>) -> Result<()> {
+    if let Some((seq, p)) = pending.take() {
+        match e.drafter_snap_finish(p) {
+            Ok(sn) => kv.set_dsnap_end(seq, sn),
+            Err(err) => eprintln!("[serve] drafter snapshot finish failed: {err:#}"),
+        }
+    }
+    Ok(())
+}
+
+/// Non-blocking variant for the top of the worker tick: if the fence has not signalled, the DMA/copy keeps
+/// overlapping this tick's GPU work and the slot is drained later (before any stage user or shutdown).
+fn try_finish_dsnap(e: &Engine, kv: &mut Kv, pending: &mut Option<(usize, PendingSnap)>) -> Result<()> {
+    if let Some((_, p)) = pending.as_ref() {
+        if !gpu::fence_done(&e.card.g, p.fence)? {
+            return Ok(());
+        }
+    }
+    finish_dsnap(e, kv, pending)
+}
 
 pub struct Opts {
     pub nres: usize,
@@ -281,12 +320,18 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
     let timing = std::env::var("CHERRY_SERVE_TIME").is_ok();
     let mut tw = (0u32, 0usize, 0f64, 0f64, 0usize); // (ticks, rows, gpu_ms, wall_ms, decode ticks)
     let mut t_tick = Instant::now();
+    // L-025 F-B: at most one in-flight end-of-turn drafter snapshot, owned by this worker.
+    let mut pending_dsnap: Option<(usize, PendingSnap)> = None;
     loop {
+        try_finish_dsnap(&e.borrow(), &mut kv, &mut pending_dsnap)?;
         // admission
         if active.is_empty() && queue.is_empty() {
             match jobs.recv() {
                 Ok(j) => queue.push_back(j),
-                Err(_) => return Ok(()),
+                Err(_) => {
+                    finish_dsnap(&e.borrow(), &mut kv, &mut pending_dsnap)?;
+                    return Ok(());
+                }
             }
         }
         while let Ok(j) = jobs.try_recv() {
@@ -317,7 +362,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                 a.done = true;
             }
         }
-        finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
+        finish_done(&mut e.borrow_mut(), &mut kv, &mut active, &mut pending_dsnap);
         if active.is_empty() {
             continue;
         }
@@ -356,6 +401,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                         }
                         Err(err) => eprintln!("[serve] speculation disabled: {err:#}"),
                     }
+                finish_dsnap(&e.borrow(), &mut kv, &mut pending_dsnap)?;
                 } else if let Some(snap) = kv.dsnap_at(seq, reused) {
                     // keep the `e.borrow()` temp out of the block below (match scrutinees live to its end)
                     let r = e.borrow().drafter_restore(&snap);
@@ -404,7 +450,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                         eprintln!("[serve] {err:#}");
                         let _ = active[0].job.out.send(Err("KV cache full".into()));
                         active[0].done = true;
-                        finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
+                        finish_done(&mut e.borrow_mut(), &mut kv, &mut active, &mut pending_dsnap);
                         continue;
                     }
                     let t_sp = timing.then(Instant::now);
@@ -422,14 +468,14 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                     }
                     match sp_r {
                         Ok(()) => {
-                            finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
+                            finish_done(&mut e.borrow_mut(), &mut kv, &mut active, &mut pending_dsnap);
                             continue;
                         }
                         Err(err) => {
                             eprintln!("[serve] spec round failed: {err:#}");
                             let _ = active[0].job.out.send(Err(format!("engine error: {err:#}")));
                             active[0].done = true;
-                            finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
+                            finish_done(&mut e.borrow_mut(), &mut kv, &mut active, &mut pending_dsnap);
                             continue;
                         }
                     }
@@ -501,7 +547,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                     a.done = true;
                 }
             }
-            finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
+            finish_done(&mut e.borrow_mut(), &mut kv, &mut active, &mut pending_dsnap);
             continue;
         }
         // pages for all new positions
@@ -520,7 +566,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                 active[i].done = true;
             }
             works.retain(|w| !failed.contains(&w.act));
-            finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
+            finish_done(&mut e.borrow_mut(), &mut kv, &mut active, &mut pending_dsnap);
             continue;
         }
         // microbatches of <= NMAX rows: a sequence's chunks go to strictly increasing batches (run_many runs them in
@@ -614,7 +660,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                     let _ = a.job.out.send(Err(format!("engine error: {err:#}")));
                     a.done = true;
                 }
-                finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
+                    finish_done(&mut e.borrow_mut(), &mut kv, &mut active, &mut pending_dsnap);
                     return Err(err);
             }
         };
@@ -652,6 +698,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
             let at = w.pos + w.toks.len();
             let is_ck = [a.job.prev_turn_start, a.job.turn_start].contains(&Some(at)) || (at == a.job.prompt.len() && a.generated.is_empty());
             if is_ck {
+                finish_dsnap(&e.borrow(), &mut kv, &mut pending_dsnap)?;
                 let _ = kv.checkpoint(&e.borrow(), a.seq);
             }
         }
@@ -699,7 +746,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                 }
             }
         }
-        finish_done(&mut e.borrow_mut(), &mut kv, &mut active);
+        finish_done(&mut e.borrow_mut(), &mut kv, &mut active, &mut pending_dsnap);
     }
 }
 
@@ -725,7 +772,7 @@ fn cands_ok(a: &Active) -> bool {
 fn sample_next_cands(a: &mut Active, cands: &[(u32, f32)]) -> Result<Option<u32>> {
     let job = &a.job;
     let pos = (job.prompt.len() + a.generated.len()) as u64;
-    if std::env::var("CHERRY_DBG_TOP2").is_ok() {
+    if dbg_top2() {
         let g = if cands.len() > 1 { cands[0].1 - cands[1].1 } else { f32::NAN };
         eprintln!("top2: pos {pos} tok {} gap {g:.6} cand2 {}", cands[0].0, cands.get(1).map_or(0, |c| c.0));
     }
@@ -822,7 +869,7 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
             final_tok = bespoke_serve::sampler::draw(&p, bespoke_serve::sampler::uniform(a.job.params.seed, gp));
         }
     }
-    if std::env::var("CHERRY_DBG_TOP2").is_ok() {
+    if dbg_top2() {
         for j in 0..=accepted {
             let g = if cands[j].len() > 1 { cands[j][0].1 - cands[j][1].1 } else { f32::NAN };
             eprintln!("top2: pos {} tok {} gap {g:.6} cand2 {}", pos0 + 1 + j, cands[j][0].0, cands.get(j).and_then(|c| c.get(1)).map_or(0, |c| c.0));
@@ -872,7 +919,7 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
     Ok(())
 }
 
-fn finish_done(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>) {
+fn finish_done(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>, pending: &mut Option<(usize, PendingSnap)>) {
     let mut i = 0;
     while i < active.len() {
         if !active[i].done {
@@ -889,15 +936,19 @@ fn finish_done(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>) {
                 eprintln!("[serve] spec detach at job end failed: {err:#}");
             }
         }
-        // L-014: end-of-turn drafter snapshot - if the drafter's VRAM still holds this sequence's state
-        // exactly at the new end of turn (the usual end of a solo spec'ed job), keep a host copy of it so the
-        // next turn of this conversation resumes speculation even after another conversation drafted since.
+        // L-025 F-B: issue the snapshot without waiting for the DMA; the worker finishes it lazily (before any
+        // stage user). Never leave two snapshots in flight: finish an older one before issuing the next.
+        if pending.is_some() {
+            if let Err(err) = finish_dsnap(e, kv, pending) {
+                eprintln!("[serve] drafter snapshot finish failed: {err:#}");
+            }
+        }
         if let Some((ds, dl)) = e.drafter_state() {
             if ds == a.seq && dl == kv.seq(a.seq).tokens.len() && dl > 0 {
-                match e.drafter_snap(dl) {
-                    Ok(Some(sn)) => kv.set_dsnap_end(a.seq, sn),
+                match e.drafter_snap_issue(dl) {
+                    Ok(Some(p)) => *pending = Some((a.seq, p)),
                     Ok(None) => {}
-                    Err(err) => eprintln!("[serve] drafter snapshot failed: {err:#}"),
+                    Err(err) => eprintln!("[serve] drafter snapshot issue failed: {err:#}"),
                 }
             }
         }
@@ -913,7 +964,7 @@ fn finish_done(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>) {
             draft_accepted: a.draft_acc,
         };
         // token-id trace for A/B-ing the candidate sampling path against the full-logits path (CHERRY_DBG_TOKENS=1)
-        if std::env::var("CHERRY_DBG_TOKENS").is_ok() {
+        if dbg_tokens() {
             let ids: Vec<String> = a.generated.iter().map(|t| t.to_string()).collect();
             eprintln!("dbg-tokens {}", ids.join(","));
         }
@@ -930,7 +981,7 @@ fn finish_done(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>) {
             st.draft_accepted
         );
         // L-020a debug: KVarN seal frontier per resident slot after each job
-        if std::env::var("CHERRY_KV_DEBUG").is_ok() {
+        if dbg_kv() {
             if let Some(r) = kv.seq(a.seq).res {
                 let sv = e.card.sealed.read::<u32>(r * 8, 8);
                 eprintln!("kvn: seq {} len {} res {r} sealed {:?}", a.seq, kv.seq(a.seq).tokens.len(), sv);

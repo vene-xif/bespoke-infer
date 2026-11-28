@@ -24,11 +24,33 @@ pub fn mmv7_choice(t: &Tensor, nb: u32, c: Choice) -> (Vec<u32>, (u32, u32, u32)
     (gpu::mmv7_spec(t.fmt, nb, t.k(), wv), (wgs.min(32768), wgs.div_ceil(32768), 1))
 }
 
+/// L-025: lower mmv6 WAVES until the decode grid has at least `min_wgs` workgroups (pair-multiplied for MoE).
+/// `row0` in mmv6.comp only redistributes rows over waves; per-row reduction order, codebook class and all math
+/// are unchanged, so the result is bit-identical. No-op for every non-mmv6 choice.
+pub fn mmv6_min_wgs(t: &Tensor, ch: Choice, pairs: u32, min_wgs: u32) -> Choice {
+    if min_wgs == 0 || !(3000..4000).contains(&ch) {
+        return ch;
+    }
+    let base = if ch >= 3100 { 3100 } else { 3000 };
+    let wv = ch - base;
+    let rpw = gpu::mmv6_rpw(t.fmt, t.k()) as u32;
+    let wgs = |w: u32| (t.rows().div_ceil((rpw * w) as usize) as u32).saturating_mul(pairs);
+    if wgs(wv) >= min_wgs {
+        return ch;
+    }
+    for w in 1..wv {
+        if wgs(w) >= min_wgs {
+            return base + w;
+        }
+    }
+    base + 1
+}
+
 /// (pipeline spec, grid) of an mmv6 choice
-pub fn mmv6_choice(t: &Tensor, moe: bool, c: Choice, pairs: u32) -> (Vec<u32>, (u32, u32, u32)) {
+pub fn mmv6_choice(t: &Tensor, moe: bool, c: Choice, pairs: u32, sorted: bool) -> (Vec<u32>, (u32, u32, u32)) {
     let (wv, tlds) = if c >= 3100 { (c - 3100, Some(false)) } else { (c - 3000, None) };
     let wgs = t.rows().div_ceil(gpu::mmv6_rpw(t.fmt, t.k()) * wv as usize) as u32;
-    (gpu::mmv6_spec_tl(t.fmt, moe, t.k(), wv, tlds), (wgs.min(32768), wgs.div_ceil(32768), if moe { pairs } else { 1 }))
+    (gpu::mmv6_spec_tl(t.fmt, moe, t.k(), wv, tlds, sorted), (wgs.min(32768), wgs.div_ceil(32768), if moe { pairs } else { 1 }))
 }
 
 /// (pipeline spec, workgroup grid) of an mmv4 choice for `items` (row blocks x pairs) work items
@@ -177,7 +199,8 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -
             let (spec, grid) = if c >= 4000 {
                 mmv7_choice(t, nb, c)
             } else if c >= 3000 {
-                mmv6_choice(t, moe, c, pairs)
+                // tune_one's synthetic ids hold 64 routing entries with no ids[64+] permutation scratch.
+                mmv6_choice(t, moe, c, pairs, false)
             } else {
                 mmv4_choice(t, moe, c, pairs)
             };

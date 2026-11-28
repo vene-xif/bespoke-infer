@@ -354,6 +354,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter.is_empty() || filter == "dsd" {
         fails += dsd_check(&g, &mut arena)?;
     }
+    // MoE pair permutation used by the L-025 locality toggle
+    if filter.is_empty() || filter == "moe" {
+        fails += moe_pair_order_check(&g, &mut arena)?;
+    }
     // KV cache formats, tail ring and KVarN tiles (L-007)
     if filter.is_empty() || filter == "kv" {
         fails += kv_check(&g, &mut arena)?;
@@ -431,6 +435,46 @@ fn vision_check(model_path: &std::path::Path, mmproj: Option<&std::path::Path>, 
 }
 
 
+/// L-025: moe_pair_order writes ids[64 + rank] = original slot, sorted by (expert id, slot) so ties keep router
+/// order. Cases: distinct ids (identity) and duplicate ids (stable ranks).
+fn moe_pair_order_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    let mut fails = 0usize;
+    let distinct: Vec<u32> = (0..32u32).map(|i| (i * 17) % 128).collect();
+    let cases: [(u32, Vec<u32>); 2] = [
+        (8, vec![7, 3, 99, 1, 45, 45, 2, 100]),
+        (32, distinct),
+    ];
+    for (pairs, ids) in cases {
+        let mut buf = vec![0u32; 128];
+        buf[..pairs as usize].copy_from_slice(&ids);
+        let s = arena.alloc(g, buf.len() * 4)?;
+        s.write(0, &buf);
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("moe_pair_order", &[])?;
+        rec.dispatch(g, &p, &Push::new().p(s.addr).u(pairs), (1, 1, 1));
+        rec.end(g)?;
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        unsafe {
+            g.device.destroy_fence(f, None);
+            g.device.free_command_buffers(g.pool, &[rec.cb]);
+        }
+        let got = s.read::<u32>(0, 128);
+        let mut want: Vec<u32> = (0..pairs).collect();
+        want.sort_by_key(|&q| (ids[q as usize], q));
+        for k in 0..pairs as usize {
+            let ok = got[64 + k] == want[k];
+            fails += !ok as usize;
+            if !ok {
+                eprintln!("moe_pair_order: pairs {pairs} rank {k}: got {} want {}", got[64 + k], want[k]);
+            }
+        }
+    }
+    eprintln!("moe_pair_order 2 cases: {}", if fails == 0 { "ok" } else { "FAIL" });
+    Ok(fails)
+}
 /// 2DSD drafter kernels (L-006 6B): dspark_mix MODE 2 (5-tap raw concatenation into the fc input row) and
 /// dspark_bias (logits += markov_w2( q8_0 x 256 ) . emb). Synthetic, against a CPU reference on the same bytes.
 fn dsd_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {

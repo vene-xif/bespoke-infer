@@ -141,3 +141,10 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 - `records/2026-11-28_l024c-dunion_attempt01.md` (new, rejected: correct/GPUVM-safe seven-format parity; serial metadata makes the union chain 3.63x slower)
 - `index.md` (+1 line), `deadends.md` (+1 line: serial full-capacity union bitmap scan)
 - code trail (not KB files): `cores/cherry-inkling2-vulkan/engine/shaders/qsa_union.comp`, `attn_qsa_u.comp`, `attn_qsa.comp`, `attn_qsa_merge.comp`, `engine/src/engine.rs`, `engine/src/dspark.rs`, `engine/src/selftest.rs`, `engine/SPEC.md`, `engine/LOG.md` (L-024c entry; default-off toggle, no deploy)
+
+### 2026-11-28 - L-025: unified decode polish (one adopted kernel, three rejected cells)
+- `records/2026-11-28_l025-mmv6-wgs-clamp_attempt01.md` (new, rejected: q win eaten by attn_gate/o regression)
+- `records/2026-11-28_l025-moe-pair-order_attempt01.md` (new, rejected: bit-exact but slower at 8/32 pairs)
+- `records/2026-11-28_l025-dspark-attn-lds_attempt01.md` (new, adopted AV removal / rejected F16S: LDS 49 -> 36 KiB bit-exact, 24 KiB f16 cell neutral)
+- `index.md` (+3 lines), `deadends.md` (+3 lines: WGS floor, pair order, f16 score matrix)
+- code trail (not KB files): `cores/cherry-inkling2-vulkan/engine/shaders/dspark_attn.comp`, `mmv6.comp`, new `moe_pair_order.comp`, `engine/src/{engine,gpu,kv,tune,dspark,selftest}.rs`, `src/serve.rs`, `engine/LOG.md` (L-025 entry); deployed via `deploy/install.sh`

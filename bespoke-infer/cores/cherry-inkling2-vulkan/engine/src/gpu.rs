@@ -611,13 +611,14 @@ pub fn mmv7_spec(fmt: u32, nb: u32, k: usize, waves: u32) -> Vec<u32> {
     vec![fmt, nb, (k / 32) as u32, waves, 64 * waves]
 }
 
-/// mmv6 specialization: [fmt, moe, groups, tables in LDS, waves, workgroup size, unroll, sign mode, x layout, knock-out, rows per wave]
+/// mmv6 specialization: [fmt, moe, groups, tables in LDS, waves, workgroup size, unroll, sign mode, x layout, knock-out, rows per wave, sorted pairs]
 pub fn mmv6_spec(fmt: u32, moe: bool, k: usize, waves: u32) -> Vec<u32> {
-    mmv6_spec_tl(fmt, moe, k, waves, None)
+    mmv6_spec_tl(fmt, moe, k, waves, None, false)
 }
 
-/// mmv6 specialization with an explicit codebook-in-LDS choice (autotune explores both for the IQ formats)
-pub fn mmv6_spec_tl(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bool>) -> Vec<u32> {
+/// mmv6 specialization with an explicit codebook-in-LDS choice (autotune explores both for the IQ formats).
+/// `sorted`: ids[64 + z] holds moe_pair_order's stable permutation (only for MoE pipelines with <= 64 pairs).
+pub fn mmv6_spec_tl(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bool>, sorted: bool) -> Vec<u32> {
     vec![
         fmt,
         moe as u32,
@@ -630,6 +631,7 @@ pub fn mmv6_spec_tl(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bool
         2,
         0,
         mmv6_rpw(fmt, k) as u32,
+        if moe && sorted { 1 } else { 0 },
     ]
 }
 

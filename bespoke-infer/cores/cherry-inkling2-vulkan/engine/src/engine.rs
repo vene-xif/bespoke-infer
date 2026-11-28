@@ -29,6 +29,25 @@ fn ckf_min() -> usize {
     std::env::var("AUX_CKF").ok().and_then(|v| v.parse().ok()).unwrap_or(512)
 }
 
+/// L-025: minimum mmv6 decode grid (workgroups) before lowering the tuned WAVES count. 0 = off; 160 covers
+/// all 80 CUs twice on cherry. MoE multiplies the grid by the expert-pair count; verify rounds are untouched.
+fn dense_wgs_min() -> u32 {
+    static MIN: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        std::env::var("CHERRY_DENSE_WGS_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    });
+    *MIN
+}
+
+/// L-025: stable ascending-expert MoE pair order, default OFF for A/B. The permutation kernel runs right after
+/// the router; mmv6 reads ids[64 + z] as the pair index when this is on. mmv7 / grouped paths never use it.
+fn moe_sorted() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("CHERRY_MOE_SORTED").is_ok_and(|v| v == "1"));
+    *ON
+}
+
 /// (keys per chunk, chunks) for `n` rows over up to `maxkeys` keys: the partials of all rows fit PART_BYTES
 fn attn_chunk(n: usize, maxkeys: usize, min: usize) -> (usize, usize) {
     let nch_max = (PART_BYTES / (n * 8 * 392 * 4)).max(1);
@@ -57,6 +76,12 @@ fn f16_supported() -> bool {
 /// pattern), so the default is OFF; `CHERRY_GEMM2_F16=1` probes the f16 tiles, FP32 is the contract.
 pub fn gemm2_f16() -> u32 {
     (f16_supported() && std::env::var("CHERRY_GEMM2_F16").is_ok_and(|v| v == "1")) as u32
+}
+
+/// L-025: f16 score matrix in dspark_attn (24 KiB LDS -> 2 WGs/CU). Off by default; it changes draft ids only,
+/// never the target's verify path, so greedy token streams must stay bit-identical (G3 gate).
+pub fn dspark_f16s() -> u32 {
+    (f16_supported() && std::env::var("CHERRY_DSPARK_F16S").is_ok_and(|v| v == "1")) as u32
 }
 fn gemm2_swizzle(moe: bool) -> u32 {
     if moe { return 1; }
@@ -757,6 +782,9 @@ pub struct Engine {
     pub ddlen: usize,
     /// L-014: reusable host staging for drafter KV snapshots (grow-only, power-of-two steps).
     dsnap_stage: std::cell::RefCell<Option<Slice>>,
+    /// L-025 F-B: staging for the one in-flight deferred snapshot; separate from `dsnap_stage` so a restore
+    /// or a blocking checkpoint cannot reuse the DMA destination while the worker's copy is still pending.
+    dsnap_pending_stage: std::cell::RefCell<Option<Slice>>,
 }
 
 /// Speculation state for one resident sequence (LOG L-006).
@@ -782,6 +810,16 @@ pub struct Spec {
 pub struct DraftSnap {
     pub pos: usize,
     pub bytes: std::rc::Rc<Vec<u8>>,
+}
+
+/// L-025 F-B: a drafter snapshot whose device->host copy has been submitted but not waited for. The worker owns
+/// the slot; `drafter_snap_finish` waits, copies out of `stage` and releases the fence / command buffer.
+pub struct PendingSnap {
+    pub fence: vk::Fence,
+    pub stage: Slice,
+    pub rec: Rec,
+    pub pos: usize,
+    pub total: usize,
 }
 
 /// L-021: a host copy of one sequence's QSA indexer stream (complete block keys + the raw hidden tail).
@@ -1160,8 +1198,9 @@ impl K<'_> {
     }
 
     /// (pipeline, workgroups) for a tuned choice
-    /// (pipeline, workgroup grid) for a tuned choice; `pairs` = expert pairs (MoE) or 1
-    fn mmv_pipe(&self, t: &Tensor, moe: bool, nb: u32, ch: crate::tune::Choice, pairs: u32) -> Result<(Arc<gpu::Pipe>, (u32, u32, u32))> {
+    /// (pipeline, workgroup grid) for a tuned choice; `pairs` = expert pairs (MoE) or 1,
+    /// `sorted` = ids[64 + z] holds the stable pair permutation written by moe_pair_order.
+    fn mmv_pipe(&self, t: &Tensor, moe: bool, nb: u32, ch: crate::tune::Choice, pairs: u32, sorted: bool) -> Result<(Arc<gpu::Pipe>, (u32, u32, u32))> {
         let m = t.rows();
         let g2 = |wgs: usize| ((wgs.min(32768)) as u32, wgs.div_ceil(32768) as u32, if moe { pairs } else { 1 });
         Ok(if ch == 0 {
@@ -1170,7 +1209,7 @@ impl K<'_> {
             let (spec, grid) = crate::tune::mmv7_choice(t, nb, ch);
             (self.g().pipe("mmv7", &spec)?, grid)
         } else if ch >= 3000 {
-            let (spec, grid) = crate::tune::mmv6_choice(t, moe, ch, pairs);
+            let (spec, grid) = crate::tune::mmv6_choice(t, moe, ch, pairs, sorted);
             (self.g().pipe("mmv6", &spec)?, grid)
         } else if ch >= 100 {
             let (spec, grid) = crate::tune::mmv4_choice(t, moe, ch, pairs);
@@ -1214,11 +1253,15 @@ impl K<'_> {
         while b0 < self.n {
             let nb = (self.n - b0).min(chunk).next_power_of_two() as u32;
             let ch = if v2 { self.choice(t, false, nb)? } else { 0 };
+            // L-025: A/B only (default off). q gains 0.7 ms/step but the associated pipeline change costs more
+            // elsewhere (gate 0.12 -> 0.59, whole step +0.2); kept behind CHERRY_DENSE_WGS_MIN for re-measurement.
+            let ch = if label == "q" && nb == 1 && !self.pf() && v2
+                { crate::tune::mmv6_min_wgs(t, ch, 1, dense_wgs_min()) } else { ch };
             // mmv4 / mmv6 are batch-1 kernels
             let ch = if (100..4000).contains(&ch) && nb > 1 { 0 } else { ch };
             // debugging: AUX_NO_MMV7 / AUX_NO_MMV3 send those batched choices to mmv
             let ch = if nb > 1 && ((4000..5000).contains(&ch) && std::env::var("AUX_NO_MMV7").is_ok() || (1..100).contains(&ch) && std::env::var("AUX_NO_MMV3").is_ok()) { 0 } else { ch };
-            let (p, groups) = self.mmv_pipe(t, false, nb, ch, 1)?;
+            let (p, groups) = self.mmv_pipe(t, false, nb, ch, 1, false)?;
             let push = Push::new()
                 .p(t.addr)
                 .p(x)
@@ -1408,7 +1451,9 @@ impl K<'_> {
         let kdim = t.k();
         let pairs = (self.n * self.hp.top_k) as u32;
         let ch = if !self.emu { self.choice(t, true, 1)? } else { 0 };
-        let (p, grid) = self.mmv_pipe(t, true, 1, ch, pairs)?;
+        // L-025: pairs (8 at decode, 32 at verify) multiply the grid; only the NVFP4 down shape is underfilled.
+        let ch = if ch >= 3000 { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
+        let (p, grid) = self.mmv_pipe(t, true, 1, ch, pairs, pairs <= 64 && moe_sorted())?;
         let push = Push::new()
             .p(t.addr)
             .p(x)
@@ -1558,7 +1603,7 @@ impl Engine {
         let card = Card::new(&inst, pci, &model, nres, pool_pages, draft, mmproj)?;
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
         let emu = std::env::var("AUX_EMU").is_ok_and(|v| v == "1");
-        Ok(Engine { host_arena: std::rc::Rc::new(std::cell::RefCell::new(Arena::new(Place::Host, 0))), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None, dseq: None, ddlen: 0, dsnap_stage: Default::default() })
+        Ok(Engine { host_arena: std::rc::Rc::new(std::cell::RefCell::new(Arena::new(Place::Host, 0))), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None, dseq: None, ddlen: 0, dsnap_stage: Default::default(), dsnap_pending_stage: Default::default() })
     }
 
     pub fn page_bytes(&self) -> usize {
@@ -2255,6 +2300,17 @@ impl Engine {
         let grouped = !prefill && k.n >= 2 && k.spec != 2 && !self.emu
             && [std::env::var("CHERRY_MOE7"), std::env::var("AUX_MOE7")].iter().flatten().all(|v| v != "0");
         let (g_gu, g_dn) = (grouped, grouped);
+        // L-025: stream experts in stable ascending order for ungrouped mmv6 MoE (decode and spec=2 verify).
+        // ids[64..64+pairs] is free scratch; mmv6's SORTED constant makes it read the permutation instead of
+        // grid.z. No pair is dropped or duplicated and all destinations stay the same -> bit-identical output.
+        if !prefill && !grouped && !self.emu && (k.n * hp.top_k) <= 64 && moe_sorted() {
+            let pairs = (k.n * hp.top_k) as u32;
+            let po = g.pipe("moe_pair_order", &[])?;
+            let push = Push::new().p(b.ids.addr).u(pairs);
+            rec.tag = Some("moe_pair_order");
+            rec.dispatch(g, &po, &push, (1, 1, 1));
+            rec.tag = None;
+        }
         if prefill {
             k.moe_route(rec, (D.div_ceil(gu_rm() as usize * moe_gu().1 as usize)) as u32)?;
             k.gemm_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
@@ -2703,7 +2759,7 @@ impl Engine {
                         let ch = if !self.emu { kh.choice(head, false, nb)? } else { 0 };
                         // batch-1 kernels (mmv4 / mmv6) only for one row; mmv7 is the batched one
                         let ch = if ch >= 100 && !(4000..5000).contains(&ch) && nb > 1 { 0 } else { ch };
-                        let (p, hgrid) = kh.mmv_pipe(head, false, nb, ch, 1)?;
+                        let (p, hgrid) = kh.mmv_pipe(head, false, nb, ch, 1, false)?;
                         let push = Push::new()
                             .p(head.addr)
                             .p(b.hg.addr)
@@ -3910,10 +3966,20 @@ impl Engine {
         Ok(st.unwrap())
     }
 
-    /// L-014: snapshot the drafter's KV (linear prefix `0..pos` + full SWA rings) to host memory: one batched
-    /// device->host submission into the staging slice, then a memcpy out. Returns None without a drafter, at
-    /// pos 0, or when the snapshot would exceed the cap.
-    pub fn drafter_snap(&self, pos: usize) -> Result<Option<DraftSnap>> {
+    /// L-025 F-B: staging for an in-flight snapshot, kept apart from `snap_stage` so a restore or a blocking
+    /// checkpoint can use the shared stage while the worker's DMA is still in flight.
+    fn pending_stage(&self, total: usize) -> Result<Slice> {
+        let mut st = self.dsnap_pending_stage.borrow_mut();
+        if st.as_ref().map_or(true, |s| s.bytes < total) {
+            let cap = total.next_power_of_two().max(8 << 20);
+            *st = Some(self.host_arena.borrow_mut().alloc(&self.card.g, cap)?);
+        }
+        Ok(st.unwrap())
+    }
+
+    /// L-025 F-B: submit the device->host copy without waiting. The caller owns the returned slot and must
+    /// call `drafter_snap_finish` before any other use of the pending stage or at shutdown.
+    pub fn drafter_snap_issue(&self, pos: usize) -> Result<Option<PendingSnap>> {
         if self.card.draft.is_none() || pos == 0 {
             return Ok(None);
         }
@@ -3921,7 +3987,7 @@ impl Engine {
         if total > Self::snap_max_bytes() {
             return Ok(None);
         }
-        let stage = self.snap_stage(total)?;
+        let stage = self.pending_stage(total)?;
         let g = &self.card.g;
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
@@ -3929,8 +3995,38 @@ impl Engine {
             rec.copy(g, dev, &stage.sub(*hoff, *len), *len);
         }
         rec.host_barrier(g);
-        self.submit_rec(&mut rec)?;
-        Ok(Some(DraftSnap { pos, bytes: std::rc::Rc::new(stage.read::<u8>(0, total)) }))
+        rec.end(g)?;
+        let fence = g.fence()?;
+        if let Err(err) = gpu::submit(g, g.cq, rec.cb, fence) {
+            unsafe {
+                g.device.destroy_fence(fence, None);
+                g.device.free_command_buffers(g.pool, &[rec.cb]);
+            }
+            return Err(err);
+        }
+        Ok(Some(PendingSnap { fence, stage, rec, pos, total }))
+    }
+
+    /// L-025 F-B: wait for an issued snapshot and copy it out of the staging slice.
+    pub fn drafter_snap_finish(&self, p: PendingSnap) -> Result<DraftSnap> {
+        let g = &self.card.g;
+        let bytes = gpu::wait(g, p.fence, 0).map(|_| p.stage.read::<u8>(0, p.total));
+        unsafe {
+            g.device.destroy_fence(p.fence, None);
+            g.device.free_command_buffers(g.pool, &[p.rec.cb]);
+        }
+        Ok(DraftSnap { pos: p.pos, bytes: std::rc::Rc::new(bytes?) })
+    }
+
+    /// L-014: snapshot the drafter's KV (linear prefix `0..pos` + full SWA rings) to host memory: one batched
+    /// device->host submission into the staging slice, then a memcpy out. Returns None without a drafter, at
+    /// pos 0, or when the snapshot would exceed the cap. L-025: the worker uses issue / finish directly; this
+    /// wrapper stays for the synchronous checkpoint path.
+    pub fn drafter_snap(&self, pos: usize) -> Result<Option<DraftSnap>> {
+        match self.drafter_snap_issue(pos)? {
+            Some(p) => Ok(Some(self.drafter_snap_finish(p)?)),
+            None => Ok(None),
+        }
     }
 
     /// L-014: restore a snapshot taken by `drafter_snap` (the reverse direction; same single submission).

@@ -522,7 +522,7 @@ impl Draft {
                 rec.dispatch(g, &pn, &push, (DBLOCK as u32, 24, 1));
                 let push = Push::new().p(self.k.addr).p(self.blk(il, "attn_k_norm.weight").addr).p(self.ctl.addr).u(1024).f(self.hp.eps);
                 rec.dispatch(g, &pn, &push, (DBLOCK as u32, 8, 1));
-                let pa = g.pipe("dspark_attn", &[])?;
+                let pa = g.pipe("dspark_attn", &[crate::engine::dspark_f16s()])?;
                 let scale = 1.0f32 / (128.0f32).sqrt();
                 let push = Push::new().p(self.q.addr).p(self.kvk(il)).p(self.kvv(il)).p(self.k.addr).p(self.v.addr).p(self.part.addr).p(self.ctl.addr).u(self.hp.swa[il] as u32).u(self.hp.swa[il] as u32).u(crate::engine::RING as u32).f(scale);
                 if self.hp.swa[il] {

@@ -19,6 +19,19 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
+/// L-025 F-A: a checkpoint past this position no longer takes the drafter snapshot. Above ~60k positions the
+/// 128 MiB per-snapshot cap already made it `None`; below it a fork resumes plain decode. Env keeps the boundary
+/// tunable; it never gates `qsa_snapshot` (a disarmed next batch would fail its arm check on --ram-kv).
+fn dsnap_ckpt_max() -> u32 {
+    static MAX: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        std::env::var("CHERRY_DSNAP_CKPT_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8192)
+    });
+    *MAX
+}
+
 /// Fixed-size slots carved out of host memory, handed out by index. Chunk allocation is **lazy** (L-011 C1): a
 /// chunk is only `host_alloc`-ed when the first slot inside it is taken, so a huge capacity (e.g. 4096 KV pages)
 /// costs 0 MiB of resident RAM until it is actually used. The host arena is shared as its own
@@ -528,10 +541,15 @@ impl Kv {
         e.copy_state(r, &h, true)?;
         // L-021: a fork / takeover at this checkpoint re-arms its slot from this snapshot.
         let qsa = self.qsa_snapshot(e, i, pos)?;
-        // L-014: when this sequence is the speculated one and the drafter is caught up exactly here (the
-        // checkpoint lands on a committed turn boundary), ride the drafter KV snapshot along with the state:
-        // a later fork / takeover resuming at this position can re-attach speculation with one restore DMA.
-        let dsnap = if e.spec.map_or(false, |sp| sp.res == r && sp.dlen == pos) { e.drafter_snap(pos)? } else { None };
+        // L-025 F-A: past the depth cap (default 8192) skip the 2.1 KiB/token snapshot entirely; a fork there
+        // resumes plain decode, exactly as it already did once the 128 MiB per-snapshot cap kicked in (~60k).
+        let dsnap = if pos <= dsnap_ckpt_max() as usize
+            && e.spec.map_or(false, |sp| sp.res == r && sp.dlen == pos)
+        {
+            e.drafter_snap(pos)?
+        } else {
+            None
+        };
         let dsnap = match dsnap {
             Some(sn) if self.reserve_dsnap(sn.bytes.len()) => Some(sn),
             Some(_) => None,

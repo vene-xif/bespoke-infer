@@ -20,6 +20,7 @@ layout(constant_id = 8) const uint XLDS = 0u;    // 1: activations in shared mem
                                                  //    the 8 lanes of a row (groups 128 bytes apart) hit different banks
 layout(constant_id = 9) const uint KO = 0u;      // bench knock-out: 1 = loads only (no decode math), 2 = no codebook lookups, 3 = no x reads     // 1: sign applied to the grid value (shift + insert) instead of to x
 layout(constant_id = 10) const uint RPIO = 0u;   // rows per wave: host-side choice (must match gpu::mmv6_rpw); 0 = derive from G below
+layout(constant_id = 11) const uint SORTED = 0u;  // L-025: 1 = ids[64 + grid.z] holds the stable pair permutation
 // IQ2/IQ3: codebook (+ ksigns at KS_OFF); IQ4_NL / NVFP4: the 16 iq4nl values, the 16 fp4 values, 256 ue4m3 scales
 const uint GRID_N = FMT == 6u ? 512u : FMT == 7u ? 1024u : FMT == 8u ? 2048u : FMT == 9u ? 256u : 288u;
 const uint KS_OFF = GRID_N;
@@ -286,7 +287,8 @@ void main() {
     uint64_t wbase = p.w;
     float escale = 1.0;
     if (MOE != 0u) {
-        pair = gl_WorkGroupID.z;
+        uint slot = gl_WorkGroupID.z;
+        pair = SORTED != 0u ? GU32(p.ids).v[64u + slot] : slot;
         if (pair >= n) return;
         uint e = GU32(p.ids).v[pair];
         wbase += uint64_t(e) * p.expert_bytes;

@@ -4,13 +4,17 @@
 // (rows 0..7 x the 3 heads of g): pair p' = 3*r + j, query head of g is j = p' % 3.
 // Keys: [lo, pos0) from the drafter's own q8_0 KV plane (linear or ring slot), [pos0, pos0+8) from the in-block
 // f32 K (all 8 rows see the whole block: non-causal). No relative bias; plain softmax * scale.
-// Phase 3: thread (dim d, parity half) accumulates all 24 pairs' output for its dim over its half of the keys,
-// halves merged through LDS AV[24][128].
+// L-025: phase 3 keeps both key parities in one thread and adds the two partials last, so the FP32 path is
+// bit-identical to the old even/odd split through LDS. AV[] and ML[] are gone (ML goes straight to the partial
+// buffer). F16S stores the score matrix in half: 24 KiB LDS = 2 workgroups/CU, at the cost of a different
+// draft id stream (the target verify path is untouched, so the committed tokens stay bit-identical).
 // Partial output per (c, g): per pair p' 130 floats (max, sum, acc[128]) at part[((c*8+g)*24 + p')*130];
 // dspark_merge sums the chunks (re-weighting by (m, l)).
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint F16S = 0u;
 layout(push_constant, scalar) uniform P {
     uint64_t q;      // [8][3072] f32 (normed, roped)
     uint64_t k, v;   // KV planes: [slot][8][136] q8_0 (separate buffers)
@@ -22,10 +26,12 @@ layout(push_constant, scalar) uniform P {
     float scale;
 } p;
 shared vec4 QS[24][32];
-shared float S[24][256];
-shared float ML[48];      // per pair: max, sum
-shared float AV[24][128]; // phase-3 partial sums of the odd key half
-
+shared float S[F16S == 0u ? 24u : 0u][256u];
+shared float16_t S16[F16S != 0u ? 24u : 0u][256u];
+float score(uint pp, uint j) { return F16S != 0u ? float(S16[pp][j]) : S[pp][j]; }
+void put_score(uint pp, uint j, float v) {
+    if (F16S != 0u) S16[pp][j] = float16_t(v); else S[pp][j] = v;
+}
 void main() {
     uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y;
     uint pos0 = GU32(p.spec).v[2u];
@@ -67,9 +73,9 @@ void main() {
                     [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) d[pp] += dot(kv4, QS[pp][qi]);
                 }
             }
-            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) S[pp][t] = d[pp] * p.scale;
+            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) put_score(pp, t, d[pp] * p.scale);
         } else {
-            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) S[pp][t] = -1e30;
+            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) put_score(pp, t, -1e30);
         }
     }
     barrier();
@@ -79,25 +85,30 @@ void main() {
         uint nsg = 256u / nl; // subgroups per workgroup (8 at 32 lanes, 4 at 64)
         for (uint pp = sg; pp < 24u; pp += nsg) {
             float mx = -1e30;
-            for (uint u = lane; u < 256u; u += nl) mx = max(mx, S[pp][u]);
+            for (uint u = lane; u < 256u; u += nl) mx = max(mx, score(pp, u));
             mx = subgroupMax(mx);
             float es = 0.0;
             for (uint u = lane; u < 256u; u += nl) {
-                float e = (u < nk) ? exp(S[pp][u] - mx) : 0.0;
-                S[pp][u] = e;
+                float e = (u < nk) ? exp(score(pp, u) - mx) : 0.0;
+                put_score(pp, u, e);
                 es += e;
             }
             es = subgroupAdd(es);
-            if (lane == 0u) { ML[2u * pp] = mx; ML[2u * pp + 1u] = es; }
+            if (lane == 0u) {
+                F32 dst = F32(p.part + (((uint64_t(c) * 8u + g) * 24u + pp) * 130u) * 4u);
+                dst.v[0] = mx;
+                dst.v[1] = es;
+            }
         }
     }
     barrier();
-    // phase 3: thread (dim dd, half): output dim dd of all 24 pairs over keys half, half+2, ...
-    {
-        uint dd = t & 127u, half_ = t >> 7;
-        float a[24];
-        [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) a[pp] = 0.0;
-        for (uint j = half_; j < nk; j += 2u) {
+    // phase 3: one thread per output dim owns both key parities; the two partials are added last, in the same
+    // association as the old even/odd split (even keys ascending, then odd keys ascending).
+    if (t < 128u) {
+        uint dd = t;
+        float ae[24], ao[24];
+        [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) { ae[pp] = 0.0; ao[pp] = 0.0; }
+        for (uint j = 0u; j < nk; j += 2u) {
             uint key = k0 + j;
             float v;
             if (key < pos0) {
@@ -109,20 +120,23 @@ void main() {
                 uint br = key - pos0;
                 v = F32(p.vblk + (uint64_t(br) * 1024u + g * 128u + dd) * 4u).v[0];
             }
-            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) a[pp] += S[pp][j] * v;
+            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) ae[pp] += score(pp, j) * v;
         }
-        if (half_ == 1u) {
-            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) AV[pp][dd] = a[pp];
+        for (uint j = 1u; j < nk; j += 2u) {
+            uint key = k0 + j;
+            float v;
+            if (key < pos0) {
+                uint slot = p.ring != 0u ? key % p.ring_cells : key;
+                uint64_t vr = p.v + (uint64_t(slot) * 8u + g) * 136u;
+                float vs = unpackHalf2x16(uint(U16(vr + (dd >> 5u) * 34u).v[0])).x;
+                v = float(I8(vr + 2u + (dd >> 5u) * 34u + (dd & 31u)).v[0]) * vs;
+            } else {
+                uint br = key - pos0;
+                v = F32(p.vblk + (uint64_t(br) * 1024u + g * 128u + dd) * 4u).v[0];
+            }
+            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) ao[pp] += score(pp, j) * v;
         }
         F32 dst = F32(p.part + (((uint64_t(c) * 8u + g) * 24u) * 130u) * 4u);
-        barrier();
-        if (half_ == 0u) {
-            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) dst.v[130u * pp + 2u + dd] = a[pp] + AV[pp][dd];
-        }
-    }
-    if (t < 24u) {
-        F32 dst = F32(p.part + (((uint64_t(c) * 8u + g) * 24u) * 130u) * 4u);
-        dst.v[130u * t + 0u] = ML[2u * t];
-        dst.v[130u * t + 1u] = ML[2u * t + 1u];
+        [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) dst.v[130u * pp + 2u + dd] = ae[pp] + ao[pp];
     }
 }

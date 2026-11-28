@@ -1,0 +1,21 @@
+#version 460
+// L-025: stable ascending-expert permutation of the MoE pair list. One thread per pair computes its rank by
+// (expert id, original slot) and writes that slot number into ids[64 + rank]; mmv6 then streams experts in
+// ascending order. Destinations and dot products are unchanged, only grid.z order, so results are bit-identical.
+// The scratch range ids[64..64+pairs] is free (ids has NMAX * top_k = 8192 entries). The host dispatches only
+// pairs <= 64 (8 at decode, 32 at verify, 64 in the CHERRY_MOE7=0 fallback).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P { uint64_t ids; uint pairs; } p;
+
+void main() {
+    uint slot = gl_LocalInvocationID.x;
+    if (slot >= p.pairs) return;
+    uint mine = GU32(p.ids).v[slot];
+    uint rank = 0u;
+    for (uint q = 0u; q < p.pairs; ++q) {
+        uint other = GU32(p.ids).v[q];
+        rank += (other < mine || (other == mine && q < slot)) ? 1u : 0u;
+    }
+    GU32(p.ids).v[64u + rank] = slot;
+}

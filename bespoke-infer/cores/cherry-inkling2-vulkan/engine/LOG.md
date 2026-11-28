@@ -2157,3 +2157,77 @@ correct and GPUVM-safe in the kernel fixture, but the speed precondition fails d
 existing selection-tie / spec-mt gates are not green. Reopen only after a parallel or depth-bounded
 union metadata pass and deterministic D-DET selection gates. No live speeds were collected because
 the deploy condition was not met.
+
+## L-025 · Unified decode polish: snapshot tax, 80-CU clamp, MoE locality, dspark LDS (Stage 25)
+
+2026-11-28, built on `dbc9527` (L-023b + D-UNION). Service stopped for every GPU run. Toggles are A/B only;
+only the measured winners are default-on. Kernel-kb: `records/2026-11-28_l025-*_attempt01.md`.
+
+### Adopted
+
+- **F-A** (`kv.rs::checkpoint`): checkpoints past `CHERRY_DSNAP_CKPT_MAX_TOKENS` (default 8192) no longer carry
+  the drafter snapshot. Above ~60k the 128 MiB per-snapshot cap already returned `None`; a deep fork resumes
+  plain decode (the old behaviour), not a new failure class. `qsa_snapshot` is deliberately untouched.
+- **F-B** (`Engine::drafter_snap_issue` / `_finish`, serve worker): the end-of-turn snapshot is submitted
+  without a wait; one `Option<(seq, PendingSnap)>` owns a dedicated reusable staging slice, drained lazily
+  before restore / checkpoint / shutdown. The blocking wrapper remains for synchronous checkpoint callers.
+- **F-C**: the four hot `std::env::var` scans in `serve.rs` (`CHERRY_DBG_TOP2` ×2, `_TOKENS`, `_KV_DEBUG`)
+  are read once at boot.
+- **`dspark_attn.comp` dual-parity phase 3**: one thread owns both key parities (`a_even[24]`, `a_odd[24]`,
+  added last), so the f32 path keeps the old summation association. `AV[24][128]` and `ML[48]` are gone
+  (max/sum go straight to the partial buffer): LDS **49 → 36 KiB** with no barrier in phase 3. The f16 score
+  variant reaches **24 KiB** exactly (2 WGs/CU) via zero-sized unused shared arrays, but is not faster.
+
+### Rejected (toggles stay default OFF, env escape hatches kept)
+
+| Cell | Measured | Verdict |
+| --- | --- | --- |
+| `CHERRY_DENSE_WGS_MIN=160` | q 1.98 → 1.67 ms/step, but `attn_gate` 0.13 → 0.59 and `o` 1.00 → 1.02; whole step 15.0 → 15.3 (depth 0) and 16.8 → 17.0 (32k), GPU sum 12.71 → 12.92 / 14.14 → 14.35 | net loss; shape/label gating to q still loses. The `moe_down` grid change (144 → 288 WGs) is within noise. |
+| `CHERRY_MOE_SORTED=1` | `moe_gate_up` 2.32 → 2.40, `moe_down` 1.70 → 1.76, step 15.0 → 15.6, sum 12.71 → 13.16 (depth 0) | locality reorder does not pay for the extra dispatch; bit-exact but slower. `tune_one` stays pinned to `sorted=false` (no scratch in its synthetic ids buffer). |
+| `CHERRY_DSPARK_F16S=1` | 300-tok W3 15.8 → 18.7 ms/step; 32k W3 13.8 → 13.9, acceptance 53.3 % unchanged, 0 mismatches | 24 KiB LDS but no draft-round win; off. Greedy stream stays exact because only the drafter changes. |
+
+`AUX_PROF=1`, medians of 3 runs, 16–24 decode steps, interleaved arms; absolute AUX scale is inflated, compare
+deltas only.
+
+| Stage (ms/step) | baseline depth 0 | after depth 0 | baseline 32k | after 32k |
+| --- | ---: | ---: | ---: | ---: |
+| `q` | 1.98 | 1.98 | 1.95 | 1.95 |
+| `o` | 1.03 | 1.00 | 0.92 | 0.89 |
+| `moe_gate_up` | 2.38 | 2.32 | 2.20 | 2.20 |
+| `moe_down` | 1.73 | 1.70 | 1.65 | 1.65 |
+| GPU sum | 12.89 | 12.73 | 14.16 | 14.14 |
+| whole step | 14.9 | 15.0 | 16.7 | 16.8 |
+
+`spec-check g2/deep32768 --prompt 32000 --widths 0,3 --draft intuit`: W0 16.8 → 17.1 ms/step,
+W3 13.6 → 13.8 ms/step (73.8 → 72.3 tok/s), accepted 40/75 in both, **0 mismatches**.
+
+### Live 32k turn tax (`--qsa --ram-kv`, intuit W3, 32 generated tokens, warm paired repeats)
+
+| Cell | baseline | after |
+| --- | ---: | ---: |
+| prefill 32016 tokens | 39.90 / 39.93 s (802 t/s) | 39.59 / 39.61 s (809 t/s) |
+| 32-token decode | 0.79 / 0.80 s (40 tok/s) | 0.42 / 0.43 s (74–77 tok/s) |
+| HTTP wall | 40.75 / 40.78 s | 40.05 / 40.09 s |
+
+First cold baseline run (44.03 s prefill) excluded; paired warm runs are consistent. After deploy, the same
+32k prompt through `:8088` returned HTTP 200 with 815.7 prefill tok/s and 57.7 decode tok/s.
+
+### Gates
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3` + `spirv-val` (dspark_attn, mmv6, moe_pair_order) | PASS; SORTED is SpecId 11 |
+| `cargo build --release -p cherry-inkling2-vulkan -p bespoke-shell` | PASS |
+| `selftest --filter kv / mmv6 / moe / dsd / topk` | **0 FAIL**; new pair_order permutation test 2/2 ok |
+| full `selftest` | 0 FAIL lines; exits 1 at the pre-existing vision fixture VRAM budget (`no VRAM left for the KV pool`), unrelated to L-025 |
+| `forward ref/short.tokens` bitwise vs baseline | IDENTICAL for default-off and `CHERRY_MOE_SORTED=1` |
+| `spec-check ref/long` and `g2/deep32768` widths 0,3 | **0 mismatches** (also with `CHERRY_DSPARK_F16S=1`) |
+| `state-check ref/long` | 8/8 bit-identical |
+| `park-check --ctx 2048,16384` | 12/12 bit-identical |
+| `spec-mt deep131072` | 259 problems on the new binary **and** on the baseline binary (pre-existing tie-drift, not a regression) |
+| `e2e_stress.py --only 11` after deploy | **10 PASS / 0 FAIL** |
+| `journalctl -b -k` since 23:00 | 0 GPUVM faults / ring resets / device loss (one benign `amdgpu` workqueue latency warning) |
+
+Deployed via `deploy/install.sh` (no `/mnt/dura/inkling/lkg-L013` touch), `:8088` HTTP 200 on health,
+a 303-token Rust-code prompt and the live 32k prompt. Adopted defaults: F-A/F-B/F-C and the bit-exact
+AV removal; `CHERRY_DENSE_WGS_MIN=0`, `CHERRY_MOE_SORTED=0`, `CHERRY_DSPARK_F16S=0`.
