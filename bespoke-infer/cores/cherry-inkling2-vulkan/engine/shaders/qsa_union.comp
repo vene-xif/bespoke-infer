@@ -1,0 +1,52 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t ubit;
+    uint64_t uhead;
+    uint64_t qargs;
+    uint64_t tick;
+    uint nblk;
+    uint nrow;
+} p;
+void main() {
+    if (gl_LocalInvocationID.x != 0u) return;
+    const uint words_per_row = p.nblk >> 5;
+    uint U = 0u;
+    // count
+    // first pass count set bits
+    for (uint w = 0u; w < words_per_row; ++w) {
+        uint all = 0u;
+        for (uint r = 0u; r < p.nrow; ++r) all |= U32(p.ubit + uint64_t(r) * words_per_row * 4ul + w * 4ul).v[0];
+        U += bitCount(all);
+    }
+    // write entries
+    uint pos = 0u;
+    for (uint w = 0u; w < words_per_row; ++w) {
+        uint all = 0u;
+        for (uint r = 0u; r < p.nrow; ++r) all |= U32(p.ubit + uint64_t(r) * words_per_row * 4ul + w * 4ul).v[0];
+        for (uint bit = 0u; bit < 32u; ++bit) {
+            if (((all >> bit) & 1u) == 0u) continue;
+            uint block = w * 32u + bit;
+            uint rowmask = 0u;
+            for (uint r = 0u; r < p.nrow; ++r) {
+                if (((U32(p.ubit + uint64_t(r) * words_per_row * 4ul + w * 4ul).v[0] >> bit) & 1u) != 0u) rowmask |= (1u << r);
+            }
+            U32(p.uhead).v[8u + pos] = (rowmask << 16) | block;
+            ++pos;
+        }
+    }
+    U32(p.uhead).v[0] = U;
+    uint nu = (U + 127u) / 128u;
+    U32(p.uhead).v[1] = nu;
+    // qargs
+    U32(p.qargs).v[0] = nu;
+    U32(p.qargs).v[1] = 8u;
+    U32(p.qargs).v[2] = 1u;
+    // re-zero consumed bitmaps
+    for (uint r = 0u; r < p.nrow; ++r) {
+        for (uint w = 0u; w < words_per_row; ++w) {
+            U32(p.ubit + uint64_t(r) * words_per_row * 4ul + w * 4ul).v[0] = 0u;
+        }
+    }
+}
