@@ -1805,3 +1805,69 @@
   | deep131072 | 338.53 s | 291.33 s | -13.9 % |
 
 - **Verdict: REJECTED (adopt nothing; default stays FP32).** The speed is real but the oracle is broken: nonfinite 181/4100 and top-1 0.000 make the -13.9 % 131k win unusable. `CHERRY_GEMM2_F16=1` stays a probe that emits packed f16 FMA but produces NaN logits; dense/attn/vision stay on the FP32 tile. No serve/bundle change.
+
+## L-021 · default deploy: trained QSA + host-RAM KV + Intuit DSpark + L-020b p0 recipe (Stage 21)
+
+- **Date:** 2026-11-28. **Bundle:** `configs/shell-cherry-inkling2.toml` (copied to
+  `/mnt/dura/inkling/shell-cherry-inkling2.toml` by `deploy/install.sh`), launcher
+  `~/.local/bin/inkling2_bespoke`. RX 6900 XT `03:00.0`, shell :8088, core 127.0.0.1:8098.
+- **Recipe (L-020b finalist p0, literal):** `full=q6_0:q6_0,q6_0:q6_0,q6_0:q6_0,q5_0:q4_0,q5_0:q5_0,q5_0:q4_0,q5_0:q4_0,q4_1:q4_0;swa=bf16:bf16`
+  — balanced pool + bf16 rings (deep tail 0.005179, top-1 0.9905, 17.49 ms at 131k in L-020b).
+  Global `--qsa .../inkling2-qsa-indexer-v3t.bin --ram-kv` precede `serve`; `serve` takes
+  `--kv`, Intuit `--draft .../dspark-Inkling-2-Mini-intuit-Q8_0.gguf --draft-max 3`; no
+  `--no-mmproj`, no `CHERRY_SPARSE`.
+- **Measured deviation from the plan:** `CHERRY_RESERVE_MIB=384`, not 768. QSA (301 MiB) +
+  Intuit drafter (272 MiB) + bf16 rings leave only 942 pool pages at 768; the drafter needs
+  >= 1024. With the pool host-resident the reserve only sizes the pool: boot shows
+  `ram-kv: KV pool pinned in host RAM, VRAM freed: 3197 MiB` and 12,919/16,368 MiB used
+  (3,449 MiB free). Real desktop headroom stayed > 3.4 GiB through all live tests.
+- **Code:** `main.rs` advertises `speculation` only when the worker will actually draft;
+  `engine.rs` adds `QsaSnap` (per-resident-slot block keys + raw hidden tail, host memory)
+  with `qsa_alloc_snap`/`qsa_save`/`qsa_restore`/`qsa_stream`/`qsa_disarm`, and a failed QSA
+  arming check no longer sticks a disarm (no append happened, so the stream can retry).
+  `kv.rs` snapshots the armed stream at every checkpoint / detach / park and restores it on
+  fork / cold attach / unpark / rollback; the dense-pool refusal in `segment_cb` is unchanged.
+  `serve.rs::warmup` re-arms between shape buckets so the host pool's masked replay records
+  every bucket. `tools/e2e_stress.py` gains opt-in S11 (boot/QSA/metadata + interleaved
+  fork/cold-attach ladder) and its S1 contract is updated to the L-021 boot line/recipe.
+
+### Pre-deploy gates (fresh release binary, CHERRY_RESERVE_MIB=768 for the offline cells)
+
+| Gate | Result |
+| --- | --- |
+| `selftest --device 03:00.0` (p0) | exit 0, **0 FAIL** |
+| `selftest --filter vision` (p0) | **6/6 ok** (cos 0.999843 / 0.999239 / 0.998578 / 0.998025 above floors 0.9998 / 0.9990 / 0.9984 / 0.9975 + 2 bit-exact preprocessor checks) |
+| `spec-check ref/long --widths 0,1,2,3,4,7 --draft intuit` (balanced) | exit 0, **0 mismatches**, max \|dlogit\| 0.00e0 at every width; PASS |
+| `spec-mt g2/deep131072 --width 3 --steps 64 --draft intuit` (p0) | exit 0, **6/6 PASS**, 0 mismatches, worst resumed/fresh ratio **1.00** |
+| `state-check ref/long` (p0) | exit 0, **8/8 bit-identical** |
+| `park-check ref/long --ctx 2048,16384` (p0) | exit 0, **12/12 bit-identical** |
+| `sparse-probe deep131072 --prompt 8192 --steps 16 --modes dense,qsa` (p0 + v3t, K=512) | `nonfinite 0`, KL mean 0.02535 / med 0.01104 / p90 0.06577, top-1 0.875 (L-017b envelope); 13.91 vs 13.57 ms/step |
+| all-selected replay (`CHERRY_QSA_K=512`, prompt 512) | KL mean 4.34e-9, top-1 1.000 (gather path bit-equivalent when every block is kept) |
+| `bench-ram 131072 --steps 24 --warm 4` (`--qsa --ram-kv`, p0) | **17.45 ms/step** (20 timed), no device loss; L-020b p0 row 17.49 |
+| `bench-depth --depths 32768,131072 --steps 16` (p0) | 14.4 / **17.8 ms/step** (L-020b 17.8 at 131k) |
+
+### Live deploy (config + launcher, `CHERRY_RESERVE_MIB=384`)
+
+- Boot log: `qsa: .../inkling2-qsa-indexer-v3t.bin (8 indexers, 262144 tok cache: 301 MiB)`,
+  `ram-kv: KV pool pinned in host RAM, VRAM freed: 3197 MiB`,
+  `KV recipe <full=q6_0:...;swa=bf16:bf16>, qsa true, ram-kv true, speculation true`, warmup 4.6 s.
+  `/capabilities` and `/v1/models` both report `speculation: true`, vision true, tools true.
+- `tools/e2e_stress.py --l021`: **64 PASS / 0 FAIL** in 259 s (54 L-013 checks + 10 S11).
+  S11: fork 3 / detach 6, 0 `only QSA-masked passes may run`, 0 panic/NaN, `draft_n=54`,
+  all five interleaved turns 200, core ready afterwards. S9's state-slot starvation edge is
+  recorded as `REC` (accepted L-011(d)); S11 reloads the core for a clean fork ladder.
+- Live VRAM: boot 12,919/16,368 MiB (3,449 free); S10 after storm 12,959 (3,409 free,
+  +28 MiB growth); final 13,573 (3,589 free). RSS 12.1 GiB, stable across cancels.
+- Live 32k (`"word "*32000`, 32 max tokens): core log `prompt 32020 (reused 0, prefill 39.52 s),
+  generated 32 in 0.74 s = 43.5 tok/s, drafted 28 accepted 20`; end-to-end 40.3 s including prefill.
+- **Live 131k single request: BLOCKED (pre-existing).** `131020`-token single-shot prefill lost
+  the Vulkan device at ~95 s (`radv/amdgpu: The CS has been cancelled because the context is lost`)
+  on the deploy config. Isolation: the same loss reproduces with `--qsa`/`--ram-kv` disabled
+  entirely (VRAM pool, same p0 recipe, 131020 tokens, 102.9 s), and with either 512-row prefix
+  chunks or one chunk per tick; a 100020-token request loses the device at the same ~95 s, so
+  this is the known long-prefill wedge class (`records/2026-11-27_dense-prefill-deep-ring-wedge_attempt01.md`,
+  kernel-kb deadends), not an L-021 regression. Offline 131k cells above remain the authoritative
+  depth numbers. No knob from those probes was adopted; the shipped code is the 64/64-verified build.
+- **Verdict: ADOPT as the default bundle** (QSA + host KV + Intuit W3 + L-020b p0), with the
+  pre-existing single-shot >=~100k live-prefill wedge recorded as the one unmet plan gate.
+  Kernel-kb: no new kernel; the change is QSA stream state plumbing + serving defaults.

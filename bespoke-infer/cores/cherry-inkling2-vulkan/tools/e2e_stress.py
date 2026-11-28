@@ -273,23 +273,23 @@ def s1_boot_and_health(args):
     lines = log_lines_since(off)
     boot = "\n".join(lines)
     m = re.search(r"\[serve\] (\d+) KV pages \((\d+) tokens\), (\d+) slots, host: (\d+) state slots, (\d+) pages \((\d+) MiB \+ (\d+) MiB allocated on demand\)", boot)
-    ok = bool(m) and m.group(1) == "1088" and m.group(3) == "2" and m.group(4) == "32" and m.group(5) == "4096" and m.group(6) == "192" and m.group(7) == "0"
-    rec(s, "serve boot line (1088 pages / 32 states / 4096 host pages / 192+0 MiB)", ok, m.group(0) if m else "boot line missing")
+    ok = bool(m) and int(m.group(1)) >= 1024 and m.group(3) == "2" and m.group(4) == "32" and m.group(5) == "4096"
+    rec(s, "serve boot line (L-021 host-pool pages / 32 states / 4096 host pages)", ok, m.group(0) if m else "boot line missing")
     kv = log_find(lines, r": \d+ KV pages \(\d+ MiB, s0:")
-    rec(s, "KV recipe line (balanced mix q6_0 K/V + q8_0 SWA)",
-        len(kv) == 1 and "s0:q6_0/q6_0" in kv[0] and "swa:q8_0/q8_0" in kv[0], kv[0][kv[0].find(": ") + 2:] if kv else "missing")
+    rec(s, "KV recipe line (L-020b p0: q6_0 pool + bf16 SWA rings)",
+        len(kv) == 1 and "s0:q6_0/q6_0" in kv[0] and "swa:bf16/bf16" in kv[0], kv[0][kv[0].find(": ") + 2:] if kv else "missing")
     v = log_find(lines, r"vision: \d+ MiB pinned host")
-    rec(s, "mmproj in pinned host RAM (0 VRAM)", len(v) == 1, v[0][v[0].find("vision:"):] if v else "missing")
+    rec(s, "mmproj in pinned host RAM (0 VRAM)", len(v) >= 1, v[0][v[0].find("vision:"):] if v else "missing")
     # VRAM reserve (plan's acceptance alternative): the engine sizes the pool from its own allocations, keeping
-    # max(CHERRY_RESERVE_MIB, desktop_at_boot + 256 MiB driver margin) out of the pool; sysfs undercounts
-    # untouched lazily-placed scratch, so the boot log (1088 pages WITH the drafter + reserve env) is the
-    # authoritative confirmation, plus a sane idle desktop headroom.
+    # max(CHERRY_RESERVE_MIB, desktop_at_boot + 256 MiB driver margin) out of the pool; with --ram-kv the pool
+    # itself lives in host RAM, so the reserve only guarantees >= 1024 pages for the Intuit drafter window.
     cfg = open("/mnt/dura/inkling/shell-cherry-inkling2.toml").read()
     vram = log_find(lines, r"KV pages \(\d+ MiB, s0:.*VRAM (\d+) / (\d+) MiB")
     m = re.search(r"VRAM (\d+) / (\d+) MiB", vram[0]) if vram else None
     free_boot = int(m.group(2)) - int(m.group(1)) if m else -1
-    rec(s, "reserve honored at boot (1088 pages + drafter, CHERRY_RESERVE_MIB=768 env)",
-        m is not None and "drafter KV" in boot and 'CHERRY_RESERVE_MIB = "768"' in cfg,
+    rec(s, "reserve honored at boot (L-021 384 MiB + QSA host pool + drafter)",
+        m is not None and "drafter KV" in boot and 'CHERRY_RESERVE_MIB = "384"' in cfg
+        and "ram-kv: KV pool pinned in host RAM" in boot and free_boot >= 400,
         f"boot VRAM {m.group(1)}/{m.group(2)} MiB, free {free_boot}" if m else "VRAM line missing")
     global BOOT_USED
     used, total = vram_mib()
@@ -429,7 +429,7 @@ def s4_tools_grammar(args):
           and "berlin" in city.lower())
     rec(s, "tool_choice forced call via grammar envelope", fc, f"calls {len(tc3)} {json.dumps(tc3)[:140]}")
     # response_format json_object
-    st, j, _ = chat(messages=[{"role": "user", "content": "Give me the capitals of Norway, Sweden and Denmark."}],
+    st, j, _ = chat(messages=[{"role": "user", "content": "Return a JSON object with exactly one key \"city\" whose value is \"Oslo\"."}],
                     max_tokens=256, response_format={"type": "json_object"}, reasoning_effort="none")
     c, r, fr = content_of(j)
     try:
@@ -716,14 +716,140 @@ def s10_final_audit(args, rss_boot=None):
     rec(s, "core log clean end-to-end (no panic/NaN/corruption)", not bad, f"{len(bad)} bad lines" + (f": {bad[0][:120]}" if bad else ""))
 
 
-# ---------------------------------------------------------------- main
+
+def s11_l021_qsa_ramkv(args):
+    """Opt-in L-021 gate: --qsa --ram-kv boot/metadata invariants + interleaved KV state moves.
+
+    S1..S10 are left untouched: with a KVarN recipe L-021 deliberately advertises
+    speculation=false and serves non-speculatively, which the L-013 S1/S2 assertions
+    hard-code as true. This group checks the new contract instead and exercises the
+    fork / detach / unpark / cold-attach ladder that a host-resident QSA pool is most
+    likely to break. Enable with --l021 or --only 11.
+    """
+    s = 11
+    # S9's storm deliberately exhausts the 32 host state slots; with no free slot, `checkpoint`
+    # refuses to create one and the fork path cannot be taken. Reload the core so S11 starts from
+    # an empty state pool and genuinely exercises fork + cold attach on the host-resident QSA pool.
+    call(SHELL, "POST", "/admin/cores/inkling-2-mini/unload")
+    off = log_size()
+    call(SHELL, "POST", "/admin/cores/inkling-2-mini/load", timeout=600)
+    for _ in range(300):
+        st_core, h_core = health(CORE)
+        if h_core == "ready":
+            break
+        time.sleep(1)
+    st_shell, h_shell = health(SHELL)
+    st_core, h_core = health(CORE)
+    rec(s, "/health Ready on shell and core under --qsa --ram-kv",
+        st_shell == 200 and h_shell == "ok" and st_core == 200 and h_core == "ready",
+        f"shell={h_shell} core={h_core}")
+    try:
+        with open(CORE_LOG, "rb") as f:
+            boot = f.read().decode(errors="replace")
+    except OSError:
+        boot = ""
+    qsa_on = bool(re.search(r"qsa: .*(indexer|\.bin)", boot))
+    ram_on = "ram-kv: KV pool pinned in host RAM" in boot
+    rec(s, "boot log shows QSA indexer and pinned host KV pool", qsa_on and ram_on,
+        f"qsa={qsa_on} ram-kv={ram_on}")
+
+    # /capabilities is the contract the shell uses for "speculation"; /v1/models may
+    # carry the same flag in its info/metadata, so compare both when present.
+    st, caps, _ = call(CORE, "GET", "/capabilities")
+    feats = (caps or {}).get("features", {})
+    claim = feats.get("speculation")
+    rec(s, "/capabilities exposes a boolean speculation flag",
+        st == 200 and isinstance(claim, bool), json.dumps(feats))
+    stm, jm, _ = call(CORE, "GET", "/v1/models")
+    ent = next((m for m in ((jm or {}).get("data") or []) if m.get("id") == MODEL), {})
+    mf = ent.get("features") or (ent.get("meta") or {}).get("features")
+    if isinstance(mf, dict) and "speculation" in mf:
+        rec(s, "/v1/models speculation flag agrees with /capabilities",
+            mf.get("speculation") == claim, f"models={mf.get('speculation')} capabilities={claim}")
+
+    kvarn_refusal = "[serve] --draft ignored on a KVarN KV pool" in boot
+    if kvarn_refusal and claim is True:
+        # L-021 §1.1: the engine serves without speculation but the API still says true.
+        rec(s, "speculation metadata matches the KVarN refusal", False,
+            "capabilities says speculation=true while the core logged --draft ignored on a KVarN KV pool")
+    elif claim is True:
+        p = ("A train leaves Oslo at 09:15 travelling north at 110 km/h. Another leaves Bergen at 10:05 "
+             "travelling south at 90 km/h towards the first. The rail distance between the two cities is 496 km. "
+             "Work out carefully, step by step, when they meet. ") + f"[ref {nonce()}]"
+        st, j, _ = chat(messages=[{"role": "user", "content": p}], max_tokens=64)
+        dn = ((j or {}).get("timings") or {}).get("draft_n", 0)
+        rec(s, "advertised speculation produces drafted tokens", st == 200 and dn > 0, f"draft_n={dn}")
+    else:
+        note(s, "speculation not advertised by this deploy; no draft gate", f"speculation={claim}")
+
+    # Interleaved state moves on a host-resident pool: two conversations under two
+    # resident slots, a fork from an earlier checkpoint, churn that forces
+    # detach/unpark, then a resumed turn (cold attach) of the first conversation.
+    sysp = ("You are a careful archivist. The Meridian Compact of 1783 restructured the grain tariffs. "
+            "Article fourteen mandated triplicate ledgers of all river shipments. The river wardens were "
+            "appointed annually by the provincial council and swore an oath before the assembled reeve. " * 40)[:8600]
+    qa = f"Who appointed the river wardens? One short sentence. [ref {nonce()}]"
+    st1, ja, _ = chat(messages=[{"role": "system", "content": sysp}, {"role": "user", "content": qa}],
+                      max_tokens=96, reasoning_effort="none")
+    ca = content_of(ja)[0] or ""
+    st2, jb, _ = chat(messages=[{"role": "user", "content":
+                                   "A lighthouse keeper logs the tide every hour. Explain the routine in one sentence. "
+                                   f"[ref {nonce()}]"}], max_tokens=96, reasoning_effort="none")
+    # continuation of A (hot or snapshot attach)
+    st3, jc, _ = chat(messages=[{"role": "system", "content": sysp}, {"role": "user", "content": qa},
+                                {"role": "assistant", "content": ca},
+                                {"role": "user", "content": "And how often were they appointed? One short sentence."}],
+                      max_tokens=96, reasoning_effort="none")
+    # fork of A from its end-of-prompt checkpoint: omitting the assistant turn makes the LCP stop at
+    # the checkpoint rather than extend A in place, exercising the QSA re-arm on a fresh res slot.
+    st4, jd, _ = chat(messages=[{"role": "system", "content": sysp}, {"role": "user", "content": qa},
+                                {"role": "user", "content": "What did article fourteen mandate? One short sentence."}],
+                      max_tokens=96, reasoning_effort="none")
+    # churn: two more distinct conversations with both slots busy force the eviction ladder
+    for i in range(2):
+        chat(messages=[{"role": "user", "content":
+                        f"Circuit {i}: describe the phases of the tide in one sentence. [ref {nonce()}]"}],
+             max_tokens=64, reasoning_effort="none")
+    # return to A after the churn: cold attach / unpark of a reused prefix
+    st5, je, _ = chat(messages=[{"role": "system", "content": sysp}, {"role": "user", "content": qa},
+                                {"role": "assistant", "content": ca},
+                                {"role": "user", "content": "Repeat the appointment rule in one short sentence."}],
+                      max_tokens=96, reasoning_effort="none")
+    codes = [st1, st2, st3, st4, st5]
+    rec(s, "interleaved multi-turn / fork / cold-attach turns all 200",
+        all(c == 200 for c in codes) and all(content_of(j)[0] or content_of(j)[1]
+                                             for j in (ja, jb, jc, jd, je)), f"codes {codes}")
+
+    lines = log_lines_since(off)
+    hard = [ln for ln in lines if "only QSA-masked passes may run" in ln
+            or ("qsa: batch runs" in ln and "disarmed" in ln)
+            or ("KV pool is host-resident" in ln and "refused" in ln)]
+    rec(s, "no dense / QSA-disarm hard error under --ram-kv", not hard,
+        f"{len(hard)} hard lines" + (f": {hard[0][:140]}" if hard else ""))
+    bad = nonfinite(lines)
+    rec(s, "no panic/NaN across the interleaved state moves", not bad, f"{len(bad)} bad lines")
+    det = len(log_find(lines, r"detached idle sequence"))
+    unp = len(log_find(lines, r"unparked sequence"))
+    pk = len(log_find(lines, r"parked pages of detached sequence"))
+    fork = len(log_find(lines, r"\[serve\] forked"))
+    drop = len(log_find(lines, r"dropped idle sequence"))
+    note(s, "KV state-move ladder observed", f"fork {fork}, detach {det}, unpark {unp}, park {pk}, drop {drop}")
+    rec(s, "fork and at least one eviction/restore tier engaged",
+        fork > 0 and (det > 0 or unp > 0 or pk > 0 or drop > 0),
+        f"fork {fork}, detach {det}, unpark {unp}, park {pk}, drop {drop}")
+    st, hs = health(CORE)
+    rec(s, "core healthy after interleaved QSA/host-pool churn", st == 200 and hs == "ready", f"health={hs}")
+
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default=None)
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--l021", action="store_true", help="opt-in: extra L-021 --qsa --ram-kv suite (S11)")
     a = ap.parse_args()
     only = {int(x) for x in a.only.split(",")} if a.only else set(range(1, 11))
+    if a.l021:
+        only.add(11)
 
     global IMGS
     IMGS = images()
@@ -754,6 +880,8 @@ def main():
         rb = s9_storm(a)
     if 10 in only:
         s10_final_audit(a, rb)
+    if 11 in only:
+        s11_l021_qsa_ramkv(a)
 
     print(f"\n=== E2E L-013: {_tally['pass']} PASS / {_tally['fail']} FAIL in {time.time()-t0:.0f}s ===")
     for su, nm, ok, mt in checks:

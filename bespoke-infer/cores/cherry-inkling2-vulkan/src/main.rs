@@ -613,9 +613,16 @@ fn main() -> Result<()> {
             if kv_tail != 0 {
                 std::env::set_var("CHERRY_KV_TAIL", kv_tail.to_string());
             }
+            // L-021: a KVarN recipe serves without the drafter on a host pool; don't advertise
+            // speculation the worker will never run (the same predicate serve::warmup uses).
+            let kvarn_recipe = bespoke_cherry_inkling2::engine::KvCfg::from_env()
+                .map(|c| c.kvarn())
+                .unwrap_or(false);
+            let (qsa_on, ram_kv) = (cli.qsa.is_some(), cli.ram_kv);
             // L-006: speculation off = no drafter load (also forced by CHERRY_NO_SPEC=1)
             let spec = if no_draft || draft_max == 0 || std::env::var("CHERRY_NO_SPEC").is_ok() { None } else { Some(draft) };
             let spec_w = spec.as_ref().map_or(0, |_| draft_max);
+            let speculation = spec_w > 0 && !kvarn_recipe;
             // L-010: vision tower unless --no-mmproj; default mmproj sits next to the model
             let mmproj = if no_mmproj {
                 None
@@ -637,7 +644,7 @@ fn main() -> Result<()> {
                 ctx,
                 max_tokens,
                 default_thinking: true,
-                features: serde_json::json!({"tools": true, "thinking": true, "streaming": true, "logprobs": true, "speculation": spec_w > 0,
+                features: serde_json::json!({"tools": true, "thinking": true, "streaming": true, "logprobs": true, "speculation": speculation,
                                              "tokenize": true, "raw_completion": true, "vision": mmproj.is_some()}),
                 extra: serde_json::json!({"core": "cherry-inkling2-vulkan", "machine": "cherry", "quant": "unsloth UD-IQ3_XXS", "slots": slots}),
             };
@@ -651,6 +658,7 @@ fn main() -> Result<()> {
                     (None, None) => Engine::new(&model, &device, slots, pool_pages)?,
                 };
                 progress("host memory", 0.9);
+                eprintln!("[serve] KV recipe <{}>, qsa {}, ram-kv {}, speculation {}", kv, qsa_on, ram_kv, speculation);
                 // L-011 C1: host slot pools allocate their chunks lazily; the engine is shared with the kv
                 // bookkeeping so a first `take` can allocate its chunk
                 let e = std::rc::Rc::new(std::cell::RefCell::new(e));

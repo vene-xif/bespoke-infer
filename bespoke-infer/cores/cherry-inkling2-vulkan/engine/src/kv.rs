@@ -11,7 +11,7 @@
 //!   never copied or duplicated, L-011 C4) and the state is in a host slot. Unpark restores pages with one batched
 //!   submission and re-attaches pinned shared pages with zero PCIe traffic.
 
-use crate::engine::{Engine, MAXPAGES, PAGE};
+use crate::engine::{Engine, QsaSnap, MAXPAGES, PAGE};
 use crate::engine::DraftSnap;
 use crate::gpu::Slice;
 use anyhow::{bail, ensure, Result};
@@ -101,13 +101,14 @@ impl HostSlots {
     }
 }
 
-#[derive(Debug)]
 pub struct Ckpt {
     pub pos: usize,
     pub slot: usize,
     /// L-014: the drafter's KV snapshot at this position, if the sequence was speculated at checkpoint time.
     /// A fork / takeover that resumes exactly here can re-attach speculation without re-prefilling.
     pub dsnap: Option<DraftSnap>,
+    /// L-021: the QSA indexer stream at this position, so a fork / rollback can re-arm a host-pool slot.
+    pub qsa: Option<Rc<QsaSnap>>,
 }
 
 /// One parked page of a sequence, in page order.
@@ -140,11 +141,15 @@ pub struct Seq {
     /// parked.is_none()` and `pages` non-empty <=> detached.
     pub dstate: Option<usize>,
     pub parked: Option<Parked>,
+    /// checkpoints kept per sequence
     pub ckpts: Vec<Ckpt>,
     /// L-014: drafter KV snapshot at this sequence's end of turn (`(pos, snap)`): saved when a spec'ed job
     /// finishes with the drafter exactly caught up, moved out of an end-of-length checkpoint by `detach_slot`,
     /// or inherited by a fork from its checkpoint. A continuation whose reused prefix == pos resumes there.
     pub dsnap_end: Option<(usize, DraftSnap)>,
+    /// L-021: QSA indexer stream snapshot at `tokens.len()`, saved on detach / park. Restored into the
+    /// res slot on attach / unpark so a host-resident pool never needs a dense pass after a state move.
+    pub qsa: Option<Rc<QsaSnap>>,
     pub last_used: Instant,
     pub busy: bool,
 }
@@ -228,7 +233,7 @@ impl Kv {
     }
 
     pub fn new_seq(&mut self) -> usize {
-        let s = Seq { tokens: vec![], spans: vec![], pages: vec![], res: None, dstate: None, parked: None, ckpts: vec![], dsnap_end: None, last_used: Instant::now(), busy: false };
+        let s = Seq { tokens: vec![], spans: vec![], pages: vec![], res: None, dstate: None, parked: None, ckpts: vec![], dsnap_end: None, qsa: None, last_used: Instant::now(), busy: false };
         if let Some(i) = self.seqs.iter().position(|x| x.is_none()) {
             self.seqs[i] = Some(s);
             i
@@ -236,6 +241,58 @@ impl Kv {
             self.seqs.push(Some(s));
             self.seqs.len() - 1
         }
+    }
+
+    /// L-021: snapshot a resident sequence's armed QSA stream at `pos`. No snapshot is made for a
+    /// disarmed stream (its block keys have a hole) or when the engine has no QSA indexer at all.
+    fn qsa_snapshot(&mut self, e: &Engine, i: usize, pos: usize) -> Result<Option<Rc<QsaSnap>>> {
+        if !e.qsa_enabled() {
+            return Ok(None);
+        }
+        let Some(r) = self.seq(i).res else { return Ok(None) };
+        let (frontier, armed) = e.qsa_stream(r);
+        if !armed || (frontier as usize) < pos {
+            return Ok(None);
+        }
+        let reuse = self.seq(i).qsa.clone().filter(|s| s.pos == pos && Rc::strong_count(s) == 1);
+        let snap = match reuse {
+            Some(s) => (*s).clone(),
+            None => {
+                let mut arena = e.host_arena.borrow_mut();
+                e.qsa_alloc_snap(pos, &mut arena)?
+            }
+        };
+        e.qsa_save(r, &snap)?;
+        Ok(Some(Rc::new(snap)))
+    }
+
+    /// L-021: copy a resident source's indexer stream into a new snapshot at a fork point.
+    fn qsa_snapshot_at(&self, e: &Engine, src: usize, pos: usize) -> Result<Rc<QsaSnap>> {
+        ensure!(e.qsa_enabled(), "QSA fork snapshot requested without --qsa");
+        let r = self.seq(src).res.ok_or_else(|| anyhow::anyhow!("no resident QSA source for a fork at {pos}"))?;
+        let (frontier, armed) = e.qsa_stream(r);
+        ensure!(armed && frontier as usize >= pos, "source QSA stream not armed through {pos} (frontier {frontier})");
+        let mut arena = e.host_arena.borrow_mut();
+        let snap = e.qsa_alloc_snap(pos, &mut arena)?;
+        drop(arena);
+        e.qsa_save(r, &snap)?;
+        Ok(Rc::new(snap))
+    }
+
+    /// L-021: restore the sequence's snapshot into resident slot `r` (or disarm the slot when the
+    /// sequence has a prefix but no saved stream). Call after `copy_state` has landed.
+    fn qsa_restore_seq(&self, e: &Engine, i: usize, r: usize) -> Result<()> {
+        let pos = self.seq(i).tokens.len();
+        let snap = self.seq(i).qsa.clone().filter(|s| s.pos == pos);
+        if let Some(s) = snap {
+            e.qsa_restore(r, &s)?;
+        } else if e.qsa_enabled() && pos > 0 {
+            e.qsa_disarm(r);
+            if std::env::var("CHERRY_QSA_LOG").is_ok() {
+                eprintln!("qsa: seq {i} attached to res {r} without a snapshot ({pos} tokens) -> disarmed");
+            }
+        }
+        Ok(())
     }
 
     pub fn seq(&self, i: usize) -> &Seq {
@@ -364,6 +421,10 @@ impl Kv {
             // there by `detach_slot`); forking at the detached sequence's length uses it without consuming it
             .or(if pos == self.seq(src).tokens.len() && self.seq(src).res.is_none() { self.seq(src).dstate } else { None })
             .ok_or_else(|| anyhow::anyhow!("no checkpoint at {pos}"))?;
+        // L-021: inherit the indexer stream at the branch point. A checkpoint carries its own snapshot;
+        // otherwise a resident source can donate one by device copy (no dense pass over a host pool).
+        let qsa = self.seq(src).ckpts.iter().find(|c| c.pos == pos).and_then(|c| c.qsa.clone())
+            .or_else(|| self.seq(src).qsa.clone().filter(|_| pos == self.seq(src).tokens.len() && self.seq(src).res.is_none()));
         ensure!(self.seq(src).parked.is_none() && !self.seq(src).pages.is_empty(), "fork source {src} is parked or page-less");
         let full = pos / PAGE;
         let mut pages: Vec<u32> = self.seq(src).pages[..full].to_vec();
@@ -391,12 +452,18 @@ impl Kv {
         if let Some((_, sn)) = &dsnap {
             self.dsnap_bytes += sn.bytes.len();
         }
+        let qsa = match qsa {
+            Some(s) => Some(s),
+            None if e.qsa_enabled() => Some(self.qsa_snapshot_at(e, src, pos)?),
+            None => None,
+        };
         {
             let s = self.seq_mut(d);
             s.tokens = tokens;
             s.spans = spans;
             s.pages = pages;
             s.dsnap_end = dsnap;
+            s.qsa = qsa;
         }
         self.attach(e, d, r)?;
         let h = self.states.slice(slot, 1);
@@ -459,6 +526,8 @@ impl Kv {
         };
         let h = self.states.slice(slot, 1);
         e.copy_state(r, &h, true)?;
+        // L-021: a fork / takeover at this checkpoint re-arms its slot from this snapshot.
+        let qsa = self.qsa_snapshot(e, i, pos)?;
         // L-014: when this sequence is the speculated one and the drafter is caught up exactly here (the
         // checkpoint lands on a committed turn boundary), ride the drafter KV snapshot along with the state:
         // a later fork / takeover resuming at this position can re-attach speculation with one restore DMA.
@@ -474,7 +543,7 @@ impl Kv {
         let cap = self.ckpts_per_seq;
         {
             let s = self.seq_mut(i);
-            s.ckpts.push(Ckpt { pos, slot, dsnap });
+            s.ckpts.push(Ckpt { pos, slot, dsnap, qsa });
             s.ckpts.sort_by_key(|c| c.pos);
         }
         let mut freed = vec![];
@@ -552,12 +621,20 @@ impl Kv {
             let ck = self.seq(i).ckpts.iter().filter(|c| c.pos <= pos).max_by_key(|c| c.pos).map(|c| c.pos);
             eprintln!("kv: rollback seq {i} res {r} pos {pos} len {} ckpt {ck:?}", self.seq(i).tokens.len());
         }
-        let best = self.seq(i).ckpts.iter().filter(|c| c.pos <= pos).max_by_key(|c| c.pos).map(|c| (c.pos, c.slot));
+        let best = self.seq(i).ckpts.iter().filter(|c| c.pos <= pos).max_by_key(|c| c.pos)
+            .map(|c| (c.pos, c.slot, c.qsa.clone()));
         match best {
-            Some((p, slot)) if p > 0 => {
+            Some((p, slot, qsa)) if p > 0 => {
                 let h = self.states.slice(slot, 1);
                 e.copy_state(r, &h, false)?;
                 self.truncate(e, i, p)?;
+                // L-021: restore the indexer keys/tail of the checkpoint we rolled back to, not the
+                // stale stream of the longer prefix; there is no dense fallback on a host pool.
+                if let Some(s) = qsa {
+                    e.qsa_restore(r, &s)?;
+                } else {
+                    e.qsa_disarm(r);
+                }
                 Ok(p)
             }
             _ => {
@@ -595,6 +672,7 @@ impl Kv {
             self.seq_mut(i).dstate = None;
             self.states.give(slot);
         }
+        self.qsa_restore_seq(e, i, r)?;
         Ok(())
     }
 
@@ -610,7 +688,10 @@ impl Kv {
         if std::env::var("CHERRY_KV_DEBUG").is_ok() {
             eprintln!("kv: detach seq {i} res {r} len {}", self.seq(i).tokens.len());
         }
+        // L-021: save the indexer stream while the sequence still owns its resident slot, so the
+        // next cold attach / unpark of this conversation can re-arm without a dense host-pool pass.
         let pos = self.seq(i).tokens.len();
+        let qsa = match self.qsa_snapshot(e, i, pos) { Ok(s) => s, Err(err) => { eprintln!("qsa: snapshot failed on detach: {err:#}"); None } };
         let ck = self.seq(i).ckpts.iter().find(|c| c.pos == pos).map(|c| c.slot);
         let slot = match ck.or_else(|| {
             // L-014: checkpoints can starve the state pool under churn - free a slot by dropping one
@@ -654,6 +735,7 @@ impl Kv {
             }
         }
         self.seq_mut(i).dstate = Some(slot);
+        self.seq_mut(i).qsa = qsa;
         self.seq_mut(i).res = None;
         self.res_owner[r] = None;
         Ok(true)
@@ -765,6 +847,9 @@ impl Kv {
                 return Ok(true);
             }
         };
+        // L-021: save the stream before the slot is handed out (park may be called directly on a
+        // resident sequence, with no preceding detach).
+        let qsa = match self.qsa_snapshot(e, i, self.seq(i).tokens.len()) { Ok(s) => s, Err(err) => { eprintln!("qsa: snapshot failed on park: {err:#}"); None } };
         if self.hpages.free() < self.page_host_need(i) {
             return Ok(false);
         }
@@ -787,6 +872,7 @@ impl Kv {
             self.release(p);
         }
         self.seq_mut(i).parked = Some(Parked { pages: out, state: st });
+        self.seq_mut(i).qsa = qsa;
         self.seq_mut(i).res = None;
         self.res_owner[r] = None;
         Ok(true)

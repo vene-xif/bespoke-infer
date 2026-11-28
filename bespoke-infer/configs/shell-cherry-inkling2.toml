@@ -1,9 +1,11 @@
 # Inkling 2 Mini bundle (cores/cherry-inkling2-vulkan, SPEC v1): bespoke-shell on cherry (RX 6900 XT) with the
 # cherry-inkling2-vulkan core and unsloth's UD-IQ3_XXS GGUF (Mainline_Support layout). Up to 2 concurrent sequences,
-# 262,144-token context (kv recipe `balanced`, L-008), 768 MiB of VRAM kept free for the desktop. Two-level KV
-# residency (L-011): 2 VRAM slots; when a third conversation arrives, idle sequences detach (state to host, pages
-# stay in VRAM) or park (private pages to host RAM, shared prefixes pinned). 32 host state slots + 4096 host page
-# slots (~12.6 GiB of the 31 GiB RAM) are allocated lazily - resident RAM grows only with pages actually parked.
+# 262,144-token context; KV recipe `full=q6_0:q6_0,q6_0:q6_0,q6_0:q6_0,q5_0:q4_0,q5_0:q5_0,q5_0:q4_0,q5_0:q4_0,q4_1:q4_0;swa=bf16:bf16`
+# (L-020b p0: balanced pool + bf16 rings, 0.005179 deep tail KL / 0.9905 top-1, 17.49 ms at 131k). The 384 MiB
+# pool-sizing reserve (not the real VRAM headroom: the pool is in host RAM) leaves ≥1024 pages for the drafter.
+# QSA (L-017/L-017b): the trained v3t indexer and pinned host-RAM KV pool free ~3.7 GiB of VRAM. Two-level KV
+# residency (L-011) detaches/parks idle state and pages into 32 host state slots +
+# 4096 lazily allocated host page slots (~12.6 GiB of the 31 GiB RAM).
 # Speculation (L-016): intuit/Inkling-2-Mini-dspark drafter (instruction/finance-tuned DSpark, converted by
 # engine/tools/todspark_gguf.py), width 3 - beats the stock drafter on live chat at every width (accept 61.7 % vs
 # 54.9 %, T1 69.5 vs 63.7 tok/s); stock stays selectable via --draft and remains the CLI/spec-gate default.
@@ -20,12 +22,17 @@ name = "inkling-2-mini"
 command = ["/mnt/dura/inkling/bin/cherry-inkling2-vulkan",
            "--model", "/mnt/dura/models/inkling2/Inkling-2-Mini-UD-IQ3_XXS.mainline.gguf",
            "--device", "03:00.0",
+           "--qsa", "/mnt/dura/models/inkling2/qsa-indexer/inkling2-qsa-indexer-v3t.bin",
+           "--ram-kv",
            "serve", "--addr", "127.0.0.1:{port}", "--name", "{name}", "--hf", "/mnt/dura/models/inkling2/hf",
-           "--slots", "2", "--ctx", "262144", "--kv", "balanced",
+           "--slots", "2", "--ctx", "262144", "--kv", "full=q6_0:q6_0,q6_0:q6_0,q6_0:q6_0,q5_0:q4_0,q5_0:q5_0,q5_0:q4_0,q5_0:q4_0,q4_1:q4_0;swa=bf16:bf16",
            "--state-slots", "32", "--host-pages", "4096",
            "--draft", "/mnt/dura/models/inkling2/dspark-Inkling-2-Mini-intuit-Q8_0.gguf", "--draft-max", "3"]
 port = 8098
 load_timeout_s = 600
 [core.env]
+CHERRY_KV = "full=q6_0:q6_0,q6_0:q6_0,q6_0:q6_0,q5_0:q4_0,q5_0:q5_0,q5_0:q4_0,q5_0:q4_0,q4_1:q4_0;swa=bf16:bf16"
 RUST_LIB_BACKTRACE = "1"
-CHERRY_RESERVE_MIB = "768"
+# 384 MiB pool-sizing reserve: QSA (301 MiB) + Intuit drafter (276 MiB) + bf16 rings leave < 1024
+# pages at 768; with --ram-kv the pool lives in host RAM, so real VRAM free stays > 3 GiB.
+CHERRY_RESERVE_MIB = "384"

@@ -769,6 +769,17 @@ pub struct DraftSnap {
     pub bytes: std::rc::Rc<Vec<u8>>,
 }
 
+/// L-021: a host copy of one sequence's QSA indexer stream (complete block keys + the raw hidden tail).
+/// Kept per sequence (and per checkpoint) so a fork / cold attach / unpark can re-arm a resident slot
+/// without a dense pass over the host-resident KV pool. `nblk` is the number of 4-token blocks copied.
+#[derive(Clone)]
+pub struct QsaSnap {
+    pub pos: usize,
+    pub nblk: usize,
+    pub keys: Slice,
+    pub tail: Slice,
+}
+
 impl Clone for DraftSnap {
     fn clone(&self) -> DraftSnap {
         DraftSnap { pos: self.pos, bytes: self.bytes.clone() }
@@ -2734,11 +2745,12 @@ impl Engine {
         // shapes; the L-019 race was cross-microbatch interleave on aux1, single-slot here).
         let multi = spec != 2 && batch.rows.windows(2).any(|w| w[0].0 == w[1].0) && std::env::var("AUX_NO_MULTI_PF").is_err();
         let maxkeys = self.write_tick(0, batch)?;
-        // L-017: QSA is armed per microbatch. Every run in the batch must (a) be on an armed slot,
+        // L-017 / L-021: QSA is armed per microbatch. Every run in the batch must (a) be on an armed slot,
         // (b) continue that slot's indexer stream (start at its frontier, positions contiguous), and
         // (c) fit the 8-run grid the append kernel is dispatched on. A miss runs the batch dense and
-        // arms nothing: since the pass would append nothing, every slot in it gets a hole -> disarmed
-        // until its sequence restarts at position 0 (correct output, dense speed).
+        // advances no frontier: since no indexer append happened there is no hole, so the slot stays
+        // armed and the next pass retries. Under --ram-kv a dense pass is refused outright by
+        // `segment_cb`, so sticky disarms (the L-017 fallout under host-resident KV) are gone.
         // L-020a4: the recipe itself must also be gatherable (qsa_all_ok = the same predicate the
         // per-visit qsa_full gate uses). Arming a batch whose indexer appends the gate suppresses
         // advanced qsa_frontier over a stream with no keys, and under --ram-kv segment_cb's dense
@@ -2766,13 +2778,9 @@ impl Engine {
             }
             if ok && runs <= 8 {
                 qsa = true;
-            } else {
-                for (res, _, _) in &batch.rows {
-                    self.card.qsa_disarmed[*res].set(true);
-                }
-                if std::env::var("CHERRY_QSA_LOG").is_ok() {
-                    eprintln!("qsa: batch runs {runs} failed the stream check -> dense, slots disarmed");
-                }
+            } else if std::env::var("CHERRY_QSA_LOG").is_ok() {
+                let at: Vec<(usize, u32)> = batch.rows.iter().step_by(1).take(8).map(|r| (r.0, r.1)).collect();
+                eprintln!("qsa: batch runs {runs} failed the stream check -> dense, frontier unchanged (rows {at:?})");
             }
         }
         let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys, qsa)?;
@@ -2815,13 +2823,106 @@ impl Engine {
 
     /// L-017: the QSA block-key stream of resident slot `res` continues at position `next_pos`.
     /// Called by the speculation owner after a verify round settles (accepted prefix committed,
-    /// rejected rows' writes will be overwritten when the stream revisits them - plan L-017), and
-    /// by KV rollback (truncate). Never re-arms a disarmed slot: a disarmed stream has a hole.
+    /// rejected rows' writes will be overwritten when the stream revisits them - plan L-017),
+    /// and by KV rollback (truncate). Never re-arms a disarmed slot: that needs a snapshot restore.
     pub fn qsa_advance(&self, res: usize, next_pos: u32) {
         if self.card.qsa.is_some() && res < self.card.nres {
             self.card.qsa_frontier[res].set(next_pos);
         }
     }
+
+    /// L-021: the indexer stream state of resident slot `res`: next expected position and armed flag.
+    pub fn qsa_stream(&self, res: usize) -> (u32, bool) {
+        if self.card.qsa.is_some() && res < self.card.nres {
+            (self.card.qsa_frontier[res].get(), !self.card.qsa_disarmed[res].get())
+        } else {
+            (0, false)
+        }
+    }
+
+    /// L-021: allocate host buffers for a snapshot of the prefix ending at `pos`. The arena is the
+    /// engine's host arena; it is passed in because KV state moves hold only a `&Engine`.
+    pub fn qsa_alloc_snap(&self, pos: usize, host: &mut Arena) -> Result<QsaSnap> {
+        let q = self.card.qsa.as_ref().ok_or_else(|| anyhow::anyhow!("qsa buffers absent (--qsa not given)"))?;
+        let nblk = (pos / crate::qsa::QSA_BLK).min(q.nblk as usize);
+        let keys = host.alloc(&self.card.g, crate::qsa::QSA_NFULL * nblk * crate::qsa::QSA_DIDX * 2)?;
+        let tail = host.alloc(&self.card.g, crate::qsa::QSA_NFULL * crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD * 4)?;
+        Ok(QsaSnap { pos, nblk, keys, tail })
+    }
+
+    /// L-021: save resident slot `res`'s indexer keys / hidden tail into `snap` (device -> host).
+    pub fn qsa_save(&self, res: usize, snap: &QsaSnap) -> Result<()> {
+        let c = &self.card;
+        let q = c.qsa.as_ref().ok_or_else(|| anyhow::anyhow!("qsa buffers absent (--qsa not given)"))?;
+        ensure!(res < c.nres && snap.nblk <= q.nblk as usize, "bad QSA snapshot geometry (res {res}, {} blocks)", snap.nblk);
+        let mut rec = Rec::new(&c.g, false)?;
+        rec.begin(&c.g, false)?;
+        let kdev = q.nblk as usize * crate::qsa::QSA_DIDX * 2;
+        let khos = snap.nblk * crate::qsa::QSA_DIDX * 2;
+        let tend = crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD * 4;
+        unsafe {
+            for i in 0..crate::qsa::QSA_NFULL {
+                if khos != 0 {
+                    let r = [vk::BufferCopy::default()
+                        .src_offset((q.kc.off + (res * crate::qsa::QSA_NFULL + i) * kdev) as u64)
+                        .dst_offset((snap.keys.off + i * khos) as u64)
+                        .size(khos as u64)];
+                    c.g.device.cmd_copy_buffer(rec.cb, q.kc.buf, snap.keys.buf, &r);
+                }
+                let r = [vk::BufferCopy::default()
+                    .src_offset((q.kt.off + (res * crate::qsa::QSA_NFULL + i) * tend) as u64)
+                    .dst_offset((snap.tail.off + i * tend) as u64)
+                    .size(tend as u64)];
+                c.g.device.cmd_copy_buffer(rec.cb, q.kt.buf, snap.tail.buf, &r);
+            }
+        }
+        self.submit_rec(&mut rec)
+    }
+
+    /// L-021: restore a saved indexer stream into resident slot `res` (host -> device) and arm it at
+    /// `snap.pos`. This is the re-arm path for fork / cold attach / unpark; the dense-pass refusal in
+    /// `segment_cb` stays in force because no pass ever needs to read a host pool densely.
+    pub fn qsa_restore(&self, res: usize, snap: &QsaSnap) -> Result<()> {
+        let c = &self.card;
+        let q = c.qsa.as_ref().ok_or_else(|| anyhow::anyhow!("qsa buffers absent (--qsa not given)"))?;
+        ensure!(res < c.nres && snap.nblk <= q.nblk as usize, "bad QSA snapshot geometry (res {res}, {} blocks)", snap.nblk);
+        let mut rec = Rec::new(&c.g, false)?;
+        rec.begin(&c.g, false)?;
+        let kdev = q.nblk as usize * crate::qsa::QSA_DIDX * 2;
+        let khos = snap.nblk * crate::qsa::QSA_DIDX * 2;
+        let tend = crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD * 4;
+        unsafe {
+            for i in 0..crate::qsa::QSA_NFULL {
+                if khos != 0 {
+                    let r = [vk::BufferCopy::default()
+                        .src_offset((snap.keys.off + i * khos) as u64)
+                        .dst_offset((q.kc.off + (res * crate::qsa::QSA_NFULL + i) * kdev) as u64)
+                        .size(khos as u64)];
+                    c.g.device.cmd_copy_buffer(rec.cb, snap.keys.buf, q.kc.buf, &r);
+                }
+                let r = [vk::BufferCopy::default()
+                    .src_offset((snap.tail.off + i * tend) as u64)
+                    .dst_offset((q.kt.off + (res * crate::qsa::QSA_NFULL + i) * tend) as u64)
+                    .size(tend as u64)];
+                c.g.device.cmd_copy_buffer(rec.cb, snap.tail.buf, q.kt.buf, &r);
+            }
+        }
+        self.submit_rec(&mut rec)?;
+        self.card.qsa_frontier[res].set(snap.pos as u32);
+        self.card.qsa_disarmed[res].set(false);
+        if std::env::var("CHERRY_QSA_LOG").is_ok() {
+            eprintln!("qsa: res {res} re-armed from a {}-token snapshot", snap.pos);
+        }
+        Ok(())
+    }
+
+    /// L-021: invalidate a slot whose prefix has no indexer cache (a state move without a snapshot).
+    pub fn qsa_disarm(&self, res: usize) {
+        if self.card.qsa.is_some() && res < self.card.nres {
+            self.card.qsa_disarmed[res].set(true);
+        }
+    }
+
 
     /// L-017 Phase B v1: make the KV pool host-resident. Allocates `pages_total` pages of pinned host
     /// RAM (64-page chunks, zero-filled), copies the VRAM pool pages [0, pages_copy) out, then points

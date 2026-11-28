@@ -194,6 +194,16 @@ struct Work {
 /// (prefill chunks, decode microbatches of 1-8 rows, one and two microbatches) before the first request.
 pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
     let t0 = Instant::now();
+    // L-021: a host-resident pool answers only QSA-masked passes. Warmup replays shape buckets at
+    // position 0, which would leave the indexer stream at the previous bucket's end; re-arm the slot
+    // before each bucket so every shape records the masked path (the VRAM pool keeps the old behaviour).
+    let host_pool = e.card.ram.get() != 0 && e.qsa_enabled();
+    let rearm = |e: &mut Engine, res: usize| -> Result<()> {
+        if host_pool {
+            e.reset_res(res)?;
+        }
+        Ok(())
+    };
     let seqs: Vec<usize> = (0..2).map(|_| kv.new_seq()).collect();
     for (i, &s) in seqs.iter().enumerate() {
         kv.attach(e, s, i)?;
@@ -211,10 +221,12 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
         if trace {
             eprintln!("[warmup] prefill {n}");
         }
+        rearm(e, 0)?;
         e.run(&mk(0, 0, n, 1))?;
     }
     for &n in &[1usize, 2, 4, 8] {
         // the decode buckets run in the same mode the worker will use (L-005: candidate path when enabled)
+        rearm(e, 0)?;
         if e.topk {
             e.run_cands(&mk(0, 0, n, n))?;
         } else {
@@ -226,6 +238,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
     // the drafter. `CHERRY_MOE7=0` opts out
     if [std::env::var("CHERRY_MOE7"), std::env::var("AUX_MOE7")].iter().flatten().all(|v| v != "0") {
         for &n in &[2usize, 4, 8] {
+            rearm(e, 0)?;
             e.run_cands(&mk(0, 0, n, n))?;
         }
     }
@@ -235,6 +248,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
         let res = kv.seq(seqs[0]).res.unwrap();
         e.spec_attach(res, 0, w, 0, None)?;
         for &n in &[1usize, 2, 4, 8] {
+            rearm(e, res)?;
             e.run_cands_spec(&mk(0, 0, n, n), 1)?;
         }
         for wi in 1..=w {
@@ -243,6 +257,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
             let mut rows = vec![(res, 0u32, 1000u32)];
             rows.extend((0..wi).map(|j| (res, (1 + j) as u32, drafts[j])));
             let outs: Vec<usize> = (0..wi + 1).collect();
+            rearm(e, res)?;
             e.run_cands_spec(&Batch { rows, outs, img_rows: vec![] }, 2)?;
         }
         e.spec_off()?;
