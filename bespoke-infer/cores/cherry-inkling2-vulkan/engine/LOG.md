@@ -1543,3 +1543,70 @@
 - **Verdict: ADOPTED (internals).** QSA + `--ram-kv` now covers KVarN recipes (gate `QSA_KVN`), the
   generic decode loader is block-32, and the QSA gather has a first kernel-level oracle fixture.
   Not deployed; serve configs and default recipe untouched.
+
+## L-020a4b · speculation unrefused on KVarN pools: a verify round never straddles a seal tile (Stage 20a4b) - default stays balanced
+
+- **Date:** 2026-11-28
+- **Closes:** L-020a3 Part 1b - the `spec_attach` KVarN refusal (kernel-kb `2026-11-28_spec-kvarn-verify-drift_attempt01.md`, root cause 2).
+- **Root cause (measured):** `attn3` / `attn2` pick a key's source against the **pass-time** seal frontier:
+  `key < sealed` from the quantized pool tile, `sealed <= key < base` from the exact bf16 tail ring,
+  `key >= base` from the pass's own `bkv`. `seal_upto` can only seal a tile once the tile's last row
+  commits, so a verify pass runs with `sealed` frozen at `floor((base - seal_lag) / 128) * 128`, while the
+  plain stream's row at position `p` runs only after `seal_after` advanced the frontier to
+  `floor((p - seal_lag) / 128) * 128`. They agree exactly while the seal grid (`seal_lag + k * 128`) has no
+  boundary strictly between `base` and `p`: a round whose rows cross one verifies the rows past it against
+  **exact tail keys the plain stream reads quantized** - a real, small logit difference that flips the
+  greedy stream at the next near-tie (deep131072 A3: causal round `base 511 rows 4 acc 1` over the
+  unsealed tile 384..511, divergence at generated position 55). Fresh-attach `spec-check` never showed it
+  because in those runs every row past the boundary was a rejected draft, so the drift never entered a
+  compared position; the L-018 byte dumps and the batch-invariance gates never showed it because the pool
+  bytes, ring cells, `sealed` and per-pass read maps are all identical - only the *cross-round* source map
+  differs.
+- **Discriminators (one `spec-mt g2/deep131072 --steps 64` each, width 3, same binary):** uncapped + lag 0
+  fails A3 at 55 (deterministic across runs; L-020a3 recorded the same failure at width 1);
+  `CHERRY_KV_SEAL_LAG=128` and `=640` (no tile seal
+  inside the decode window) PASS; `AUX_NO_ATTN3=1` PASS (attn2 carries the same drift under this corpus's
+  flip margin - a mask, not a fix); capped (this change) PASS.
+- **Not the cause (both models cost two expeditions, do not re-try):** (i) rejected verify rows poisoning
+  the bf16 tail ring that `kvarn_seal` seals from - a ghost sits at `pos >= committed`, a seal consumes
+  only cells `< committed`, and the aliasing distance (`tail_cap` 1280 minus `rows` 8) is far outside the
+  `seal_lag + 128 + rows` (<= 776) at which a tile is already sealed, so `kv_tail` needs no change and the
+  "write only committed rows" redesign (plus a copy of the accepted rows out of `bkv`) is both unnecessary
+  and unimplementable: `bkv` is per-visit scratch, after a pass only the last layer visit's rows are there
+  (the L-007 wrong-layer trap). (ii) "the bug needs the checkpoint / snapshot restore path" - it needs a
+  crossing round with an accepted row past the boundary, fresh attach included.
+- **Change:** `Engine::spec_rows_cap(pos0)` (with `seal_grid(pos) = max(0, pos - seal_lag) / 128`) gives the
+  positions that share the round anchor's seal tile; `run_cb` refuses a `spec == 2` batch whose run
+  straddles the grid (hard error: a new caller cannot silently reintroduce the drift); serve's round width
+  applies the cap - a boundary-adjacent anchor drafts nothing and falls through to the existing plain tick
+  (which already flushes a pending conv rewind); `spec-check` applies the cap and runs such an anchor as a
+  plain `spec=1` pass after `spec_flush_rewind`. `spec_attach`'s KVarN `ensure!`, serve's two `kvarn_pool()`
+  guards and the now-unused `Engine::kvarn_pool()` are deleted; `/capabilities` `"speculation"` needed no
+  change (`spec_w > 0` is the recipe truth again). Per-round sealing (`spec_after_round -> seal_upto_tagged`)
+  and the bf16 `bkv` cells (L-020a3) are unchanged.
+- **Cost:** only the one round per 128 positions that would cross a boundary is truncated (~3 % of rounds at
+  width 3, ~6 % at width 7): deep131072 stock drafter A3 79 drafted / 35 accepted with the cap vs 79/35
+  uncapped, A4 74/37 vs 79/36; resumed/fresh acceptance ratios 0.87..1.00 (gate floor 0.50).
+- **Gates (RX 6900 XT, `CHERRY_TUNE_DIR=~/.cache/cherry-inkling2`; recipes balanced / `full=kvarn4;swa=q8_0`
+  / `full=kvarn6;swa=q8_0` / mixed `full=kvarn6:kvarn6,q8_0:q8_0,kvarn4:kvarn4,q6_0:q6_0` x 2, `swa=q8_0`;
+  spec gates `CHERRY_RESERVE_MIB=256`, state/park gates 1024):**
+
+  | gate | balanced | kvarn4 | kvarn6 | mixed |
+  | --- | --- | --- | --- | --- |
+  | `spec-mt g2/deep131072 --steps 64 --width 3` | PASS 0 x6 | PASS 0 x6 | PASS 0 x6 | PASS 0 x6 |
+  | same, `--width 1` | PASS 0 x6 | PASS 0 x6 | PASS 0 x6 | - |
+  | same, `--draft dspark-intuit` | PASS 0 x6 | PASS 0 x6 | PASS 0 x6 | PASS 0 x6 |
+  | `spec-mt ref/long --steps 64 --width 3` | PASS 0 x6 | - | PASS 0 x6 | PASS 0 x6 |
+  | `spec-check g2/deep131072 --prompt 508` (kvarn6 `--widths 0,1,2,3,4,7`, rest `0,1,3,7`) | 0.00e0 | 0.00e0 | 0.00e0 | 0.00e0 |
+  | `spec-check ref/long` (same width sets) | 0.00e0 | 0.00e0 | 0.00e0 | 0.00e0 |
+  | `state-check ref/long` | 8/8 bit-identical | 8/8 | 8/8 | 8/8 |
+  | `park-check ref/long --ctx 2048,16384` | 12/12 | 12/12 | 12/12 | 12/12 |
+
+  `selftest` full and `--filter kv` on the final binary: 0 FAIL. VRAM note (pre-existing, unrelated to
+  this change): a KVarN pool page is 3.4 MiB, so on a 16 GiB card the drafter plus the 1024-page pool
+  floor no longer fits next to `CHERRY_RESERVE_MIB=1024` - boot refuses with "not enough VRAM for a useful
+  drafter KV window"; KVarN + `--draft` gates run at 256.
+- **Verdict: ADOPTED (capability).** KVarN recipes now accept `--draft` with bit-lossless speculation
+  (`--sparse` + KVarN stays refused for its own pre-existing reason: the sparse window needs `tail_cap == 0`).
+  Serve configs and the default recipe untouched; no speed change claimed (the cap removes at most a few
+  draft tokens per 128 positions).

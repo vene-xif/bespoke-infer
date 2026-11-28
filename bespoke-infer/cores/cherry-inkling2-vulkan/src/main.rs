@@ -778,13 +778,29 @@ fn main() -> Result<()> {
                 }
                 while emitted.len() < steps {
                     let pos0 = prompt + emitted.len();
-                    let drafts = e.spec_draft_round(pending, pos0, w)?;
+                    // L-020a4b: a KVarN seal-tile boundary inside the round would make the verify rows past it
+                    // read the exact bf16 tail where the plain stream reads the quantized pool: cap the
+                    // round to the positions that share the anchor's seal tile (engine spec_rows_cap).
+                    let wr = w.min(e.spec_rows_cap(pos0) - 1);
+                    if wr == 0 {
+                        // no position left in the tile: commit the anchor as a plain pass (the pending conv
+                        // rewind has to land first, exactly as on a serve tick)
+                        e.spec_flush_rewind()?;
+                        let b = Batch { rows: vec![(0usize, pos0 as u32, pending)], outs: vec![0], img_rows: vec![] };
+                        let cd = e.run_cands_spec(&b, 1)?[0].clone();
+                        e.spec_note_pass(1);
+                        emitted.push((pending, std::mem::take(&mut decide)));
+                        pending = cd[0].0;
+                        decide = cd;
+                        continue;
+                    }
+                    let drafts = e.spec_draft_round(pending, pos0, wr)?;
                     let mut rows = vec![(0usize, pos0 as u32, pending)];
-                    rows.extend((0..w).map(|j| (0usize, (pos0 + 1 + j) as u32, drafts[j])));
-                    let cd = e.run_cands_spec(&Batch { rows, outs: (0..w + 1).collect(), img_rows: vec![] }, 2)?;
+                    rows.extend((0..wr).map(|j| (0usize, (pos0 + 1 + j) as u32, drafts[j])));
+                    let cd = e.run_cands_spec(&Batch { rows, outs: (0..wr + 1).collect(), img_rows: vec![] }, 2)?;
                     let mut acc = 0usize;
                     let mut fin = 0u32;
-                    while acc < w {
+                    while acc < wr {
                         if cd[acc][0].0 == drafts[acc] {
                             acc += 1;
                         } else {
@@ -792,8 +808,8 @@ fn main() -> Result<()> {
                             break;
                         }
                     }
-                    if acc == w {
-                        fin = cd[w][0].0;
+                    if acc == wr {
+                        fin = cd[wr][0].0;
                     }
                     // emitted[i].1 must be the deciding row of token i, exactly like the W=0 base:
                     // token i (position p0+i) is decided by verify row i; the tuple stored at round r
@@ -806,8 +822,8 @@ fn main() -> Result<()> {
                             emitted.push((drafts[j], cd[j].clone()));
                         }
                     }
-                    e.spec_after_round(w + 1, acc)?;
-                    dn += w;
+                    e.spec_after_round(wr + 1, acc)?;
+                    dn += wr;
                     da += acc;
                     hist[acc] += 1;
                     decide = cd[acc].clone();

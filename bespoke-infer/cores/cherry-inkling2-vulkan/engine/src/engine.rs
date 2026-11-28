@@ -2679,6 +2679,26 @@ impl Engine {
     /// Shared part of `run` / `run_cands`: write the tick, record-or-replay, submit, wait.
     fn run_cb(&mut self, batch: &Batch, cands: bool, spec: u8) -> Result<()> {
         let (n, nout) = (batch.rows.len(), batch.outs.len());
+        // L-020a4b: the read-source rule of attn3 / attn2 splits the keys against the *pass-time* seal
+        // frontier (pool below it, exact bf16 tail above), and a verify pass runs with that frontier frozen
+        // at the round start (`seal_upto` cannot seal a tile before its last row commits). A verify run that
+        // straddles a tile of the seal grid therefore checks rows against exact tail keys that the plain
+        // stream reads quantized - losslessness is impossible for such a batch (kernel-kb
+        // spec-kvarn-verify-drift, engine LOG L-020a3). Callers size the batch with `spec_rows_cap`; a batch
+        // that ignores the cap is refused here rather than silently served with drifting logits.
+        if spec == 2 && self.card.kvf.kvarn() {
+            for w in batch.rows.windows(2) {
+                let (g0, g1) = (self.seal_grid(w[0].1), self.seal_grid(w[1].1));
+                ensure!(
+                    w[0].0 != w[1].0 || g0 == g1,
+                    "spec verify batch straddles KVarN seal tile {g0} of slot {} (positions {}, {}): cap the round to {} rows",
+                    w[0].0,
+                    w[0].1,
+                    w[1].1,
+                    self.spec_rows_cap(w[0].1 as usize)
+                );
+            }
+        }
         // a sequence with several rows (below the prefill size): prefill kernels (K::pf).
         // L-006: the verify batch (spec 2) is multi-row but runs the DECODE kernels (1..8 rows, tuned decode
         // shapes; the L-019 race was cross-microbatch interleave on aux1, single-slot here).
@@ -3299,11 +3319,6 @@ impl Engine {
         self.card.draft.is_some()
     }
 
-    /// Whether any KV slot uses a KVarN format (speculation is refused on such pools, L-020a/L-020a3).
-    pub fn kvarn_pool(&self) -> bool {
-        self.card.kvf.kvarn()
-    }
-
     /// L-020a4: can `attn_qsa` decode full-attention slot `slot`'s pool format? Block formats (< 12)
     /// always can (the kernel's tail split is inert for them: `sealed == base` without KVarN). KVarN
     /// (>= 12) needs this stage's gather + bf16 tail fallback: `QSA_KVN`. One predicate for the
@@ -3381,12 +3396,9 @@ impl Engine {
     /// the accepted prefix stays in place (`spec_after_round`).
     /// `tag` (L-014) is the host's sequence id: the drafter's VRAM then holds that sequence's state up to
     /// `dlen` (`drafter_state()`; a `None` tag marks the drafter as owned by no tracked sequence).
-    /// Refused on KVarN pools (L-020a/L-020a3 - see the ensure below).
+    /// KVarN pools are allowed since L-020a4b: the verify batch stays inside one seal tile (`spec_rows_cap`),
+    /// which keeps its read sources equal to the plain stream's.
     pub fn spec_attach(&mut self, res: usize, dlen: usize, w: usize, frow: usize, tag: Option<usize>) -> Result<()> {
-        anyhow::ensure!(
-            !self.card.kvf.kvarn(),
-            "DSpark speculation needs a non-KVarN KV pool (L-020a3: the batch-cell drift is fixed (bf16 bkv) but verify rounds crossing a KVarN seal-tile boundary still break losslessness after KV restore; see kernel-kb spec-kvarn-verify-drift; run without --draft or use the balanced recipe)"
-        );
         self.spec = Some(Spec { res, dlen, w: w.min(crate::dspark::DBLOCK - 1), frow, rewind: false, keep: 0 });
         self.dseq = tag;
         self.ddlen = dlen;
@@ -3444,6 +3456,36 @@ impl Engine {
             self.card.qsa_frontier[res].set(committed as u32);
         }
         Ok(())
+    }
+
+    /// L-020a4b: the largest verify batch a speculative round starting at committed position `pos0` may carry.
+    /// A KVarN slot answers keys below the seal frontier from the quantized pool and the
+    /// `[frontier, base)` window from the exact bf16 tail ring; the frontier a *verify* pass sees is the
+    /// one its round start left behind (`seal_upto` can only seal a tile once the tile's last row commits),
+    /// while the plain stream's row at position `p` runs after `seal_after` has advanced the frontier to
+    /// `floor((p - seal_lag) / 128) * 128`. The two agree exactly while no tile of the seal grid
+    /// (`seal_lag + k * 128`) lies strictly between `pos0` and `p`: one row past that boundary verifies
+    /// against exact tail rows the plain stream reads quantized, and the tiny logit drift flips the stream
+    /// at the next near-tie (kernel-kb `spec-kvarn-verify-drift`: deep131072 `spec-mt` A3, divergence at
+    /// generated position 55, from the round of rows 511..514 over an unsealed tile 384..511). Capping the
+    /// round to its own tile makes the verify pass and the plain stream read the same sources for every
+    /// key, so speculation stays bit-lossless. Non-KVarN pools never seal (their shaders run with
+    /// `sealed == base`, one source per key): uncapped.
+    pub fn spec_rows_cap(&self, pos0: usize) -> usize {
+        if !self.card.kvf.kvarn() {
+            return usize::MAX;
+        }
+        let g = self.seal_grid(pos0 as u32);
+        // the first position whose plain-decode frontier is one tile further than pos0's
+        let top = self.card.kvf.seal_lag as i64 + (g + 1) * 128;
+        (top - pos0 as i64).max(1) as usize
+    }
+
+    /// L-020a4b: which seal tile a *plain* row at position `pos` reads with: `seal_after` leaves the frontier
+    /// at `committed.saturating_sub(seal_lag) / 128 * 128` before the row runs, so the tile index is
+    /// `(pos - seal_lag) / 128`, floored at 0 (the saturating region below `seal_lag + 128`).
+    fn seal_grid(&self, pos: u32) -> i64 {
+        (pos as i64).saturating_sub(self.card.kvf.seal_lag as i64).max(0) / 128
     }
 
     /// Drop a pending conv rewind: the KV rollback / reset that follows restores the conv state itself.

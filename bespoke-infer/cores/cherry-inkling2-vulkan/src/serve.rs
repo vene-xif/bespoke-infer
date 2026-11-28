@@ -230,10 +230,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
         }
     }
     // L-006: the speculative buckets (committed passes with side passes, every draft width, every verify shape)
-    if e.has_draft() && spec_w > 0 && e.kvarn_pool() {
-        eprintln!("[serve] --draft ignored on a KVarN KV pool (engine LOG L-020a: verify-vs-plain drift); serving without speculation");
-    }
-    if e.has_draft() && spec_w > 0 && e.topk && !e.kvarn_pool() {
+    if e.has_draft() && spec_w > 0 && e.topk {
         let w = spec_w.min(7);
         let res = kv.seq(seqs[0]).res.unwrap();
         e.spec_attach(res, 0, w, 0, None)?;
@@ -355,7 +352,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                         }
                         Err(err) => eprintln!("[serve] drafter snapshot restore failed: {err:#}"),
                     }
-                } else if fresh && !e.borrow().kvarn_pool() {
+                } else if fresh {
                     e.borrow_mut().spec_attach(res, 0, o.spec_w, 0, Some(seq))?;
                     active[0].spec = true;
                 }
@@ -375,7 +372,10 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
             if let (Some(anchor), Some(sp)) = (active[0].pending, sp_now) {
                 let pos0 = kv.seq(active[0].seq).tokens.len();
                 let room = active[0].job.max_tokens.saturating_sub(active[0].generated.len());
-                let w = sp.w.min(room.saturating_sub(1));
+                // L-020a4b: the round must not straddle a KVarN seal tile (a verify row past the boundary
+                // reads the exact bf16 tail where the plain stream reads the quantized pool): the cap
+                // shrinks the draft width, and a cap of 1 row falls through to the plain tick below.
+                let w = sp.w.min(room.saturating_sub(1)).min(e.borrow().spec_rows_cap(pos0) - 1);
                 if w >= 1 && pos0 + w + 2 <= e.borrow().draft_ctx() && kv.seq(active[0].seq).res == Some(sp.res) {
                     let s = active[0].seq;
                     // the &e.borrow() temp of an `if let` lives to the end of the block: keep it out of the

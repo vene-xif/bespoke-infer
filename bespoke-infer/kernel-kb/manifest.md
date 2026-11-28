@@ -120,3 +120,9 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 
 - `records/2026-11-28_kvarn-split-bitplanes-axis-hoist_attempt01.md` (new, adopted: N==5/6 two-plane code layout + Q*Ak/Q*Bk/Cv hoists; 131k decode -2.3..-5.2 % on every KVarN arm, KL/SNR bit-identical)
 - `index.md` (+1 line), `deadends.md` (+1 line: fold per-tile subgroup partials only over the waves that stage the tile)
+
+### 2026-11-28 - L-020a4b: speculation unrefused on KVarN pools (seal-tile-capped verify rounds)
+- `records/2026-11-28_spec-kvarn-verify-drift_attempt01.md` (appended RESOLVED section: mechanism, direct observation, discriminator table, two falsified models, cost, gate table; status line + title updated)
+- `index.md` (that record's line: open -> resolved, resolution summary)
+- `deadends.md` (+2 lines: the `kv_tail` ghost-ring separation design ruled out by ring-window arithmetic; the L-020a3 "sealable tile" cap formulation)
+- code trail (not KB files): `cores/cherry-inkling2-vulkan/engine/src/engine.rs` (`Engine::spec_rows_cap` + `seal_grid`, `run_cb` refuses a straddling spec=2 batch, `spec_attach`'s KVarN `ensure!` and `kvarn_pool()` deleted), `cores/cherry-inkling2-vulkan/src/serve.rs` + `src/main.rs` (round width uses the cap), `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-020a4b entry)
