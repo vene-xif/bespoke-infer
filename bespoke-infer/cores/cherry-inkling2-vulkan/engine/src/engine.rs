@@ -1028,7 +1028,14 @@ impl Card {
         }
         let ours = w.arena.allocated + scratch.allocated + bar.allocated + draft.as_ref().map_or(0, |d| d.warena.allocated) + qsa.as_ref().map_or(0, |q| q.warena.allocated);
         let fit = total.saturating_sub(non_engine + ours) / page_bytes;
-        let npages = pool_pages.unwrap_or(fit).min(fit).min(0xFFFF_0000 / page_bytes);
+        let ram_kv = std::env::var("CHERRY_RAM_KV").is_ok_and(|v| v != "0");
+        let npages = if ram_kv {
+            // --ram-kv pins the pool in host RAM: do not size from VRAM fit (which may be < 1024 even
+            // with >3 GiB free). Host RAM is plentiful; keep at least 1024 pages (1280 for headroom).
+            pool_pages.unwrap_or(fit.max(1280)).max(1280).min(0xFFFF_0000 / page_bytes)
+        } else {
+            pool_pages.unwrap_or(fit).min(fit).min(0xFFFF_0000 / page_bytes)
+        };
         ensure!(npages >= 4, "no VRAM left for the KV pool ({} MiB ours, {} MiB kept, {} MiB total)", ours >> 20, non_engine >> 20, total >> 20);
         if draft.is_some() {
             // the drafter needs the full pool floor: 1024 pages cover the 256k-context checkpoints
@@ -1038,7 +1045,6 @@ impl Card {
         // same page count, pinned host arena instead of VRAM, so every kernel reads the pool through
         // its plain device address and the VRAM the pool would occupy stays free. QSA-gated: only
         // masked (QSA) passes may read a host pool (segment_cb refuses the dense ones).
-        let ram_kv = std::env::var("CHERRY_RAM_KV").is_ok_and(|v| v != "0");
         ensure!(!ram_kv || qsa_spec.is_some(), "CHERRY_RAM_KV needs --qsa <indexer>: only QSA-masked passes may read a host pool");
         // L-020a4: a host-resident KVarN pool is only safe while the QSA arming gate and the
         // attn_qsa decode agree (both under QSA_KVN); if the gather path is not compiled in, the
@@ -2005,7 +2011,7 @@ impl Engine {
                 let push = Push::new().p(qi).p(qs.kc.addr).p(qs.w.addr).p(sco).p(k.tick).u(qs.nblk).u(qs.cfg.sink).u(qs.cfg.local).u(ncap);
                 rec.dispatch(g, &ps, &push, (qs.nblk.div_ceil(256), k.n as u32, 1));
                 let pl = g.pipe("qsa_sel", &[i as u32])?;
-                let push = Push::new().p(sco).p(qs.sel.addr).p(k.tick).u(qs.nblk).u(qs.cfg.kblk).u(i as u32).u(ncap);
+                let push = Push::new().p(sco).p(qs.sel.addr).p(qs.ubit.addr).p(k.tick).u(qs.nblk).u(qs.cfg.kblk).u(i as u32).u(ncap);
                 rec.dispatch(g, &pl, &push, (k.n as u32, 1, 1));
                 // attn_qsa's key list is 4 x n_sel block slots + the exact window [max(kme, 4 nblk_g), pos]:
                 // <= 4K + 1056 keys worst case (the 1056 term covers cache-clamped bench depths, see the

@@ -18,6 +18,7 @@ layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t score;
     uint64_t sel;
+    uint64_t ubit;
     uint64_t tick;
     uint nblk;
     uint k;
@@ -46,6 +47,7 @@ void main() {
     const uint64_t selb = p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(K) * 4ul;
     if (nblk_g <= K) {
         for (uint k = t; k < K; k += 256u) I32(selb).v[k] = k < nblk_g ? int(k) : -1;
+        for (uint k = t; k < K; k += 256u) { const int b = I32(selb).v[k]; if (b >= 0) atomicOr(U32(p.ubit + uint64_t(r) * (p.nblk >> 5) * 4ul + uint(uint(b) >> 5) * 4ul).v[0], 1u << (uint(b) & 31u)); }
         return;
     }
     const uint64_t scb = p.score + uint64_t(r) * uint64_t(p.nblk) * 4ul;
@@ -116,27 +118,30 @@ void main() {
     }
     barrier();
     const uint thresh = s_thresh;
-    for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
-        vec4 v = vec4(0.0);
-        uint b = 4u * b4;
-        bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
-        if (bw) v = V4(scb).v[b4];
-        else {
-            if (bx) v.x = F32(scb).v[b];
-            if (by) v.y = F32(scb).v[b + 1u];
-            if (bz) v.z = F32(scb).v[b + 2u];
+    if (t == 0u) {
+        uint cnt = 0u;
+        for (uint b = 0u; b < nblk_g; ++b) {
+            float sc = F32(scb).v[b];
+            uint key = key16(sc);
+            if (key > thresh) {
+                if (cnt < K) { I32(selb).v[cnt] = int(b); ++cnt; }
+            }
         }
+        s_pre = cnt;
+        for (uint b = 0u; b < nblk_g; ++b) {
+            float sc = F32(scb).v[b];
+            uint key = key16(sc);
+            if (key == thresh) {
+                if (s_pre < K) { I32(selb).v[s_pre] = int(b); ++s_pre; }
+            }
+        }
+        for (uint k = s_pre; k < K; ++k) I32(selb).v[k] = -1;
     }
-    for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
-        vec4 v = vec4(0.0);
-        uint b = 4u * b4;
-        bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
-        if (bw) v = V4(scb).v[b4];
-        else {
-            if (bx) v.x = F32(scb).v[b];
-            if (by) v.y = F32(scb).v[b + 1u];
-            if (bz) v.z = F32(scb).v[b + 2u];
-        }
+    barrier();
+    // bitmap write (sparse)
+    for (uint k = t; k < K; k += 256u) {
+        const int b = I32(selb).v[k];
+        if (b >= 0) atomicOr(U32(p.ubit + uint64_t(r) * (p.nblk >> 5) * 4ul + uint(uint(b) >> 5) * 4ul).v[0], 1u << (uint(b) & 31u));
     }
     barrier();
     // L-021c: fewer than K blocks can clear both emission passes (e.g. all scores are 0); never
