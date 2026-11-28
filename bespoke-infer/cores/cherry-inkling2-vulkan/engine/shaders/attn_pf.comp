@@ -4,13 +4,14 @@
 // threads). Keys are dequantized KB at a time (K and V, scales applied) into shared memory, once per tile instead of
 // once per row (KB keys per step), and every query runs an online softmax over the keys its row may see (lo..pos, sliding window
 // included). Rows of different sequences in one tile are handled in turn (one segment of same-sequence rows at a
-// time). Output: attn2's partial format; the whole range goes to chunk 0, chunks 1.. of the row are written empty.
-// KVarN slots (L-020a) instead run SPLIT over the key range: the engine dispatches grid.z = nch workgroups,
-// z owns the key window [klo + z*ck, klo + (z+1)*ck) of the tick's (ck, nch) chunking and writes ONLY partial
-// chunk z of its rows (a real partial, or the empty m = -1e30 / l = 0 / acc = 0 partial when the window misses
-// the row's range). This bounds one kernel's key scan - the unsplit 131k / chunk-512 attn_pf exceeded the
-// amdgpu compute TDR even with LDS-staged axes - and the split partials fold in attn_merge exactly like the
-// chunked attn3 decode. Block formats dispatch grid.z = 1 and keep the single-chunk path byte-identical.
+// time). Output: attn2's partial format; full-attention visits past 48k keys (and all KVarN visits, L-020a)
+// run SPLIT over the key range: the engine dispatches grid.z = nch workgroups, z owns the key window
+// [klo + z*ck, klo + (z+1)*ck) of the tick's (ck, nch) chunking and writes ONLY partial chunk z of its
+// rows (a real partial, or the empty m = -1e30 / l = 0 / acc = 0 partial when the window misses the row's
+// range). This bounds one kernel's key scan: an unsplit 131k scan exceeded the amdgpu compute TDR for
+// block-32 as well as KVarN. Below 48k and on sliding-window visits the old unsplit path stays
+// byte-identical: SWA rows have different `lo` values, so a segment-klo z-window would not line up
+// with attn_merge's per-row chunk slots.
 #include "kv.glsl"
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require   // L-020a5: packed-f16 K / V staging
 layout(local_size_x = 256) in;
@@ -63,8 +64,6 @@ void main() {
     if (r_lo >= n) return;
     uint r_hi = min(n, r_lo + RT);
     uint ck = U32(p.tick).v[4u + 2u * p.which], nch = U32(p.tick).v[5u + 2u * p.which];
-    // KVarN split (L-020a): z = this dispatch's chunk index; the key scan is bounded to ck keys
-    bool ksplit = kvn_fmt(KQ);
     uint z = gl_WorkGroupID.z;
     uint t = gl_LocalInvocationID.x;
     uint qi = t >> 2, sl = t & 3u;              // query index (row i = qi / 3, head j = qi % 3), dim slice
@@ -91,6 +90,9 @@ void main() {
         uint pos_first = row_pos(p.tick, start), pos_last = row_pos(p.tick, send - 1u);
         uint klo = (p.window != 0u && pos_first + 1u > p.window) ? pos_first + 1u - p.window : 0u;
         uint khi = pos_last + 1u;
+        // L-022: KVarN keeps L-020a's split; block-32 full-attention visits switch past 48k keys,
+        // where an unsplit scan crosses the compute-ring timeout. SWA visits stay unsplit.
+        bool ksplit = kvn_fmt(KQ) || (p.window == 0u && khi > 49152u);
         uint pos = live ? row_pos(p.tick, r) : 0u;
         uint lo = (p.window != 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
         vec4 qv[8];
@@ -107,7 +109,7 @@ void main() {
         float snk = live ? F32(p.sink).v[r * 24u + g * 3u + hj] : 0.0;
         Cache cc = Cache(p.base, p.page_bytes, p.slot_off, p.kind, p.slot, p.nsw, p.ring);
         uint staged = 0xFFFFFFFFu; // tile index (kb >> 7) of the last KVarN axis staging (per segment)
-        // L-020a split: this dispatch's key window = chunk z (identity when not split)
+        // L-022: this dispatch's key window = chunk z (identity when not split)
         uint kb_lo = ksplit ? min(khi, klo + z * ck) : klo;
         uint kb_hi = ksplit ? min(khi, klo + (z + 1u) * ck) : khi;
         for (uint kb = kb_lo; kb < kb_hi; kb += KB) {
@@ -116,7 +118,7 @@ void main() {
             // kb (h = 0) / of key kb + KB - 1 (h = 1). Restaged when the window enters a new tile on either
             // end; the consumer picks the slot by the key's tile, so a block straddling a tile boundary
             // needs both. tk >= sealed skips: no pool key of this block lives in that tile.
-            if (ksplit && (staged != kb >> 7u || (kb + KB - 1u) >> 7u != staged)) {
+            if ((kvn_fmt(KQ) || kvn_fmt(VQ)) && (staged != kb >> 7u || (kb + KB - 1u) >> 7u != staged)) {
                 uint h = t >> 7u, c = t & 127u;
                 uint tk = (h == 0u ? kb >> 7u : (kb + KB - 1u) >> 7u) * 128u;
                 if (tk < sealed) {
@@ -235,7 +237,7 @@ void main() {
             uint nk = pos + 1u - lo;
             uint64_t b0 = (uint64_t(r) * 8u + g) * nch;
             // split: each dispatch writes its own chunk slot z (m = -1e30 / l = 0 / acc = 0 when its
-            // window covered no key of the row); single-dispatch: chunk 0 plus the empty chunks 1..
+            // window covered no key of the row); unsplit: chunk 0 plus empty chunks 1..
             F32 dst = F32(p.part + (b0 + (ksplit ? z : 0u)) * 392u * 4u);
             if (sl == 0u) { dst.v[hj] = m; dst.v[3u + hj] = l; }
             for (uint e = 0u; e < 8u; ++e) {

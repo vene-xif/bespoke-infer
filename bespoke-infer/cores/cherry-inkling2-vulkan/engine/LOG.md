@@ -2016,3 +2016,44 @@ unset, matching the recorded gate.
   every tested depth and the live long-generation path is coherent to EOS. Kernel-kb:
   `records/2026-11-28_qsa-depth-tail-exp-nan-fix_attempt01.md`. The nonzero spec |dlogit|
   deviation is documented above as pre-existing tie-order nondeterminism, not masked here.
+
+## L-022 · live 56k–131k HTTP prefill TDR: depth-aware serve cap + `attn_pf` key split for block-32 (Stage 22)
+
+2026-11-28. Service stopped for all offline work; deployed with `deploy/install.sh` and restarted with
+`inkling2_bespoke start`. Never touched `/mnt/dura/inkling/lkg-L013/` or tag `lkg-L013`.
+
+### Root cause and change
+
+- `src/serve.rs` set `pf_cap = NMAX` (1024) whenever nobody was decoding. With p0's block-32 recipe an
+  `attn_pf` dispatch over 48k–56k keys crossed the 10 s `amdgpu` compute-ring timeout; `forward --chunk 512`
+  was clean through 131k. Now `pf_cap` drops to 512 once the **absolute KV frontier** (reused prefix included,
+  not just this turn's `fed`) passes 32768; <= 32k keeps 1024 rows, `PF_CHUNKS` and the decode-time cap unchanged.
+- `engine.rs` dispatched `attn_pf` with `grid.z = nch` only for `kvn_fmt(KQ)`, so p0's q6/q5/q4 slots ran one
+  workgroup over the whole context. Now full-attention visits use `attn_chunk(...).1` when KVarN or when
+  `maxkeys > 49152`, and the replay-cache key buckets `gz` for **all** formats. Sliding-window visits keep
+  `grid.z = 1`; the KVarN tile-axis LDS staging stays `kvn_fmt`-only.
+- `PART_BYTES` bound: `nch_max = 64 MiB / (n*8*392*4)` gives <= 5 chunks at n=1024 and <= 10 at n=512;
+  512-row worst case writes 512*8*10*392*4 = 64,225,280 B < 64 MiB.
+
+**Deviation from the blueprint (measured, not speculative):** the split is *not* unconditional. Splitting a
+sliding-window visit is wrong: each row's `lo` differs across a 512-row batch while the z-window starts at the
+segment's `klo`, so slot z no longer matches `attn_merge`'s per-row chunk z (L-020a's exactness condition is
+`window = 0`). Splitting shallow full-attention visits changed 2k-token logits by up to 2.5 while the 32k gate
+needs bit identity. Gating at 48k (the measured onset of the TDR) keeps <= 32k byte-identical and still bounds
+the deep scan. Kernel-kb: `records/2026-11-28_attn-pf-block32-deep-key-split_attempt01.md`.
+
+### Verification
+
+| Gate | Result |
+| --- | --- |
+| `cargo build --release -p cherry-inkling2-vulkan -p bespoke-shell` | clean |
+| `selftest --filter kv` (new binary, p0) | exit 0, **0 FAIL**, `attn_pf` KVarN fmt 12/14/15/16/18 0 mismatches |
+| full `selftest` | **0 FAIL** lines (all kernel cases ok); exit 1 only at its final extra engine boot: the same process still holds ~4.3 GiB of earlier fixtures, so `no VRAM left for the KV pool` (unrelated to L-022) |
+| `forward deep32768.tokens --chunk 512 --last-only` BEFORE / AFTER | 54.28 s / **54.11 s** engine wall; 58.60 / 58.54 s total; **max \|dlogit\| = 0.0, bit-identical** (200,058 floats) |
+| live single-shot HTTP, 31,707-token prompt, `max_tokens=32` | **HTTP 200**, engine `prompt_ms` 43,003 ms = **737.3 tok/s**, wall 43.8 s, `finish_reason: length` |
+| live single-shot HTTP, **106,861-token** prompt, `max_tokens=32` | **HTTP 200**, engine `prompt_ms` 164,876 ms = **648.1 tok/s**, wall 165.5 s; reasoning names `VIOLET-ORCHID-7712` from the prompt (coherent) |
+| `journalctl -b -k --since 2026-11-28T18:15:00Z` after all gates | **0** `amdgpu ... timeout` / ring resets; core log 0 device-loss lines |
+| `tools/e2e_stress.py --only 11` | **10 PASS / 0 FAIL** in 28 s (`draft_n=54`, fork 3 / detach 6, 0 hard errors) |
+
+- **Verdict: ADOPT**: the live 100k+ prefill that previously died at ~95–103 s now returns HTTP 200 in
+  ~165 s with no device loss, while the 32k path stays exactly as fast and bit-identical.

@@ -139,6 +139,10 @@ pub const MAXPAGES: usize = 2048;
 /// one microbatch in flight: a single GPU has no second device to ping-pong against
 pub const NMB: usize = 1;
 const PART_BYTES: usize = 64 << 20;
+/// L-022: below 48k keys the unsplit block-format scan is safe and numerically identical to L-021;
+/// past it the 10 s compute-ring timeout starts (measured at ~56k with 1024-row chunks), so the
+/// full-attention key range switches to the (ck, nch) grid.z split.
+const ATTN_PF_SPLIT_FROM: usize = 49152;
 /// L-020a4 capability: `attn_qsa` decodes KVarN pool tiles (with the bf16 tail fallback for
 /// [sealed, base)). A partial backport without the shader path must flip this to false - the boot
 /// guard then refuses `CHERRY_RAM_KV` + KVarN instead of letting `segment_cb`'s dense-refusal be
@@ -2063,13 +2067,14 @@ impl Engine {
                 .u(if ts == usize::MAX { 0 } else { ts as u32 })
                 .u((c.kvf.ntslots() * 2 * c.tail_cap * 2048) as u32)
                 .f(1.0 / (hp.hd as f32).sqrt());
-            // L-020a: KVarN visits split the key range over the tick's (ck, nch) chunk space (grid.z = nch,
-            // each dispatch scans its ck keys and writes its chunk slot - the kernel knows by the spec
-            // constant). One unsplit attn_pf over the full 131k key range exceeded the amdgpu compute TDR
-            // even with LDS-staged tile axes; bounded chunks run like the chunked attn3 decode, and
-            // attn_merge folds the partials the same way. Block formats keep grid.z = 1 unchanged.
-            let gz = if sp[0] >= 12 {
-                attn_chunk(k.n, if which == 0 { k.maxkeys.0 as usize } else { k.maxkeys.1 as usize }, if which == 0 { ckf_min() } else { 256 }).1 as u32
+            // L-022: split the full-attention key range for ALL formats past the TDR threshold
+            // (KVarN keeps its unconditional L-020a split). attn_chunk bounds one dispatch to ck
+            // keys and caps nch by PART_BYTES (n=1024 -> <= 5, n=512 -> <= 10 chunks); attn_merge
+            // folds the partials. SWA visits (which = 1) stay unsplit: each row's lo differs across
+            // a prefill batch, so a z-window keyed off the segment's klo would not line up with
+            // merge's per-row chunk slots (L-020a's exactness condition is window = 0).
+            let gz = if which == 0 && (sp[0] >= 12 || k.maxkeys.0 as usize > ATTN_PF_SPLIT_FROM) {
+                attn_chunk(k.n, k.maxkeys.0 as usize, ckf_min()).1 as u32
             } else {
                 1
             };
@@ -2423,10 +2428,10 @@ impl Engine {
         }
         let nb = n.next_power_of_two().min(NMAX);
         let ob = if nout == 0 { 0 } else { nout.next_power_of_two().min(NOUT) };
-        // L-020a: the KVarN attn_pf split bakes its grid.z (= the full-attention chunk count) into the
-        // recording, so the bucket of that count joins the replay key (attn3 reads its split from the
-        // tick's indirect args and needs no such bucketing)
-        let pfz = if c.kvf.kvarn() { attn_chunk(nb, maxkeys.0 as usize, ckf_min()).1 } else { 0usize };
+        // L-022: attn_pf's grid.z (= the full-attention chunk count) is baked into every recorded
+        // command buffer now, for all KV formats, so its bucket joins the replay key unconditionally
+        // (attn3 reads its split from tick indirect args and needs no such bucketing).
+        let pfz = attn_chunk(nb, maxkeys.0 as usize, ckf_min()).1;
         let key = (m, nb, ob, multi, cands, spec, shallow, sparse, qsa, qsa_chain, pfz);
         if let Some(r) = c.cache.borrow().get(&key) {
             return Ok(r.cb);

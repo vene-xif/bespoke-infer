@@ -36,8 +36,12 @@ struct Active {
     embs: Vec<Arc<Vec<f32>>>,
 }
 
-/// chunks of one prompt per run_many call when nobody is decoding
-const PF_CHUNKS: usize = 4;
+/// L-022: a 1024-row `attn_pf` chunk crosses the 10 s compute-ring timeout between 48k and 56k keys;
+/// keep it below 32768 (32k prefill stays ~44 s) and use 512 rows past it (clean through 131k).
+const DEEP_PF_FROM: usize = 32768;
+const DEEP_PF_CHUNK: usize = 512;
+ /// chunks of one prompt per run_many call when nobody is decoding
+ const PF_CHUNKS: usize = 4;
 
 pub struct Opts {
     pub nres: usize,
@@ -460,12 +464,16 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                 continue;
             }
             let mut pos = a.fed;
+            // L-022: the frontier is the absolute KV position (a reused prefix can be deep even when
+            // this turn's `fed` is small); cap from there, per chunk of this sequence.
+            let frontier = kv.seq(a.seq).tokens.len() + (pos - a.fed);
+            let cap = if frontier > DEEP_PF_FROM { DEEP_PF_CHUNK.min(pf_cap) } else { pf_cap };
             let end = a.job.prompt.len();
             for _ in 0..max_chunks {
                 if pos >= end || budget == 0 {
                     break;
                 }
-                let mut n = (end - pos).min(pf_cap).min(budget).min(NMAX);
+                let mut n = (end - pos).min(cap).min(budget).min(NMAX);
                 // end chunks at checkpoint positions (turn starts) so the state there can be saved
                 let mut at_ck = false;
                 for c in [a.job.prev_turn_start, a.job.turn_start].into_iter().flatten() {
