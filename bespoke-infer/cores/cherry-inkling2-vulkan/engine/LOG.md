@@ -1673,3 +1673,109 @@
   131k target, the FP16 arm fails the attn_pf fixture band, and the `v_pk_fma_f16` fallback has no signal
   it would emit either (zero packed instrs in every dump). The code stays behind the toggles
   (`CHERRY_GEMM2_F16` / `CHERRY_ATTN_PF_F16`, default off) as a probed dead-end; no shipped bundle changes.
+
+## L-020b · full upgraded Block-32 + KVarN AutoQuant sweep (Stage 20b) - new named `compact` (q4_0 loud + KVarN4 quiet); `balanced`/`near-lossless` kept
+
+- **Date:** 2026-11-28
+- **Change (tooling):** the L-008 harness upgraded for the L-020a reality:
+  - `tools/kv_autoquant.py`: tail-aware scoring (`kl + 0.15*kl_p99` fields in every record),
+    `usable_pages()` VRAM model (reserve - fixed - SWA ring - KVarN tail ring, L-020a2-calibrated),
+    KVarN pool-only spec validation, `CHERRY_KV_SEAL_LAG`/`--reserve-mib` pinning (default 1024).
+  - `tools/kv_knapsack.py`: tail objective, *real usable pages* as the knapsack weight (rings and
+    the KVarN `kv_tail` are fixed VRAM overhead, not free), block-only and mixed (block+KVarN) DP
+    solved separately and merged into a true 3D Pareto frontier `(objective, pages, measured 131k
+    ms/step)`, `--neighbors` greedy ladder polish, `--summary` per-domain guardrail table.
+  - `tools/l020b_sweep.py` (new): resumable 4-phase orchestrator (uniform -> sens2 -> solve ->
+    finalists), one JSONL record file, alias records for KVarN's paired K/V axes, per-recipe
+    bench depth (a recipe whose VRAM pool cannot host 131k is benched at 32k only), seal_lag 256.
+  - `tools/test_kv_autoquant.py`: 23 unit tests (spec parsing, VRAM model, tail objective,
+    guardrails, DP, neighbors, driver job/alias/shortlist logic) - all pass.
+- **Protocol:** uniform screen (9 formats x {q8_0, bf16} rings, run+bench), 96 full-slot + 3 SWA
+  one-slot sensitivity axes (auto per-slot rotation - never a global `CHERRY_KV_ROT` override),
+  alpha-calibrated tail-knapsack solve (`budget-pages 1300`, `lam 0.15`), 3D Pareto, finalists
+  re-scored on device + 31-neighbor greedy polish round on the near-lossless and balanced anchors.
+  Calibration corpus `ref/short.tokens` vs the kept L-008 reference; held-out `g2/deep32768`
+  (32800 tok, chunk 512 stride 8 -> 4100 pos) vs a **fresh same-engine pure-bf16 reference**
+  (`CHERRY_KV=full=bf16;swa=bf16`, 57 s, deleted with the dumps after scoring).
+  Records: `tools/autoquant_l020b.jsonl` (the L-008 `autoquant_results.json` stays untouched).
+- **Calibration caveats (measured, recorded):**
+  1. The kept short reference carries q8_0 SWA rings, so every short record includes a common-mode
+     ring term; the bf16-vs-q8_0 ring choice is not decidable on short (it is on deep vs the fresh
+     pure-bf16 ref - see the SWA result below).
+  2. `seal_lag=256` + tail ring 1040 keep a KVarN pool **exact** for all 181 short positions: every
+     KVarN uniform/sensitivity short record is bit-identical to the bf16 card at that position
+     (`u.kvarn*.r0` == `u.bf16.r0` to the byte). KVarN quality is therefore measurable on deep only;
+     the solver prices KVarN axes from noise, so every KVarN candidate was deep-verified on device.
+  3. A pure-bf16 pool cannot host depth 131072 on the 16 GiB card (459 pool pages < 513 needed):
+     its bench is 32k-only and the Pareto speed coordinate falls back to `speed_estimate()`.
+- **Uniform baseline (short 181 pos ch64, RESERVE 1024; short tail = mean + 0.15*p99 vs the kept
+  ref, see caveat 1; bench = bench-depth medians of 12):**
+
+  | card | swa | short tail | kl_max | top1 | ms 32k | ms 131k | boot pages |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | bf16 | q8_0 | 0.00868 | 0.0511 | 0.9834 | 15.7 | - (pool 469) | 469 |
+  | bf16 | bf16 | 0.01515 | 0.1126 | 0.9945 | 15.5 | - (pool 451) | 451 |
+  | q8_0 | q8_0 | 0.00861 | 0.0556 | 0.9890 | 14.8 | 19.8 | 835 |
+  | kvarn8 | q8_0 | (bf16-identical) | - | - | 15.1 | 19.6 | 865 |
+  | q6_0 | q8_0 | 0.00960 | 0.0648 | 0.9834 | 14.4 | 18.4 | 1073 |
+  | kvarn6 | q8_0 | (bf16-identical) | - | - | 14.6 | 18.2 | 1131 |
+  | q5_0 | q8_0 | 0.01503 | 0.0988 | 0.9779 | 14.4 | 17.7 | 1252 |
+  | kvarn5 | q8_0 | (bf16-identical) | - | - | 14.5 | 17.8 | 1337 |
+  | q4_0 | q8_0 | 0.01676 | 0.1611 | 0.9890 | 14.2 | 17.1 | 1503 |
+  | kvarn4 | q8_0 | (bf16-identical) | - | - | 14.4 | 17.3 | 1634 |
+
+  bf16-SWA columns ran but measure caveat-1 noise; the deep SWA result: the q8_0 rings carry
+  **0.00501** of the tail at deep32768 (bf16-pool finalist `f0`), i.e. ~80 % of the `balanced`
+  tail - the rings, not the pool, are the deep error budget at q6_0-class pools.
+- **Finalists + polish (deep32768 4100 pos vs the fresh pure-bf16 ref; tail = kl + 0.15*p99;
+  bench RESERVE 1024; ram = bench-ram 131072 `--qsa v3t --ram-kv`):**
+
+  | id | recipe | deep tail | kl_max | top1 | ms 131k | pages | ram 131k |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | f0 | bf16 pool, q8_0 rings | 0.005008 | 0.1257 | 0.9917 | - (pool too small) | 469 | - |
+  | f2 | slot0 K = q6_0 | 0.004569 | 0.0771 | 0.9885 | - | 486 | - |
+  | f5 | near-lossless (L-008) | 0.005153 | 0.2120 | 0.9895 | 19.5 | 939 | 18.26 |
+  | f4 | balanced (L-008) | 0.006278 | 0.2272 | 0.9883 | 17.8 | 1227 | 17.53 |
+  | p0 | balanced + **bf16 rings** | 0.005179 | 0.3789 | 0.9905 | 17.8 | 1179 | 17.49 |
+  | p1 | balanced shape, **KVarN4 quiet slots**, q8_0 rings | 0.006455 | 0.3395 | 0.9905 | 17.6 | 1363 | 17.00 |
+  | p2 | p1 + bf16 rings | 0.005771 | **1.6519** | 0.9885 | 17.6 | 1310 | - |
+  | f7 | kvarn5 uniform | 0.006338 | 0.1649 | 0.9863 | 18.0 | 1337 | 16.89 |
+  | f8 | kvarn4 uniform | 0.006731 | **0.6177** | 0.9890 | 17.3 | 1634 | 16.56 |
+  | f6 | compact (L-008) | 0.011960 | 0.3078 | 0.9807 | 17.2 | 1528 | 16.89 |
+  | p3 | **q4_0 slots 0-2, KVarN4 slots 3-7, q5_0 rings** | 0.010988 | 0.2702 | 0.9837 | 17.3 | 1608 | 16.76 |
+
+  (f1/f3 = single-side bf16 demotions, deep tails 0.005027/0.005197 at 482/488 pages - the
+  near-lossless DP end; `pages` = measured boot pool pages.)
+- **Read of the sweep:**
+  - **Rings > pool:** swapping `balanced`'s q8_0 rings for bf16 (p0) cuts the deep tail 17.5 %
+    at equal speed but costs 3.9 % pages - it does not dominate, so `balanced` stands (keep p0 in
+    the ledger as the KL-first ring lever: `...;swa=bf16:bf16`).
+  - **KVarN at depth (the L-008 rejection, re-measured post-seal_lag):** KVarN5 uniform is
+    `balanced`-class quality with 9 % more pages but no speed win; KVarN4 demoted into the five
+    quiet slots pays +11 % pages and -3 % host-pool ms/step for **+2.8 % tail** (tile pricing at
+    depth persists past the exact tail ring) - neither dominates `balanced`; KVarN4 uniform fails
+    the kl_max guardrail (0.618). The one KVarN promotion that holds: **q4_0 stays on the three
+    sensitive prelude slots, KVarN4 takes the five quiet ones** - the tail ring removes exactly the
+    recent-token error the quiet slots were paying for (p3 vs f6: tail -8.1 %, pages +5.2 %,
+    kl_max -12 %, speed within noise).
+  - Mixed `p2` (KVarN4 quiet + bf16 rings) fails guardrails on a single deep position
+    (kl_max 1.65) - the two levers' tails compose badly; rejected.
+- **Named-recipe gate (3D Pareto, deep tail + pages + 131k VRAM/host speed):**
+  `near-lossless` kept (no candidate beats 0.005153 with >= 939 pages), `balanced` kept (see above),
+  **`compact` -> `full=q4_0:q4_0 x3,kvarn4:kvarn4 x5;swa=q5_0:q5_0`** (11,008 B/tok paged,
+  tail ring 1040): strictly improves L-008 compact on deep tail (0.010988 < 0.011960), usable
+  pages (1608 > 1528 boot / 1479 ram-kv), kl_max and top-1 (0.9837 > 0.9807), speed equal
+  (17.3 vs 17.2 VRAM, 16.76 vs 16.89 host pool).
+- **Gates (RX 6900 XT, `CHERRY_KV=compact` on the rebuilt binary, `CHERRY_TUNE_DIR=~/.cache/cherry-inkling2`):**
+  - `selftest` full (0 FAIL, vision 6/6) and `selftest --filter kv` (0 FAIL).
+  - `spec-check ref/long` widths 0,1,2,3,4,7: **0 mismatches, max |dlogit| 0.00e0** everywhere.
+  - `spec-mt g2/deep131072 --steps 64 --width 3 --draft dspark-intuit`, RESERVE 256 (KVarN pool +
+    drafter window; L-020a4b VRAM note): **0 mismatches, 6/6 PASS** (bit-identical multi-turn
+    streams; hot/snapshot resumes worst ratio 0.93, every turn speculated).
+  - `state-check ref/long` (RESERVE 1024): **8/8 bit-identical**.
+  - `park-check ref/long --ctx 2048,16384` (RESERVE 1024): **12/12 bit-identical**.
+- **Verdict:** `compact` **REGENERATED** (strict Pareto win on the deep oracle); `balanced`
+  (serve default) and `near-lossless` **unchanged**; the sweep's bf16-ring and KVarN-uniform
+  levers land in the ledger, not the defaults. KVarN is now a first-class citizen of the compact
+  tier: it pays where the block ladder's floor (q4_0) sat - in the quiet slots, whose exact tail
+  ring turns 4-bit noise on recent tokens into zero.

@@ -160,10 +160,12 @@ pub const CONV_C: usize = 6656;
 /// near-lossless  q8_0 K / q6_0 V everywhere, q8_0 SWA rings - q8_0 quality at -12 % bytes;
 /// balanced       q6_0 K/V on the two sensitive prelude slots' chain + SWA q8_0, nibbles where
 ///                the sweep says free - beats k6v6 on KL (-14 % bytes);
-/// compact        q4_0 everywhere, q5_0 rings - half the bytes of k6v6 at ~2x its KL, top-1 >= 95 %.
+/// compact        q4_0 on the three sensitive prelude slots, KVarN4 on the quiet five (their recent
+///                tokens stay exact in the tail ring), q5_0 rings - L-020b: beats the L-008
+///                all-q4_0 compact on deep KL (-8 %), pages (+5 %) and kl_max, speed equal.
 const NEAR_LOSSLESS: &str = "full=q8_0:q6_0,q8_0:q6_0,q8_0:q6_0,q8_0:q6_0,q8_0:q6_0,q8_0:q6_0,q8_0:q6_0,q8_0:q6_0;swa=q8_0:q8_0";
 const BALANCED: &str = "full=q6_0:q6_0,q6_0:q6_0,q6_0:q6_0,q5_0:q4_0,q5_0:q5_0,q5_0:q4_0,q5_0:q4_0,q4_1:q4_0;swa=q8_0:q8_0";
-const COMPACT: &str = "full=q4_0:q4_0,q4_0:q4_0,q4_0:q4_0,q4_0:q4_0,q4_0:q4_0,q4_0:q4_0,q4_0:q4_0,q4_0:q4_0;swa=q5_0:q5_0";
+const COMPACT: &str = "full=q4_0:q4_0,q4_0:q4_0,q4_0:q4_0,kvarn4:kvarn4,kvarn4:kvarn4,kvarn4:kvarn4,kvarn4:kvarn4,kvarn4:kvarn4;swa=q5_0:q5_0";
 
 /// From CHERRY_KV (AUX_KV as fallback): "k6v6" style shorthands, "@file.json", or
 /// "full=k4_0:q8_0,kvarn4:q8_0,...;swa=q8_0:q8_0;tail=256". Unset = `balanced` (L-019b).
