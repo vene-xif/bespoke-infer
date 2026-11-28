@@ -58,6 +58,12 @@ fn f16_supported() -> bool {
 pub fn gemm2_f16() -> u32 {
     (f16_supported() && std::env::var("CHERRY_GEMM2_F16").is_ok_and(|v| v == "1")) as u32
 }
+fn gemm2_swizzle(moe: bool) -> u32 {
+    if moe { return 1; }
+    std::env::var("CHERRY_GEMM2_SWIZZLE").ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&s| s == 1 || s == 4 || s == 8).unwrap_or(1)
+}
 
 /// L-020a5: packed-f16 attn_pf K/V staging + f32-accumulator dots; independent of `gemm2_f16` for
 /// A/B isolation; rejected with it (same ISA gate), default OFF, `CHERRY_ATTN_PF_F16=1` probes.
@@ -1233,7 +1239,7 @@ impl K<'_> {
     pub fn gemm(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, label: &'static str) -> Result<()> {
         let ks = split_k(t.rows(), t.k());
         ensure!(ks == 1 || ks * NMAX * t.rows() * 4 <= self.c.bufs.gsplit.bytes, "split-K buffer too small");
-        let p = self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32, 0, 0, 8, wskip(), 0])?;
+        let p = self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32, 0, 0, 8, wskip(), gemm2_f16(), gemm2_swizzle(false)])?;
         let push = Push::new()
             .p(t.addr)
             .p(x)
@@ -1253,7 +1259,10 @@ impl K<'_> {
             .u(1)
             .u(0);
         rec.tag = Some(label);
-        rec.dispatch(self.g(), &p, &push, (t.rows().div_ceil(128) as u32, self.n.div_ceil(128) as u32, ks as u32));
+        let s = gemm2_swizzle(false) as usize;
+        let gx = if s > 1 { t.rows().div_ceil(128 * s) * s } else { t.rows().div_ceil(128) };
+        let gy = if s > 1 { self.n.div_ceil(128 * s) * s } else { self.n.div_ceil(128) };
+        rec.dispatch(self.g(), &p, &push, (gx as u32, gy as u32, ks as u32));
         if ks > 1 {
             // explicit barriers: inside a group of independent dispatches the partial sums must still land before
             // ksum, and gsplit is reused by the next split GEMM
@@ -1355,7 +1364,7 @@ impl K<'_> {
         // gate_up items of 32 tokens: 16 rows x 4 tokens per thread (same FMA per shared read as 8 x 8)
         let rm: u32 = if tn == 32 && xdiv != 1 { std::env::var("AUX_GU_RM").ok().and_then(|v| v.parse().ok()).unwrap_or(8) } else { 8 };
         let raw = raw && rm == 8;
-        let p = self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk, 1, raw as u32, ko, rm, wskip(), gemm2_f16()])?;
+        let p = self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk, 1, raw as u32, ko, rm, wskip(), gemm2_f16(), gemm2_swizzle(true)])?;
         let push = Push::new()
             .p(t.addr)
             .p(x)

@@ -20,7 +20,8 @@ layout(constant_id = 5) const uint KS = 1u;     // dense split-K: grid z = K sli
 layout(constant_id = 7) const uint KO = 0u;     // timing knock-outs: 1 = no decode math, 2 = 1/TK of the FMA loop
 layout(constant_id = 6) const uint RAW = 0u;
 layout(constant_id = 9) const uint WSKIP = 1u;   // waves whose tokens all lie past n_tok skip the math    // IQ2 / IQ3 experts: stage each row's raw superblock in shared memory
-layout(constant_id = 10) const uint FP16 = 0u;   // L-020a5b: MoE-only f16 tile + f16 FMA acc (v_pk_fma_f16); dense/attn FP32
+layout(constant_id = 10) const uint FP16 = 0u;   // L-020a5b
+layout(constant_id = 11) const uint SWIZZLE = 1u;
 const uint TY = 256u / TX;                      // threads along tokens (TN = RN TY)
 const uint TM = RM * TX;
 const uint TN = RN * TY;
@@ -119,7 +120,9 @@ void raw_load(uint sb) {
 
 void main() {
     uint t = gl_LocalInvocationID.x;
-    uint m0 = gl_WorkGroupID.x * TM;
+    uint gx = gl_WorkGroupID.x, gy = gl_WorkGroupID.y;
+    if (SWIZZLE > 1u && MOE == 0u) { uint S=SWIZZLE; uint bx=gx/S, ix=gx%S, by=gy/S, iy=gy%S; gx=bx*S+iy; gy=by*S+ix; }
+    uint m0 = gx * TM;
     uint n_tok, e = 0u, off = 0u;
     uint64_t wbase = p.w;
     float sc = 1.0;
@@ -134,7 +137,7 @@ void main() {
     } else {
         uint n = p.n;
         if (n == 0u) n = tick_n(p.tick);
-        off = gl_WorkGroupID.y * TN;
+        off = gy * TN;
         if (off >= n) return;
         n_tok = min(TN, n - off);
     }
