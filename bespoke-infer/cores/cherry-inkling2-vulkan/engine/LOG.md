@@ -2231,3 +2231,37 @@ First cold baseline run (44.03 s prefill) excluded; paired warm runs are consist
 Deployed via `deploy/install.sh` (no `/mnt/dura/inkling/lkg-L013` touch), `:8088` HTTP 200 on health,
 a 303-token Rust-code prompt and the live 32k prompt. Adopted defaults: F-A/F-B/F-C and the bit-exact
 AV removal; `CHERRY_DENSE_WGS_MIN=0`, `CHERRY_MOE_SORTED=0`, `CHERRY_DSPARK_F16S=0`.
+
+## L-023c · zero-overhead F16_MOE cleanup: dead barrier removed, scale folds (Stage 23c)
+
+2026-11-29. Built on `29c3ff7f`; only `engine/shaders/gemm2.comp` changed in the code diff (313 lines).
+Service was stopped for all GPU runs. No deploy, no bundle regeneration, no `/mnt/dura/inkling/lkg-L013`
+touch; `CHERRY_GEMM2_F16` default remains OFF. Kernel-kb:
+`records/2026-11-29_l023c-zero-overhead-f16-moe_attempt01.md`.
+
+### Change
+
+- IQ3_XXS RAW decode folds `/64` into `db` when `F16_MOE`, and the FMT=9 RAW store drops its
+  `1/64` prescale; FMT=6/7/8 and the direct `dq16()`/`dq8()` stores keep their old scales.
+- The `(a+b)*64` per-step flush becomes `a+b`; the `64` is applied once to the MoE `scale` constant.
+- X nonfinite sanitization is fused into the existing `Xt16` store loop; the thread-local `xcur[XS]`
+  and its workgroup barrier are deleted. The store-to-math barrier before the packed-FMA loop remains.
+
+### Gates (RX 6900 XT, production KV recipe, `CHERRY_RESERVE_MIB=1024`, service stopped)
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3` + `spirv-val`, generic + all engine specializations | PASS; generic barriers 4 -> 3; GU RAW9 barriers 4 -> 3 and `OpFMul` 6 -> 5; RAW0 3 -> 2 with FMul unchanged; RAW6/7/8, TK=32, DN10/11 validated; dense FP16=0/1 SPIR-V identical to HEAD; `mmv7` SPIR-V unaffected |
+| `cargo build --release -p cherry-inkling2-vulkan` | PASS (1m 05s) |
+| `RADV_DEBUG=shaders CHERRY_GEMM2_F16=1 forward ref/short.tokens /dev/null --chunk 64 --last-only` | `v_pk_fmac_f16` **3584** (448 per MoE gemm2 block), `v_pk_mul_f16` **512**, `ds_max_u32` 0, no scratch load/store/spill (only the prologue `p_init_scratch`), 3 NIR/ISA barriers in gemm2; GU shared **20,992 B** (20.5 KiB, 3 WGs/CU = 62,976 B), DN 26,112 B, dense FP32 16,384 B |
+| Short dump, all 181 positions, F16=0 new vs pre-patch installed binary | **bit-identical** (sha256 `dbaff5214e047...`) |
+| Short (`--chunk 64`) vs `ref/short.ref.f32` | F16=0 KL 0.003329 / top1 0.983425; F16=1 KL **0.003655** / top1 **1.000** / nonfinite **0**; ΔKL **+0.000326** <= 5e-4. Paired F16=1 vs F16=0: KL 0.003324 / top1 0.983425 / 0 nonfinite |
+| Deep32768 (`--chunk 512 --stride 64`, 513 positions), F16=1 vs F16=0 | nonfinite 0, KL **0.001700**, top1 **0.990253**, kl_p99 0.018248 (L-023b band preserved) |
+| `selftest --filter gemm`, `selftest --filter vision`, full `selftest` (F16=1) | gemm filter exits 0 / 0 FAIL (no case names match the substring); vision **6/6**; full selftest 0 FAIL lines, exit 1 only at the pre-existing final extra-engine-boot VRAM exhaustion (L-022) |
+| 32k prefill A/B, `AUX_NO_REPLAY=1`, `forward deep32768.tokens /dev/null --chunk 512 --last-only`, 0,1,1,0 after a discarded warm-up | F16=0 **54.83 / 55.05 s** (median 54.94); F16=1 **54.36 / 54.44 s** (median 54.40): **-0.98 %**, below the >=3 % adoption bar |
+
+**Verdict: default stays OFF; no deploy.** The cleanup is numerically exact in band and removes the dead
+barrier and one multiply per output, but the fresh interleaved speedup is <1 %, not the required 3 %.
+`engine.rs`, defaults, configs and bundles are untouched. `:8088` was restarted via
+`inkling2_bespoke start` with the unchanged installed binary; `/health` returned `{"status":"ok"}` and
+`/v1/models` listed `inkling-2-mini`.
