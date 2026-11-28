@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Replay the QSA deterministic histogram top-K select (qsa_sel.comp / strata k_qsa_select_topk)
-offline from a dumped score row and compare with the dumped sel list.
+offline from a dumped score row and compare with the dumped sel list. L-024d D-DET: the exact
+order is strictly-above ascending, then threshold-tie ascending (lowest block id wins), -1 pad.
 usage: qsa_sel_replay.py SCORE.f32 SEL.i32 POS K [NBLK]
 """
 import sys
@@ -44,10 +45,12 @@ else:
 sl = sl[:K].tolist()
 exp = list(map(int, exp))[:K]
 se, seep = set(x for x in sl if x >= 0), set(x for x in exp if x >= 0)
-print(f"kernel n={len(se)} replay n={len(seep)} identical={se == seep}")
+order_ok = sl == exp
+print(f"kernel n={len(se)} replay n={len(seep)} identical={se == seep} order_identical={order_ok}")
 if se != seep:
     miss, extra = sorted(seep - se)[:12], sorted(se - seep)[:12]
     print(f"missing(first12)={miss} extra(first12)={extra}")
     for b in (miss + extra)[:6]:
         print(f"  blk {b}: score={sc[b]:.6g} key16=0x{(np.uint32(sc[b].view(np.uint32)[()]) >> 16) if sc[b] > 0 else 0:x}")
 print(f"kernel order[:8]={sl[:8]} pad_ok={all(x == -1 for x in sl[len(se):])}")
+sys.exit(0 if order_ok else 1)

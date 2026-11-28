@@ -1596,13 +1596,55 @@ fn qsa_sel_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     unsafe { g.device.destroy_fence(fl, None) };
     let picked = &got[k as usize..2 * k as usize];   // sel[(row * 8 + slot) * K + i], slot 1
     let uniq: std::collections::HashSet<i32> = picked.iter().copied().collect();
-    let ok = picked.iter().all(|&b| b >= 0 && (b as u32) < nblk) && uniq.len() == k as usize;
+    let want513: Vec<i32> = (0..k as i32).collect();
+    let ok = picked.iter().all(|&b| b >= 0 && (b as u32) < nblk)
+        && uniq.len() == k as usize && picked == want513.as_slice();
+    let mut bad = (!ok) as usize;
     if !ok {
         eprintln!("  qsa_sel nblk_g 513: out-of-range {} / duplicate {} / first {:?}",
                   picked.iter().filter(|&&b| b < 0 || b as u32 >= nblk).count(),
                   k as usize - uniq.len(), &picked[..8]);
     }
-    Ok((!ok) as usize)
+    // L-024d D-DET: 60 blocks at 2.0 and 500 tied at 0.5, K=512 (thresh ties straddle waves).
+    // Exact order: 60 high ids ascending, lowest 452 tie ids ascending, then -1 pad. Every
+    // dispatch must match that list byte-for-byte, independent of wave scheduling.
+    let nb = 600u32;
+    let kk = 512u32;
+    let score2 = arena.alloc(g, nb as usize * 4)?;
+    let sel2 = arena.alloc(g, 8 * kk as usize * 4)?;
+    let mut sv = vec![0.5f32; nb as usize];
+    for i in 0..60usize { sv[10 * i] = 2.0; }
+    score2.write(0, &sv);
+    let mut tickw2 = vec![0u32; 16 + 12];
+    tickw2[0] = 1; tickw2[1] = 1;
+    tickw2[16 + 1] = 4 * nb - 1;
+    tickw2[16 + 2] = 4 * nb - 1;
+    tickw2[16 + 4] = 1;
+    let tick2 = arena.alloc(g, tickw2.len() * 4)?;
+    tick2.write(0, &tickw2);
+    let mut want = Vec::with_capacity(kk as usize);
+    want.extend((0..60i32).map(|i| 10 * i));
+    want.extend((0..nb as i32).filter(|b| b % 10 != 0).take(452));
+    want.resize(kk as usize, -1);
+    for _ in 0..50u32 {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = Push::new().p(score2.addr).p(sel2.addr).p(tick2.addr)
+            .u(nb).u(kk).u(1u32).u(1u32);
+        rec.dispatch(g, &p, &push, (1, 1, 1));
+        qsa_submit(g, &mut rec)?;
+        let got2 = sel2.read::<i32>(0, 8 * kk as usize);
+        let picked2 = &got2[kk as usize..2 * kk as usize];
+        if picked2 != want.as_slice() {
+            bad += 1;
+            if bad < 12 {
+                eprintln!("  qsa_sel D-DET: first {:?}, want {:?}", &picked2[..8], &want[..8]);
+            }
+            break;
+        }
+    }
+    eprintln!("{:9} D-DET mismatches {} {}", "qsa_sel", bad, if bad == 0 { "ok" } else { "FAIL" });
+    Ok(bad)
 }
 
 fn qsa_submit(g: &Gpu, rec: &mut Rec) -> Result<()> {
@@ -1666,6 +1708,36 @@ fn qsa_union_scan_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         bad += 1;
         eprintln!("  qsa_union scan: U/nu {}/{} args {:?}, want {} / {nu}", u1[0], u1[1], a1, want.len());
     }
+    // L-024d A/B tail: dense 256 entries first (U=256, nu=8), then the sparse fixture. The
+    // old serial kernel left entries [15, 40) stale; the parallel tail clear must zero them.
+    let mut dense = vec![-1i32; 8 * 4 * k as usize];
+    for b in 0..256usize {
+        let r = b / 64;
+        dense[r * 8 * k as usize + (b % 64)] = b as i32;
+    }
+    sel.write(0, &dense);
+    let (ud, ad) = run(4, 256)?;
+    let mut dense_ok = ud[0] == 256 && ud[1] == 8 && ad == [8, 8, 1];
+    for b in 0..256usize {
+        let r = b / 64;
+        dense_ok &= ud[8 + b] == (((1u32 << r) << 16) | b as u32);
+    }
+    if !dense_ok {
+        bad += 1;
+        eprintln!("  qsa_union dense A: U/nu {}/{} args {:?}", ud[0], ud[1], ad);
+    }
+    sel.write(0, &sw);
+    let (us, as_) = run(4, nblk)?;
+    let mut sparse_ok = us[0] as usize == want.len() && us[1] == nu && as_ == a1
+        && (15usize..8 + 32 * nu as usize).all(|i| us[i] == 0);
+    for (i, (&b, &mask)) in want.iter().enumerate() {
+        sparse_ok &= us[8 + i] == ((mask << 16) | b);
+    }
+    if !sparse_ok {
+        bad += 1;
+        eprintln!("  qsa_union dense->sparse tail: U/nu {}/{} first {:?} tail {:?}",
+                  us[0], us[1], &us[8..13], &us[15..32]);
+    }
     for nrow in [1u32, 5] {
         let (u, a) = run(nrow, nblk)?;
         if u[0] != 0 || u[1] != 0 || a != [0, 8, 1] {
@@ -1689,6 +1761,36 @@ fn qsa_union_scan_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     if u[0] != 1 || u[1] != 1 || u[8] != ((1u32 << 16) | 65535) || a != [1, 8, 1] {
         bad += 1;
         eprintln!("  qsa_union block 65535: header {:?}, first {:?}, args {:?}", &u[..2], u.get(8), a);
+    }
+    // Sparse frontier: highest block (word 2047, bit 31) is live, so awords reaches all 2048
+    // words and findLSB must handle the 31/0 word boundaries and chunk edge exactly.
+    let frontier = [vec![0i32, 31, 32, 63], vec![64, 4095], vec![4096], vec![65535]];
+    let mut fw = vec![-1i32; 8 * 4 * k as usize];
+    for (r, row) in frontier.iter().enumerate() {
+        fw[r * 8 * k as usize..r * 8 * k as usize + row.len()].copy_from_slice(row);
+    }
+    sel.write(0, &fw);
+    let (uf, af) = run(4, 65536)?;
+    let fw_want: [(u32, u32); 8] = [
+        (0, 1u32 << 0), (31, 1u32 << 0), (32, 1u32 << 0), (63, 1u32 << 0),
+        (64, 1u32 << 1), (4095, 1u32 << 1), (4096, 1u32 << 2), (65535, 1u32 << 3),
+    ];
+    let mut frontier_ok = uf[0] == 8 && uf[1] == 1 && af == [1, 8, 1];
+    for (i, &(b, mask)) in fw_want.iter().enumerate() {
+        frontier_ok &= uf[8 + i] == ((mask << 16) | b);
+    }
+    if !frontier_ok {
+        bad += 1;
+        eprintln!("  qsa_union sparse frontier: U/nu {}/{} entries {:?}", uf[0], uf[1], &uf[8..16]);
+    }
+    // Empty selection on a dirtied header must fail closed with (0, 8, 1) args.
+    uhead.write(0, &vec![0xDEADBEEFu32; 8 + 4 * max_entries]);
+    qargs.write(0, &[9u32, 9, 9]);
+    sel.write(0, &vec![-1i32; 8 * 4 * k as usize]);
+    let (ue, ae) = run(4, nblk)?;
+    if ue[0] != 0 || ue[1] != 0 || ae != [0, 8, 1] {
+        bad += 1;
+        eprintln!("  qsa_union empty: U/nu {}/{} args {:?}", ue[0], ue[1], ae);
     }
     eprintln!("{:9} scan/guards mismatches {} {}", "qsa_union", bad, if bad == 0 { "ok" } else { "FAIL" });
     Ok(bad)

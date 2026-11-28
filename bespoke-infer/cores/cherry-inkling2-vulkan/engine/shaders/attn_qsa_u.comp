@@ -19,7 +19,7 @@ layout(constant_id = 5) const uint NSUB = 4u;
 
 shared vec4  QS[4][3][32];        // 6144 B
 shared float S[4][3][NK];         // 6144 B
-shared float VT[16][128];         // 8192 B
+shared float VT[16][129];        // 8256 B; +1 float column breaks stride-128 bank aliasing (bit-exact)
 shared float acc2[NSUB][16][24];  // 6144 B
 shared float red[12][4];          // 192 B
 shared uint  AM[NK];              // 512 B

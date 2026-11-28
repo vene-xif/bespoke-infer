@@ -7,10 +7,11 @@
 // are order-isomorphic to the value. sel[(row * 8 + slot) * K + k] = block id or -1.
 // When nblk_g <= K every block is selected (dense: attn_qsa reads every block, and the window path
 // covers the whole context).
-// L-017b roofline: the score row is walked vec4 (float4 per lane per iteration - 4x fewer dependent
+// L-021b roofline: the score row is walked vec4 (float4 per lane per iteration - 4x fewer dependent
 // iterations than the scalar row walk), and pass-1/2 histograms split into 4 LDS slices (one per
-// wave) to cut bank conflicts, merged after each pass. Determinism of the SELECTED SET is unchanged
-// (same thresholds; within-threshold-bin emission order was already atomic-order, as in L-017).
+// wave) to cut bank conflicts, merged after each pass. L-024d D-DET: the two emission passes write
+// in strictly-above / threshold-tie ascending block order (lowest block id wins): a workgroup-uniform
+// quad-iteration prefix scan replaces the atomic rank, so spec-check repeats are bit-identical.
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 
@@ -25,11 +26,12 @@ layout(push_constant, scalar) uniform P {
     uint ncap;
 } p;
 
-shared uint hist[4][256];   // per-wave slices (conflict-shrunk), merged for the bin scans
+shared uint hist[4][256];       // per-wave slices (conflict-shrunk), merged for the bin scans
 shared uint s_hi;      // pass-1 winning bin and the count strictly above it
 shared uint s_cnt;
 shared uint s_thresh;  // 16-bit threshold key
-shared uint s_out;     // emission counter
+shared uint s_pre;     // emitted count before this quad iteration (uniform at every barrier)
+shared uint ssw[2][8]; // per-subgroup qualifying counts, parity double-buffered (wave64/wave32)
 
 // 16-bit order key of a score (0 for the -0/0/never-scored entries: they lose to any positive)
 uint key16(float v) { return v > 0.0 ? (floatBitsToUint(v) >> 16) : 0u; }
@@ -112,43 +114,91 @@ void main() {
             acc += ci;
         }
         s_thresh = (hi_bin << 8) | lo;
-        s_out = 0u;
+        s_pre = 0u;
     }
     barrier();
     const uint thresh = s_thresh;
-    for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
-        vec4 v = vec4(0.0);
-        uint b = 4u * b4;
-        bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
-        if (bw) v = V4(scb).v[b4];
-        else {
-            if (bx) v.x = F32(scb).v[b];
-            if (by) v.y = F32(scb).v[b + 1u];
-            if (bz) v.z = F32(scb).v[b + 2u];
+    // Workgroup-uniform quad iterations: block ids ascend across u (256 quads per iteration), and
+    // within an iteration lane id ascends. The prefix of qualifying quads gives each winner its
+    // deterministic rank; ssw is parity-double-buffered so a laggard can never read the next
+    // iteration's totals. Both passes continue the same s_pre / par state (D-DET tie order).
+    uint par = 0u;
+    const uint iters = (nblk_g + 1023u) >> 10;
+    for (uint u = 0u; u < iters; ++u) {
+        const uint b4 = t + (u << 8), b = 4u * b4;
+        uint m = 0u;
+        if (4u * b4 < nblk_g) {
+            vec4 v = vec4(0.0);
+            bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
+            if (bw) v = V4(scb).v[b4];
+            else {
+                if (bx) v.x = F32(scb).v[b];
+                if (by) v.y = F32(scb).v[b + 1u];
+                if (bz) v.z = F32(scb).v[b + 2u];
+            }
+            const uint kx = key16(v.x), ky = key16(v.y), kz = key16(v.z), kw = key16(v.w);
+            if (bx && kx > thresh) m |= 1u;
+            if (by && ky > thresh) m |= 2u;
+            if (bz && kz > thresh) m |= 4u;
+            if (bw && kw > thresh) m |= 8u;
         }
-        uint kx = key16(v.x); if (bx && kx > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b); }
-        uint ky = key16(v.y); if (by && ky > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 1u); }
-        uint kz = key16(v.z); if (bz && kz > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 2u); }
-        uint kw = key16(v.w); if (bw && kw > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 3u); }
-    }
-    barrier();
-    for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
-        vec4 v = vec4(0.0);
-        uint b = 4u * b4;
-        bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
-        if (bw) v = V4(scb).v[b4];
-        else {
-            if (bx) v.x = F32(scb).v[b];
-            if (by) v.y = F32(scb).v[b + 1u];
-            if (bz) v.z = F32(scb).v[b + 2u];
+        const uint c = bitCount(m), excl = subgroupExclusiveAdd(c);
+        const uint subtotal = subgroupAdd(c);   // subgroup op must be uniform: all lanes participate
+        if (subgroupElect()) ssw[par][gl_SubgroupID] = subtotal;
+        const uint mypre = s_pre;   // read before the barrier ordering t==0's write
+        barrier();
+        uint i = mypre + excl;
+        for (uint w = 1u; w < gl_NumSubgroups && w <= gl_SubgroupID; ++w) i += ssw[par][w - 1u];
+        if ((m & 1u) != 0u) { if (i < K) I32(selb).v[i] = int(b);     ++i; }
+        if ((m & 2u) != 0u) { if (i < K) I32(selb).v[i] = int(b + 1u); ++i; }
+        if ((m & 4u) != 0u) { if (i < K) I32(selb).v[i] = int(b + 2u); ++i; }
+        if ((m & 8u) != 0u) { if (i < K) I32(selb).v[i] = int(b + 3u); ++i; }
+        if (t == 0u) {
+            uint sum = mypre;
+            for (uint q = 0u; q < gl_NumSubgroups; ++q) sum += ssw[par][q];
+            s_pre = sum;
         }
-        uint kx = key16(v.x); if (bx && kx == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b); }
-        uint ky = key16(v.y); if (by && ky == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 1u); }
-        uint kz = key16(v.z); if (bz && kz == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 2u); }
-        uint kw = key16(v.w); if (bw && kw == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 3u); }
+        par ^= 1u;
+        barrier();
     }
-    barrier();
+    for (uint u = 0u; u < iters; ++u) {
+        const uint b4 = t + (u << 8), b = 4u * b4;
+        uint m = 0u;
+        if (4u * b4 < nblk_g) {
+            vec4 v = vec4(0.0);
+            bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
+            if (bw) v = V4(scb).v[b4];
+            else {
+                if (bx) v.x = F32(scb).v[b];
+                if (by) v.y = F32(scb).v[b + 1u];
+                if (bz) v.z = F32(scb).v[b + 2u];
+            }
+            const uint kx = key16(v.x), ky = key16(v.y), kz = key16(v.z), kw = key16(v.w);
+            if (bx && kx == thresh) m |= 1u;
+            if (by && ky == thresh) m |= 2u;
+            if (bz && kz == thresh) m |= 4u;
+            if (bw && kw == thresh) m |= 8u;
+        }
+        const uint c = bitCount(m), excl = subgroupExclusiveAdd(c);
+        const uint subtotal = subgroupAdd(c);   // uniform call; see pass 3
+        if (subgroupElect()) ssw[par][gl_SubgroupID] = subtotal;
+        const uint mypre = s_pre;
+        barrier();
+        uint i = mypre + excl;
+        for (uint w = 1u; w < gl_NumSubgroups && w <= gl_SubgroupID; ++w) i += ssw[par][w - 1u];
+        if ((m & 1u) != 0u) { if (i < K) I32(selb).v[i] = int(b);     ++i; }
+        if ((m & 2u) != 0u) { if (i < K) I32(selb).v[i] = int(b + 1u); ++i; }
+        if ((m & 4u) != 0u) { if (i < K) I32(selb).v[i] = int(b + 2u); ++i; }
+        if ((m & 8u) != 0u) { if (i < K) I32(selb).v[i] = int(b + 3u); ++i; }
+        if (t == 0u) {
+            uint sum = mypre;
+            for (uint q = 0u; q < gl_NumSubgroups; ++q) sum += ssw[par][q];
+            s_pre = sum;
+        }
+        par ^= 1u;
+        barrier();
+    }
     // L-021c: fewer than K blocks can clear both emission passes (e.g. all scores are 0); never
     // leave stale block ids in the rest of the row - attn_qsa would gather past pos.
-    for (uint k = s_out + t; k < K; k += 256u) I32(selb).v[k] = -1;
+    for (uint k = s_pre + t; k < K; k += 256u) I32(selb).v[k] = -1;
 }

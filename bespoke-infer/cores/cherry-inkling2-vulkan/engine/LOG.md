@@ -2265,3 +2265,65 @@ barrier and one multiply per output, but the fresh interleaved speedup is <1 %, 
 `engine.rs`, defaults, configs and bundles are untouched. `:8088` was restarted via
 `inkling2_bespoke start` with the unchanged installed binary; `/health` returned `{"status":"ok"}` and
 `/v1/models` listed `inkling-2-mini`.
+
+## L-024d · parallel QSA union metadata + D-DET selection: speed gate green, spec-check still not lossless (Stage 24d)
+
+2026-11-29 (UTC). Built on `4ce48771`; `inkling2_bespoke stop` before every GPU run. Kernel-kb:
+`records/2026-11-29_l024d-parallel-qsa-union_attempt01.md`. No `engine.rs` / config change, no bundle
+regeneration, no `:8088` restart with a new binary, `/mnt/dura/inkling/lkg-L013` untouched.
+
+### Implementation
+
+- `qsa_union.comp`: the thread-0 serial scan is replaced by a 256-thread parallel gather/bitmap/scan/
+  emit pipeline. All four `bm[4][2048]` rows are cleared (all four are OR'd on every read); `wmax`
+  bounds counting to the active word frontier; contiguous 8-word chunk ownership preserves the old
+  word-major, bit-ascending entry order; `[sU, 32*nu)` is zeroed because `attn_qsa_u` reads every
+  entry of the last chunk. Saturating `pos < max_entries` and `min(8+32*nu, 8+max_entries)` are
+  explicit. LDS 32,844 B, one WG, push layout 48 B unchanged. `cs2[16]`/`gl_NumSubgroups` keeps the
+  prefix safe for wave64 and wave32; `subgroupAdd` is called in uniform control flow (the first
+  draft called it inside `if (subgroupElect())`, which produced wrong prefix totals on RADV).
+- `attn_qsa_u.comp`: T2 only — `VT[16][128]` → `VT[16][129]` breaks the stride-128 bank alias,
+  LDS 28,864 → 28,928 B (2 WGs/CU at the 32 KiB cap). T1 was rejected by audit (row-less `acc2`
+  would overwrite earlier rows) and was **not** applied.
+- `qsa_sel.comp`: D-DET emission restored as a workgroup-uniform quad-iteration prefix scan
+  (`iters = ceil(nblk_g/1024)`, parity-double-buffered `ssw[2][8]`), strictly-above ascending then
+  threshold-tie ascending (lowest block wins), `-1` pad. Pass 4 shares `s_pre`/`par` with pass 3.
+  `tools/qsa_sel_replay.py` now checks exact order and exits nonzero on a mismatch.
+
+### Gates (RX 6900 XT, p0, `CHERRY_KV` p0 recipe, `CHERRY_RESERVE_MIB=384`)
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3` + `spirv-val --target-env vulkan1.3` (3 changed shaders) | PASS; `qsa_union` LocalSize 256, push offsets 0/8/16/24/32/36/40/44 (48 B), `attn_qsa_u` final `scale` at 144 B |
+| `cargo build --release -p cherry-inkling2-vulkan -p bespoke-shell` | PASS |
+| `selftest --filter kv` | **0 FAIL**; dense→sparse tail clear, sparse frontier (`wmax` word 2047), empty-on-dirtied-header, nrow 1/5 fail-closed, OOB `b=nblk`, block 65535, 513-tail, 50× D-DET tie fixture, 7-format union parity all pass |
+| `spec-check ref/long --prompt 300 --steps 64 --widths 0,3 --draft intuit` (u=1) | **0 mismatches** |
+| `spec-check ref/long --prompt 2040 --steps 64 --widths 0,3 --draft intuit` (u=1, ×3) | **22 mismatches every run**, identical first divergence (gen 42) and dlogits — deterministic but not lossless |
+| `spec-check g2/deep32768 --prompt 32000 --steps 64 --widths 0,3 --draft intuit` (u=0 and u=1, ×3 each) | **27 mismatches every run**, identical first divergence (gen 37) per arm — the L-024c 27/0/48 flake is gone, but zero mismatches is not reached |
+| `journalctl -b -k` since 23:18:10Z | 0 `amdgpu` faults/timeouts/resets/device-loss lines (one benign `dm_irq_work_func` CPU-hog notice) |
+
+### 32k A/B (`AUX_PROF=1`, W=3, 64 emitted tokens, two interleaved runs per arm)
+
+Per-emitted-token profiler values converted with each run's accept histogram:
+u=0 rounds `10+13+3+5=31` (×2.0645), u=1 rounds `12+12+3+5=32` (×2.0). Values are medians.
+
+| Cell (ms/verify-round) | union=0 | union=1 | L-024c baseline |
+| --- | ---: | ---: | ---: |
+| `qsa_union` | - | **0.219** | 21.160 |
+| `attn_qsa_u` | - | **5.810** | 5.906 |
+| window `attn_qsa` | 7.559 (selected+window) | 1.017 | 1.047 |
+| union chain | 7.559 | **7.046** | 28.112 / baseline 7.738 |
+| total GPU sum | **32.460** | **31.920** | 32.978 |
+| total wall | **41.084** | **40.400** | 41.271 |
+
+Speed gates are met: `qsa_union` ≤ 0.25 ms, no `attn_qsa_u` regression, chain 7.046 < 7.738,
+total GPU/wall faster in both medians. Correctness gates are **not**: the pre-existing depth
+spec-check mismatch class (recorded in L-024c for union=0 as 27/50/0) is made repeatable by D-DET
+but remains 22 at prompt 2040 and 27 at 32k, both arms. Root-causeing that losslessness bug is a
+separate prerequisite, outside the L-024d shader work.
+
+**Verdict: REJECT for deployment; `CHERRY_QSA_UNION` stays default OFF.** The 100x metadata win and
+the chain win are real, but the oracle is not green at depth. Reopen only after the 2040/32k
+spec-check mismatch is fixed and three fresh repeats reach 0 mismatches in both arms. No live
+speed table was collected because the deploy precondition failed.
+
