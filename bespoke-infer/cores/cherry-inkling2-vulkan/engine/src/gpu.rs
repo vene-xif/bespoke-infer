@@ -189,8 +189,29 @@ impl Gpu {
         let nq = fams[qf as usize].queue_count.min(2);
         let prio = [1.0f32, 0.5];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio[..nq as usize])];
+        // L-020a5: the FP16 LDS staging of gemm2 / attn_pf declares the SPIR-V Float16 capability on
+        // Workgroup variables, which needs the shaderFloat16 feature. Query support before enabling
+        // (separate structs: chaining the enable structs into the query would overwrite the requested
+        // values with the driver's report); if absent, the CHERRY_GEMM2_F16 / CHERRY_ATTN_PF_F16
+        // toggles are forced off for this device, and an explicit request (=1) is a hard error.
+        let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut qf2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q12);
+        unsafe { ii.get_physical_device_features2(pdev, &mut qf2) };
+        let f16 = q12.shader_float16 != 0;
+        if !f16 {
+            let wanted = ["CHERRY_GEMM2_F16", "CHERRY_ATTN_PF_F16"]
+                .iter()
+                .any(|v| std::env::var(v).is_ok_and(|x| x == "1"));
+            anyhow::ensure!(
+                !wanted,
+                "{name}: shaderFloat16 unsupported but a GEMM/attn_pf FP16 toggle was requested (=1)"
+            );
+            eprintln!("{}: shaderFloat16 unsupported: gemm2 / attn_pf FP16 staging stays off", name);
+            crate::engine::set_f16_support(false);
+        }
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+            .shader_float16(f16) // L-020a5: Float16 capability in Workgroup tiles
             .shader_int8(true)
             .buffer_device_address(true)
             .storage_buffer8_bit_access(true)

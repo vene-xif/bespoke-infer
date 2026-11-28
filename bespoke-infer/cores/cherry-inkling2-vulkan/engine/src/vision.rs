@@ -523,13 +523,13 @@ pub struct Vision {
     stream: bool,
 }
 
-const GEMM_SPEC: &[u32] = &[0, 0, 16, 8, 16, 1, 0, 0, 8, 1]; // dense, TK=16, KS=1, waveskip on
+// dense, TK=16, KS=1, waveskip on; the L-020a5 FP16 staging constant is appended at build time
 
 impl Vision {
     pub fn new(g: &Gpu, bufs: &Bufs, logits: &Slice, mm: Mmproj) -> Result<Vision> {
         let hp = mm.hp;
         let sc = VScratch::new(g, bufs, logits, &hp)?;
-        let mut gs = GEMM_SPEC.to_vec();
+        let mut gs = vec![0u32, 0, 16, 8, 16, 1, 0, 0, 8, 1, crate::engine::gemm2_f16()];
         gs[0] = 0; // F32
         let gemm_f32 = g.pipe("gemm2", &gs)?;
         gs[0] = 2; // Q8_0

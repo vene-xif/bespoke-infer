@@ -12,6 +12,7 @@
 // amdgpu compute TDR even with LDS-staged axes - and the split partials fold in attn_merge exactly like the
 // chunked attn3 decode. Block formats dispatch grid.z = 1 and keep the single-chunk path byte-identical.
 #include "kv.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require   // L-020a5: packed-f16 K / V staging
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t q, r, bkv, base, part, tick, sink, relb, tail, page_bytes, slot_off, sealed;   // relative bias = <r[row][h], relb[dist]> - sink[row][h]
@@ -21,10 +22,24 @@ layout(push_constant, scalar) uniform P {
 } p;
 #define RT 21u
 #define KB 16u
+layout(constant_id = 4) const uint FP16 = 0u;   // L-020a5: f16 K / V staging + f32-accumulator dots (ids 0..3: kv.glsl)
 // 128 dims as 4 slices of 8 vec4, slice stride 9 vec4: the 4 lanes of a query read different banks
 shared vec4 Ks[KB][36];
 shared vec4 Vs[KB][36];
+// L-020a5: packed-f16 mirror of the K / V staging, same sidx mapping (half the LDS traffic); sized 1x1
+// when FP16 = 0 so the FP32 build's footprint is unchanged
+shared f16vec4 Ks16[FP16 != 0u ? KB : 1u][FP16 != 0u ? 36u : 1u];
+shared f16vec4 Vs16[FP16 != 0u ? KB : 1u][FP16 != 0u ? 36u : 1u];
 uint sidx(uint v4) { return (v4 >> 3) * 9u + (v4 & 7u); }
+// f16 -> f32 dots: no FP16 accumulator (dot(f16vec2,f16vec2) accumulates in f16); ACO is expected to
+// fuse the convert-multiply-adds into v_dot2_f32_f16 (ISA gate in the L-020a5 record)
+float dot_f32_f16_(f16vec2 a, f16vec2 b) {
+    vec2 af = vec2(a), bf = vec2(b);        // f16 -> f32, then f32 dot; no FP16 accumulator
+    return af.x * bf.x + af.y * bf.y;
+}
+float dot4_f32_f16_(f16vec4 a, f16vec4 b) {
+    return dot_f32_f16_(a.xy, b.xy) + dot_f32_f16_(a.zw, b.zw);
+}
 shared float Tb[3u * RT][KB + 1u];   // relative bias of (query, key) for the staged block
 shared uint seg_end;
 // L-020a: KVarN per-128-token-tile axes staged in LDS (attn3's L-018 trick for the prefill kernel - without
@@ -80,6 +95,9 @@ void main() {
         uint lo = (p.window != 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
         vec4 qv[8];
         for (uint e = 0u; e < 8u; ++e) qv[e] = live ? V4(p.q + (uint64_t(r) * 3072u + (g * 3u + hj) * 128u + sl * 32u) * 4u).v[e] : vec4(0.0);
+        // L-020a5: f16 mirror of q for the packed score dots (q is only in registers anyway)
+        f16vec4 q16[8];
+        for (uint e = 0u; e < 8u; ++e) q16[e] = f16vec4(qv[e]);
         vec4 acc[8];
         for (uint e = 0u; e < 8u; ++e) acc[e] = vec4(0.0);
         float m = -1e30, l = 0.0;
@@ -164,6 +182,12 @@ void main() {
                 vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
                 if (kv == 0u) { Ks[key][sidx(2u * l8)] = a; Ks[key][sidx(2u * l8 + 1u)] = b; }
                 else { Vs[key][sidx(2u * l8)] = a; Vs[key][sidx(2u * l8 + 1u)] = b; }
+                if (FP16 != 0u) {   // L-020a5: packed-f16 mirror of the same two vec4s
+                    f16vec4 lo = f16vec4(v[0], v[1], v[2], v[3]);
+                    f16vec4 hi = f16vec4(v[4], v[5], v[6], v[7]);
+                    if (kv == 0u) { Ks16[key][sidx(2u * l8)] = lo; Ks16[key][sidx(2u * l8 + 1u)] = hi; }
+                    else { Vs16[key][sidx(2u * l8)] = lo; Vs16[key][sidx(2u * l8 + 1u)] = hi; }
+                }
             }
             // relative bias for this query's keys of the block (4 lanes x KB / 4 keys), loaded with the K / V staging
             if (live) {
@@ -192,7 +216,8 @@ void main() {
                 for (uint key = 0u; key < KB; ++key) {
                     uint kpos = kb + key;
                     float d = 0.0;
-                    for (uint e = 0u; e < 8u; ++e) d += dot(qv[e], Ks[key][sl * 9u + e]);
+                    if (FP16 != 0u) { for (uint e = 0u; e < 8u; ++e) d += dot4_f32_f16_(q16[e], Ks16[key][sl * 9u + e]); }
+                    else { for (uint e = 0u; e < 8u; ++e) d += dot(qv[e], Ks[key][sl * 9u + e]); }
                     d += subgroupShuffleXor(d, 1u);
                     d += subgroupShuffleXor(d, 2u);
                     if (!live || kpos < lo || kpos > pos) continue;
@@ -200,7 +225,8 @@ void main() {
                     float mn = max(m, sc);
                     float corr = exp(m - mn), pp = exp(sc - mn);
                     l = l * corr + pp;
-                    for (uint e = 0u; e < 8u; ++e) acc[e] = acc[e] * corr + pp * Vs[key][sl * 9u + e];
+                    if (FP16 != 0u) { for (uint e = 0u; e < 8u; ++e) acc[e] = acc[e] * corr + pp * vec4(Vs16[key][sl * 9u + e]); }
+                    else { for (uint e = 0u; e < 8u; ++e) acc[e] = acc[e] * corr + pp * Vs[key][sl * 9u + e]; }
                     m = mn;
                 }
             }

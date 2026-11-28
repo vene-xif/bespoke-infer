@@ -1528,7 +1528,7 @@ fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail
 
     let mut rec = Rec::new(g, false)?;
     rec.begin(g, false)?;
-    let p = g.pipe("attn_pf", &[f.kf, f.vf, f.kbf, f.vbf])?;
+    let p = g.pipe("attn_pf", &[f.kf, f.vf, f.kbf, f.vbf, crate::engine::attn_pf_f16()])?;
     let push = Push::new()
         .p(qs.addr).p(rr.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(sink.addr).p(relb.addr).p(tail_s.addr)
         .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr)

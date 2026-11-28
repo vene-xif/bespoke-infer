@@ -1610,3 +1610,66 @@
   (`--sparse` + KVarN stays refused for its own pre-existing reason: the sparse window needs `tail_cap == 0`).
   Serve configs and the default recipe untouched; no speed change claimed (the cap removes at most a few
   draft tokens per 128 positions).
+
+## L-020a5 · packed-FP16 LDS staging in gemm2 / attn_pf (Stage 20a5) - REJECTED (default off), + KVarN `seal_lag` default 256
+
+- **Date:** 2026-11-28
+- **Kernel-kb:** `records/2026-11-28_gemm2-attn-pf_fp16-lds-staging_attempt01.md` (verdict: rejected),
+  `deadends.md` (+1 line).
+- **Change:** `gemm2.comp` FP16 specialization id 10 (`CHERRY_GEMM2_F16`): f16vec4 mirror tiles
+  `Wt16/Xt16` (same `[k][row/4][row%4]` bank-safe layout, sized 1 when off), K-pair inner loop with FP32
+  accumulators via a `vec2`-convert f16 dot (no f16 accumulator; `dot(f16vec2,f16vec2)` is `OpDot %half`).
+  `attn_pf.comp` FP16 id 4 (`CHERRY_ATTN_PF_F16`): f16 mirrors of the K/V LDS staging (same `sidx`
+  mapping), f16 mirror of `qv`, `dot4_f32_f16_` scores, `pp * vec4(Vs16[..])` PV - `d/m/l/acc`, the bias
+  loop, the KVarN axis staging and the split/merge formats untouched. `gpu.rs`: `get_physical_device_features2`
+  query + `shader_float16` enable (Vulkan12Features); no support -> warning + toggles forced off, an
+  explicit `=1` is a boot error. No `build.rs` change (the shader-side `#extension` compiles with the
+  existing `-O --target-env=vulkan1.3`). Spec ids stay consecutive: the new constant is appended at
+  `engine.rs` (both `gemm2` sites), `selftest.rs` `pf_case` and `vision.rs` `GEMM_SPEC` (10 -> 11 entries).
+- **Change (owner-approved default):** `KvCfg::from_env`: KVarN pools default `seal_lag = 256` (clamped as
+  before) when `CHERRY_KV_SEAL_LAG` is unset; `CHERRY_KV_SEAL_LAG=0` restores the sealed-through-frontier
+  behaviour.
+- **Toggle-off contract (verified):** `selftest` + `--filter kv` 0 FAIL with both toggles 0, and the new
+  binary's short.tokens chunk-64 logits dump is **bit-identical** (`cmp`) to the pre-change HEAD binary.
+- **ISA gate (failed, decisive):** `RADV_DEBUG=shaders forward ref/short.tokens` with the FP16 pass live:
+  `v_dot2_f32_f16` = **0**, `v_pk_fma_f16` = **0** over the whole dump; ACO lowers the pattern as
+  `v_cvt_pkrtz_f16_f32` (truncating pack) at the tile store + `v_cvt_f32_f16` at the load feeding scalar
+  `v_fma_f32` (kernel-kb dead-end).
+- **KL gate (passed):** paired `full=q6_0:q6_0` arms vs the regenerated same-engine bf16-KV reference
+  (`aq.ref.deep32768.ch64.f32`, toggle-off path; tmp `/mnt/dura/tmp-fp16`, deleted after):
+
+  | corpus | arm | kl_mean | kl_med | kl_p99 | kl_max | top1 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | short (181 pos, ch64) | FP16=0 | 0.004478 | 5.69e-4 | 0.0491 | 0.083 | 0.9889 |
+  | short | FP16=1 | 0.003982 | 5.43e-4 | 0.0429 | 0.101 | 0.9834 |
+  | deep32768 (4096 pos, ch64 stride 8) | FP16=0 | 0.006566 | 7.4e-5 | 0.1001 | 1.346 | 0.9822 |
+  | deep32768 | FP16=1 | 0.005917 | 7.5e-5 | 0.0848 | 1.878 | 0.9824 |
+
+  dmean -5.0e-4 (short) / -6.5e-4 (deep): the FP16 arm is never worse on any central statistic; the deep
+  `kl_max` tail exists in the FP32 arm too (1.35 - a reference-vs-q6_0 chaotic position, not FP16-specific),
+  nonfinite 0 both arms.
+- **Selftest gate (failed by construction):** with FP16=1, `--filter kv` reports 10 failed checks, all
+  `attn_pf ... prefill` (formats 1/1, 2/2, 3/3, 4/4, 5/5, 6/6, 1/4, 2/6, kvarn 12, 14; bf16 and kvarn
+  15/16/18 pass): the fixture's CPU mirror keeps FP32 staging, and the f16 K/V(+q) round error lands at
+  l-rel 1.0-1.6e-3 / accrel up to 2.14e-3, i.e. just outside the FP32 contract band (1e-3/2e-3). The band
+  is NOT re-pinned: with the ISA gate dead there is no benefit worth a relaxed contract.
+- **Prefill wall time (chunk 512, `--last-only`, `AUX_NO_REPLAY=1`, alternating 0,1,1,0 x3, warm-up discarded):**
+
+  | corpus | FP16=0 med | FP16=1 med | delta |
+  | --- | --- | --- | --- |
+  | deep32768 | 58.26 s (n=6) | 55.69 s (n=6) | **-4.4 %** |
+  | deep131072 | 339.09 s (n=5) | 310.00 s (n=6) | **-8.6 %** |
+
+  (one 131k FP16=0 sample lost to the command's wall cap; 3 full pairs + 1 complete; spread per arm <= 2.5 s).
+  Decode `bench` (bench-depth 32768,131072, steps 12, `full=q6_0:q6_0`): FP16=0 14.8 / 18.3 ms/step,
+  FP16=1 14.5 / 18.3 - decode within the +2 % bar (no regression).
+- **Full selftest:** default (FP32): 0 FAIL, vision 6/6 (4 cos floors + 2 preprocessor bit-checks).
+  With both toggles =1: the same 10 attn_pf-prefill fixture failures, nothing else - gemm2 FP16 passes every
+  kernel check and the vision tower stays 6/6 above its floors.
+
+- **Verdict: REJECTED (adopt nothing; default stays FP32).** The mandatory ISA gate fails: ACO emits no
+  packed FP16 instruction from the GLSL f16-vector pattern, so the mechanism sought (2.27x `v_dot2_f32_f16`)
+  does not exist; the -4.4 % 32k prefill (LDS-traffic effect alone, measured) is under the owner's +10 %
+  131k target, the FP16 arm fails the attn_pf fixture band, and the `v_pk_fma_f16` fallback has no signal
+  it would emit either (zero packed instrs in every dump). The code stays behind the toggles
+  (`CHERRY_GEMM2_F16` / `CHERRY_ATTN_PF_F16`, default off) as a probed dead-end; no shipped bundle changes.

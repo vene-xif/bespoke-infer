@@ -126,3 +126,8 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 - `index.md` (that record's line: open -> resolved, resolution summary)
 - `deadends.md` (+2 lines: the `kv_tail` ghost-ring separation design ruled out by ring-window arithmetic; the L-020a3 "sealable tile" cap formulation)
 - code trail (not KB files): `cores/cherry-inkling2-vulkan/engine/src/engine.rs` (`Engine::spec_rows_cap` + `seal_grid`, `run_cb` refuses a straddling spec=2 batch, `spec_attach`'s KVarN `ensure!` and `kvarn_pool()` deleted), `cores/cherry-inkling2-vulkan/src/serve.rs` + `src/main.rs` (round width uses the cap), `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-020a4b entry)
+
+### 2026-11-28 - L-020a5: packed-FP16 LDS staging in gemm2 / attn_pf (rejected) + KVarN seal_lag default 256
+- `records/2026-11-28_gemm2-attn-pf_fp16-lds-staging_attempt01.md` (new, rejected: ISA gate - zero packed FP16 instructions from the GLSL pattern)
+- `index.md` (+1 line), `deadends.md` (+1 line: GLSL f16-vector tiles do not reach v_dot2_f32_f16 on ACO)
+- code trail (not KB files): `cores/cherry-inkling2-vulkan/engine/shaders/gemm2.comp` + `attn_pf.comp` (FP16 specialization constants + f16 mirror tiles, default off), `engine/src/gpu.rs` (shaderFloat16 query + enable), `engine/src/engine.rs` (`gemm2_f16`/`attn_pf_f16` toggles, spec sites, KVarN `seal_lag` default 256), `engine/src/vision.rs` + `engine/src/selftest.rs` (spec arrays), `engine/LOG.md` (L-020a5 entry)

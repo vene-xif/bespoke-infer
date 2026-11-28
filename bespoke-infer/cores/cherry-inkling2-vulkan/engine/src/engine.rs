@@ -42,6 +42,29 @@ fn wskip() -> u32 {
     std::env::var("AUX_WSKIP").map_or(1, |v| (v != "0") as u32)
 }
 
+/// L-020a5: shaderFloat16 support of the opened device (`Gpu::open` clears it when the driver does
+/// not report it; a toggle explicitly requested as 1 fails the boot instead).
+static F16_SUPPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn set_f16_support(ok: bool) {
+    F16_SUPPORT.store(ok, std::sync::atomic::Ordering::Relaxed);
+}
+fn f16_supported() -> bool {
+    F16_SUPPORT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// L-020a5: packed-f16 gemm2 LDS staging + f32-accumulator dots - REJECTED (kernel-kb
+/// gemm2-attn-pf_fp16-lds-staging_attempt01: ACO emits no packed FP16 instruction from this
+/// pattern), so the default is OFF; `CHERRY_GEMM2_F16=1` probes the f16 tiles, FP32 is the contract.
+pub fn gemm2_f16() -> u32 {
+    (f16_supported() && std::env::var("CHERRY_GEMM2_F16").is_ok_and(|v| v == "1")) as u32
+}
+
+/// L-020a5: packed-f16 attn_pf K/V staging + f32-accumulator dots; independent of `gemm2_f16` for
+/// A/B isolation; rejected with it (same ISA gate), default OFF, `CHERRY_ATTN_PF_F16=1` probes.
+pub fn attn_pf_f16() -> u32 {
+    (f16_supported() && std::env::var("CHERRY_ATTN_PF_F16").is_ok_and(|v| v == "1")) as u32
+}
+
 /// AUX_PF_FAM=dense,attn,moe: batches of 2+ rows run those kernel families on the prefill kernels (debugging)
 fn pf_fam(f: &str) -> bool {
     std::env::var("AUX_PF_FAM").is_ok_and(|v| v.split(',').any(|x| x == f))
@@ -338,6 +361,11 @@ impl KvCfg {
         // bf16 tail-ring cells. Clamped so a 512-row prefill pass (the 131k gate chunk) never slides
         // the ring window past the frontier: lag <= tail_cap - (128 tile rounding + pass rows);
         // the seal-time window check in seal_upto stays the backstop for bigger passes.
+        // L-020a5 (owner-approved): KVarN pools default to lag 256 - two full tiles stay exact bf16
+        // behind the frontier; CHERRY_KV_SEAL_LAG=0 restores the sealed-through-frontier behaviour.
+        if cfg.kvarn() {
+            cfg.seal_lag = 256.min(cfg.tail_cap().saturating_sub(128 + 512));
+        }
         if let Ok(v) = std::env::var("CHERRY_KV_SEAL_LAG") {
             if let Ok(n) = v.trim().parse::<usize>() {
                 cfg.seal_lag = n.min(cfg.tail_cap().saturating_sub(128 + 512));
@@ -1185,7 +1213,7 @@ impl K<'_> {
     pub fn gemm(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, label: &'static str) -> Result<()> {
         let ks = split_k(t.rows(), t.k());
         ensure!(ks == 1 || ks * NMAX * t.rows() * 4 <= self.c.bufs.gsplit.bytes, "split-K buffer too small");
-        let p = self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32, 0, 0, 8, wskip()])?;
+        let p = self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32, 0, 0, 8, wskip(), gemm2_f16()])?;
         let push = Push::new()
             .p(t.addr)
             .p(x)
@@ -1307,7 +1335,7 @@ impl K<'_> {
         // gate_up items of 32 tokens: 16 rows x 4 tokens per thread (same FMA per shared read as 8 x 8)
         let rm: u32 = if tn == 32 && xdiv != 1 { std::env::var("AUX_GU_RM").ok().and_then(|v| v.parse().ok()).unwrap_or(8) } else { 8 };
         let raw = raw && rm == 8;
-        let p = self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk, 1, raw as u32, ko, rm, wskip()])?;
+        let p = self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk, 1, raw as u32, ko, rm, wskip(), gemm2_f16()])?;
         let push = Push::new()
             .p(t.addr)
             .p(x)
@@ -1990,7 +2018,7 @@ impl Engine {
         }
         if pf {
             // prefill: tiles of 21 rows read each key once per tile (attn2 reads it once per row)
-            let pp = g.pipe("attn_pf", &sp)?;
+            let pp = g.pipe("attn_pf", &[sp[0], sp[1], sp[2], sp[3], attn_pf_f16()])?;
             let pushp = Push::new()
                 .p(b.q.addr)
                 .p(b.r.addr)
