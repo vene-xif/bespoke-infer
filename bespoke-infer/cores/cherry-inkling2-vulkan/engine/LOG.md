@@ -2057,3 +2057,40 @@ the deep scan. Kernel-kb: `records/2026-11-28_attn-pf-block32-deep-key-split_att
 
 - **Verdict: ADOPT**: the live 100k+ prefill that previously died at ~95–103 s now returns HTTP 200 in
   ~165 s with no device loss, while the 32k path stays exactly as fast and bit-identical.
+
+## L-023b · unified prefill leap: correct packed-f16 MoE GEMM, WTf rejection, DSpark 513-chunk GPUVM bound (Stage 23)
+
+2026-11-28. Built on `cc62b186de`; service was stopped for all GPU runs; no deploy, no bundle regeneration,
+no `/mnt/dura/inkling/lkg-L013` touch. Kernel-kb:
+`records/2026-11-28_l023b-unified-prefill-leap_attempt01.md`.
+
+### What changed
+
+- `gemm2.comp`: the committed L-023b tree filled `WTf`/`WSm` but never read them; the plan's fast decode was
+  missing. After implementing it (including a corrected grid-index derivation), the whole `WTF`/constant_id 12
+  path was **deleted**: it produced KL 14.5 / top-1 0.016 on short. `gemm2_wtf()` and the 13th spec array
+  entries were removed from `engine.rs`; `dq16.glsl` is back to byte-identical SPIR-V for `mmv7.comp`.
+- The retained `CHERRY_GEMM2_F16=1` path is now numerically valid: `Wt16 = f16(w/64)`, flush `acc16 * 64`,
+  `clamp(x, ±64)` with nonfinite sanitization in `xcur`, one workgroup-uniform barrier before the `Xt16`
+  store, dead FP32 `Wt`/`Xt` tiles shrunk/guarded under `F16_MOE`. The per-token `Xabs` atomics/prescale
+  from the plan were removed (they were the remaining NaN/drift source after the barrier).
+- `dspark.rs:284`: `part` 512 → 513 chunks (from the base commit; unchanged by this stage).
+
+### Gate table (RX 6900 XT, `CHERRY_KV=p0`, `CHERRY_RESERVE_MIB=1024`, service stopped)
+
+| Gate | Result |
+| --- | --- |
+| G0 `glslc -O --target-env=vulkan1.3` + `spirv-val`, all spec combos; `mmv7` SPIR-V `cmp` | PASS; mmv7 byte-identical |
+| G1 toggles-off short logits `cmp` vs pre-L-023b (031f512) binary | PASS, bit-identical (181 x 200,058 floats) |
+| G2 `RADV_DEBUG=shaders F16=1 forward short --chunk 64 --last-only` | `v_pk_fmac_f16` **3584**, `v_pk_mul_f16` **512**, `ds_max_u32` 0, 0 scratch/spill ops; shared GU **20,992 B** (20.5 KiB, ≤ 24 KiB), DN 26,112 B, dense FP32 16,384 B |
+| G3 short (`--chunk 64`) vs `ref/short.ref.f32` | F16=0 KL 0.003329 / top1 0.983425; F16=1 KL 0.003655 / top1 **1.000** / **0 nonfinite**; ΔKL **+0.000326** ≤ 5e-4; Δkl_p99 +0.000428 |
+| G3 deep32768 (`--chunk 512 --stride 64`, 513 positions) F16=1 vs F16=0 | **0 nonfinite**, KL 0.0017, top1 0.990253, kl_p99 0.018248 |
+| G3 `selftest` (F16=1), `selftest --filter vision` | **0 FAIL** lines; vision **6/6** (4 cos floors + 2 bit-exact preproc). `selftest` exits 1 only at its final extra engine boot: pre-existing VRAM exhaustion (L-022) |
+| G4 32k prefill, `AUX_NO_REPLAY=1`, `--chunk 512 --last-only`, engine wall | F16=0 **59.18 / 59.49 s** (median 59.34); F16=1 s=1 **62.71 / 62.69 / 62.94 s** (median 62.71): **+5.7 % regression**; SWIZZLE=4 62.77 s (+0.1 %), =8 64.03 s (+2.1 %) — no ≥3 % win |
+| G5 GPUVM arithmetic | `ceil((131071+8)/256)=513`; `part` 51,217,920 B, last legal float 12,804,479 = `c=512` write / merge read. `spec-check` pos0≈131065 blocked by CLI guard `prompt+steps+16 <= draft_ctx` (131072): largest legal prompt 131048; no fault in any 131k run |
+| `journalctl -b -k` since 20:30Z | 0 `amdgpu` timeout/reset lines |
+
+**Verdict: F16/SWIZZLE defaults stay OFF; WTf deleted; GPUVM fix retained.** The packed-f16 correctness
+gate now passes, but the 32k speed gate fails (+5.7 %) and no dense SWIZZLE arm beats s=1 by 3 %, so the
+plan's default-flip precondition is not met. No deploy, no :8088 restart, no bundle regeneration in this
+stage.

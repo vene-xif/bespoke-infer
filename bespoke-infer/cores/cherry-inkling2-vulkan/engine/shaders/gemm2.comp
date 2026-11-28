@@ -22,24 +22,18 @@ layout(constant_id = 6) const uint RAW = 0u;
 layout(constant_id = 9) const uint WSKIP = 1u;   // waves whose tokens all lie past n_tok skip the math    // IQ2 / IQ3 experts: stage each row's raw superblock in shared memory
 layout(constant_id = 10) const uint FP16 = 0u;   // L-020a5b
 layout(constant_id = 11) const uint SWIZZLE = 1u;
-layout(constant_id = 12) const uint WTF = 0u;     // L-023b: IQ3_XXS pre-unpacked f16 dequant table
 const uint TY = 256u / TX;                      // threads along tokens (TN = RN TY)
 const uint TM = RM * TX;
 const uint TN = RN * TY;
 const bool F16_MOE = FP16 != 0u && MOE != 0u;
-const bool WTF_ON = F16_MOE && WTF == 1u && FMT == 9u;
 shared vec4 Wt[F16_MOE ? 1u : TK][F16_MOE ? 1u : TM / 4u];
 shared vec4 Xt[F16_MOE ? 1u : TK][F16_MOE ? 1u : TN / 4u];
 shared f16vec4 Wt16[F16_MOE ? TK : 1u][F16_MOE ? TM / 4u : 1u];
 shared f16vec4 Xt16[F16_MOE ? TK : 1u][F16_MOE ? TN / 4u : 1u];
-shared uint Xabs[F16_MOE ? TN : 1u];
-shared uint WTf[WTF_ON ? 512u : 1u];
-shared uint WSm[WTF_ON ? 4u : 1u];
 // One TK-step tile accumulates in f16 pairs (fma(f16vec2,...) -> v_pk_fma_f16) and flushes to the FP32
 // accumulator once per step; ACO is expected to keep the f16 pairs packed end to end (ISA gate in L-020a5b).
 const uint DQ16_GRID_ = FMT == 6u ? 512u : FMT == 7u ? 1024u : FMT == 8u ? 2048u : FMT == 9u ? 256u : 288u;
 shared uint WT[DQ16_GRID_ + 128u];
-#define DQ16_WTF 1
 #include "dq16.glsl"
 // raw superblock staging (RAW = 1): bytes per superblock, words per staged row (odd: rows fall in different banks)
 const uint SBB = FMT == 6u ? 66u : FMT == 7u ? 74u : FMT == 8u ? 82u : 98u;
@@ -181,7 +175,6 @@ void main() {
         if (!xok[s]) xpre[s] = vec4(0.0);
     }
     for (uint k0 = kb; k0 < kb + kspan; k0 += TK) {
-        if (F16_MOE) for (uint i = t; i < TN; i += 256u) Xabs[i] = 0u;
         barrier();
         if (RAW != 0u && (k0 & 255u) == 0u) {
             // commit the prefetched superblock, then start loading the next one (in flight during this superblock)
@@ -206,7 +199,7 @@ void main() {
                     for (uint j = 0u; j < 16u; ++j) w[j] = 0.0;
                 }
                 if (!F16_MOE) for (uint j = 0u; j < 16u; ++j) Wt[16u * hh + j][r >> 2][r & 3u] = w[j];
-                if (F16_MOE) for (uint j = 0u; j < 16u; ++j) Wt16[16u * hh + j][r >> 2u][r & 3u] = float16_t(w[j]);
+                if (F16_MOE) for (uint j = 0u; j < 16u; ++j) Wt16[16u * hh + j][r >> 2u][r & 3u] = float16_t(w[j] * (1.0f / 64.0f));
             }
         } else if (dq16_fmt()) {
             for (uint q = t; q < TM * TK / 16u; q += 256u) {
@@ -219,7 +212,7 @@ void main() {
                     for (uint j = 0u; j < 16u; ++j) w[j] = 0.0;
                 }
                 if (!F16_MOE) for (uint j = 0u; j < 16u; ++j) Wt[16u * hh + j][r >> 2][r & 3u] = w[j];
-                if (F16_MOE) for (uint j = 0u; j < 16u; ++j) Wt16[16u * hh + j][r >> 2u][r & 3u] = float16_t(w[j]);
+                if (F16_MOE) for (uint j = 0u; j < 16u; ++j) Wt16[16u * hh + j][r >> 2u][r & 3u] = float16_t(w[j] * (1.0f / 64.0f));
             }
         } else for (uint s = 0u; s < WS; ++s) {
             uint q = t + 256u * s;
@@ -232,7 +225,7 @@ void main() {
                 for (uint j = 0u; j < 8u; ++j) w[j] = 0.0;
             }
             if (!F16_MOE) for (uint j = 0u; j < 8u; ++j) Wt[ul * 8u + j][r >> 2][r & 3u] = w[j];
-            if (F16_MOE) for (uint j = 0u; j < 8u; ++j) Wt16[ul * 8u + j][r >> 2u][r & 3u] = float16_t(w[j]);
+            if (F16_MOE) for (uint j = 0u; j < 8u; ++j) Wt16[ul * 8u + j][r >> 2u][r & 3u] = float16_t(w[j] * (1.0f / 64.0f));
         }
         if (F16_MOE) {
             for (uint s = 0u; s < XS; ++s) {
@@ -241,11 +234,6 @@ void main() {
                 vec4 v = xpre[s];
                 xcur[s] = vec4((!isnan(v.x) && !isinf(v.x)) ? v.x : 0.0, (!isnan(v.y) && !isinf(v.y)) ? v.y : 0.0,
                                (!isnan(v.z) && !isinf(v.z)) ? v.z : 0.0, (!isnan(v.w) && !isinf(v.w)) ? v.w : 0.0);
-                uint tok = idx % TN;
-                atomicMax(Xabs[tok], floatBitsToUint(abs(xcur[s].x)));
-                atomicMax(Xabs[tok], floatBitsToUint(abs(xcur[s].y)));
-                atomicMax(Xabs[tok], floatBitsToUint(abs(xcur[s].z)));
-                atomicMax(Xabs[tok], floatBitsToUint(abs(xcur[s].w)));
             }
             barrier();
         }
@@ -261,12 +249,10 @@ void main() {
                 Xt[4u * kq + 3u][tok >> 2][tok & 3u] = v.w;
             }
             if (F16_MOE) {
-                float xm = uintBitsToFloat(Xabs[tok]);
-                float xs = (xm > 1e-6f && (!isnan(xm) && !isinf(xm))) ? xm / 64.0f : 1.0f;
-                Xt16[4u * kq][tok >> 2u][tok & 3u] = float16_t(clamp(xcur[s].x / xs, -64.0f, 64.0f));
-                Xt16[4u * kq + 1u][tok >> 2u][tok & 3u] = float16_t(clamp(xcur[s].y / xs, -64.0f, 64.0f));
-                Xt16[4u * kq + 2u][tok >> 2u][tok & 3u] = float16_t(clamp(xcur[s].z / xs, -64.0f, 64.0f));
-                Xt16[4u * kq + 3u][tok >> 2u][tok & 3u] = float16_t(clamp(xcur[s].w / xs, -64.0f, 64.0f));
+                Xt16[4u * kq][tok >> 2u][tok & 3u] = float16_t(clamp(xcur[s].x, -64.0f, 64.0f));
+                Xt16[4u * kq + 1u][tok >> 2u][tok & 3u] = float16_t(clamp(xcur[s].y, -64.0f, 64.0f));
+                Xt16[4u * kq + 2u][tok >> 2u][tok & 3u] = float16_t(clamp(xcur[s].z, -64.0f, 64.0f));
+                Xt16[4u * kq + 3u][tok >> 2u][tok & 3u] = float16_t(clamp(xcur[s].w, -64.0f, 64.0f));
             }
             if (k0 + TK < kb + kspan) {
                 xpre[s] = V4(xa[s] + uint64_t(k0 + TK) * 4u).v[kq];
@@ -298,17 +284,11 @@ void main() {
                     x2[4] = f16vec2(xa.x, xb.x); x2[5] = f16vec2(xa.y, xb.y);
                     x2[6] = f16vec2(xa.z, xb.z); x2[7] = f16vec2(xa.w, xb.w);
                 }
-                for (uint i = 0u; i < RM; ++i)
-                    for (uint j = 0u; j < RN; ++j)
-                        acc16[i][j] = fma(w2[i], x2[j], acc16[i][j]);
+                for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < RN; ++j)
+                    acc16[i][j] = fma(w2[i], x2[j], acc16[i][j]);
             }
-            for (uint j = 0u; j < RN; ++j) {
-                uint tok = (j < 4u ? ty * 4u : 4u * TY + ty * 4u) + (j & 3u);
-                float xm = uintBitsToFloat(Xabs[tok]);
-                float xs = (xm > 1e-6f && (!isnan(xm) && !isinf(xm))) ? xm / 64.0f : 1.0f;
-                for (uint i = 0u; i < RM; ++i)
-                    acc[i][j] += (float(acc16[i][j].x) + float(acc16[i][j].y)) * xs;
-            }
+            for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < RN; ++j)
+                acc[i][j] += (float(acc16[i][j].x) + float(acc16[i][j].y)) * 64.0f;
         } else {
             for (uint k = 0u; k < (KO == 2u ? 1u : TK); ++k) {
                 float wv[RM];
