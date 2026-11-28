@@ -1528,8 +1528,6 @@ fn qsa_sel_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     let score = arena.alloc(g, nblk as usize * 4)?;
     score.write(0, &vec![0f32; nblk as usize]);
     let sel = arena.alloc(g, 8 * k as usize * 4)?;
-    let ubit = arena.alloc(g, ((nblk as usize + 31)/32) * 4)?;
-    ubit.write(0, &vec![0u8; ((nblk as usize + 31)/32) * 4]);
     let mut tickw = vec![0u32; 16 + 12];
     tickw[0] = 1;         // tick_n (rows)
     tickw[1] = 1;         // nout
@@ -1543,8 +1541,8 @@ fn qsa_sel_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     let mut rec = Rec::new(g, false)?;
     rec.begin(g, false)?;
     let p = g.pipe("qsa_sel", &[0u32])?;
-    let push = Push::new().p(score.addr).p(sel.addr).p(ubit.addr).p(tick.addr)
-        .u(nblk).u(k).u(1u32).u(1u32);   // score, sel, ubit, tick, nblk, K, slot, ncap
+    let push = Push::new().p(score.addr).p(sel.addr).p(tick.addr)
+        .u(nblk).u(k).u(1u32).u(1u32);   // score, sel, tick, nblk, K, slot, ncap
     rec.dispatch(g, &p, &push, (1, 1, 1));
     rec.end(g)?;
     let fl = g.fence()?;

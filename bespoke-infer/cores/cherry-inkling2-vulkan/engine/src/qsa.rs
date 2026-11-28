@@ -67,8 +67,6 @@ pub struct Qsa {
     pub score: Slice,
     /// [row][slot][K] i32 selected blocks (-1 pad)
     pub sel: Slice,
-    /// per-row selected-block bitmap (nblk bits), written by qsa_sel
-    pub ubit: Slice,
     /// union header: [0]=U, [1]=nu, entries from 8
     pub uhead: Slice,
     /// indirect dispatch args (12 B)
@@ -131,13 +129,10 @@ impl Qsa {
         // slot); a decode visit appends at most n/4 + 1 blocks per run, so the 64-entry window cannot
         // alias within one visit). L-017's 4-key attn3 mask buffer is gone: attn_qsa reads sel directly.
         let kps = s.alloc(g, nres * QSA_NFULL * 64 * 8 * QSA_DIDX * 4)?;
-        let ubit = s.alloc(g, 8 * QSA_NFULL * ((nblk as usize + 31) / 32) * 4)?;
-        let uhead = warena.alloc(g, 8 + (4 * cfg.kblk as usize + 288) + 8)?;
+        let max_entries = 4 * cfg.kblk as usize + 64;
+        let uhead = warena.alloc(g, (8 + 4 * max_entries) * 4)?;
         let qargs = warena.alloc(g, 12)?;
-        // zero ubit once at boot
-        let z = vec![0u8; 8 * QSA_NFULL * ((nblk as usize + 31) / 32) * 4];
-        ubit.write(0, &z);
-        Ok(Qsa { cfg, nblk, warena, w, kc, kt, qi, score, sel, kps, ubit, uhead, qargs })
+        Ok(Qsa { cfg, nblk, warena, w, kc, kt, qi, score, sel, kps, uhead, qargs })
     }
 
     /// VRAM the caches take for `ctx` tokens on `nres` slots (pool-fit arithmetic).
@@ -149,8 +144,7 @@ impl Qsa {
             + 8 * QSA_NFULL * QSA_HIDX * QSA_DIDX * 4
             + 8 * QSA_NFULL * nblk * 4
             + 8 * QSA_NFULL * cfg.kblk as usize * 4
-            + 8 * QSA_NFULL * ((ctx / QSA_BLK + 31) / 32) * 4
-            + 8 * (4 * cfg.kblk as usize + 288) * 4
+            + 8 * (8 + 4 * (4 * cfg.kblk as usize + 64)) * 4
             + 12
             + nres * QSA_NFULL * 64 * 8 * QSA_DIDX * 4
     }
