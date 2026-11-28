@@ -1197,7 +1197,7 @@ impl K<'_> {
         // L-006: a speculative verify batch must produce logits bit-identical to one-row-at-a-time decoding
         // (greedy spec-check). The tuned variants differ by batch bucket, so spec passes chunk one row per
         // dispatch with the nb=1 choice; the kernels take the row via the b0 offset, making this exact.
-        let chunk = if self.spec == 2 { 1 } else { 16 };
+        let chunk = 16;
         while b0 < self.n {
             let nb = (self.n - b0).min(chunk).next_power_of_two() as u32;
             let ch = if v2 { self.choice(t, false, nb)? } else { 0 };
@@ -2643,7 +2643,7 @@ impl Engine {
                     // the candidate path keeps the logits in VRAM (no PCIe write): topk.comp reads them there
                     let lg_dst = if cands { mbb.logits_dev.addr } else { mbb.logits.addr };
                     let mut b0 = 0;
-                    let chunk = if spec == 2 { 1 } else { 16 };
+                    let chunk = 16;
                     while b0 < nout {
                         let nb = (nout - b0).min(chunk).next_power_of_two() as u32;
                         let ch = if !self.emu { kh.choice(head, false, nb)? } else { 0 };

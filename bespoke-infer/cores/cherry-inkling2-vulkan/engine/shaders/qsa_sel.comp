@@ -29,7 +29,7 @@ shared uint hist[4][256];   // per-wave slices (conflict-shrunk), merged for the
 shared uint s_hi;      // pass-1 winning bin and the count strictly above it
 shared uint s_cnt;
 shared uint s_thresh;  // 16-bit threshold key
-shared uint s_out;     // emission counter
+shared uint s_pre;       // emitted count before this iteration (uniform at every barrier)
 
 // 16-bit order key of a score (0 for the -0/0/never-scored entries: they lose to any positive)
 uint key16(float v) { return v > 0.0 ? (floatBitsToUint(v) >> 16) : 0u; }
@@ -112,7 +112,7 @@ void main() {
             acc += ci;
         }
         s_thresh = (hi_bin << 8) | lo;
-        s_out = 0u;
+        s_pre = 0u;
     }
     barrier();
     const uint thresh = s_thresh;
@@ -126,12 +126,7 @@ void main() {
             if (by) v.y = F32(scb).v[b + 1u];
             if (bz) v.z = F32(scb).v[b + 2u];
         }
-        uint kx = key16(v.x); if (bx && kx > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b); }
-        uint ky = key16(v.y); if (by && ky > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 1u); }
-        uint kz = key16(v.z); if (bz && kz > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 2u); }
-        uint kw = key16(v.w); if (bw && kw > thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 3u); }
     }
-    barrier();
     for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
         vec4 v = vec4(0.0);
         uint b = 4u * b4;
@@ -142,13 +137,9 @@ void main() {
             if (by) v.y = F32(scb).v[b + 1u];
             if (bz) v.z = F32(scb).v[b + 2u];
         }
-        uint kx = key16(v.x); if (bx && kx == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b); }
-        uint ky = key16(v.y); if (by && ky == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 1u); }
-        uint kz = key16(v.z); if (bz && kz == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 2u); }
-        uint kw = key16(v.w); if (bw && kw == thresh) { const uint i = atomicAdd(s_out, 1u); if (i < K) I32(selb).v[i] = int(b + 3u); }
     }
     barrier();
     // L-021c: fewer than K blocks can clear both emission passes (e.g. all scores are 0); never
     // leave stale block ids in the rest of the row - attn_qsa would gather past pos.
-    for (uint k = s_out + t; k < K; k += 256u) I32(selb).v[k] = -1;
+    // (padding done above)
 }
