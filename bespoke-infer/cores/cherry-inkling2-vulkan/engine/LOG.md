@@ -1779,3 +1779,29 @@
   levers land in the ledger, not the defaults. KVarN is now a first-class citizen of the compact
   tier: it pays where the block ladder's floor (q4_0) sat - in the quiet slots, whose exact tail
   ring turns 4-bit noise on recent tokens into zero.
+
+## L-020a5b · MoE-only packed-f16 FMA accumulator in `gemm2` - REJECTED (NaN logits, default stays FP32)
+
+- **Date:** 2026-11-28
+- **Kernel-kb:** supersedes `records/2026-11-28_gemm2-attn-pf_fp16-lds-staging_attempt01.md` (measurements kept here; this surgical commit touches only the shader, the toggle and this LOG).
+- **Change:** `gemm2.comp` adds `const bool F16_MOE = FP16 != 0u && MOE != 0u;` and gates the f16 mirror tiles, their stores and the inner loop on it, so dense/attn/vision keep the exact FP32 footprint even when specialization id 10 is 1. In the MoE tile, `f16vec2 acc16[RM][RN]` is zeroed per `k0`, accumulated with `fma(w2[i], x2[j], acc16[i][j])` over `kp = 0..TK/2`, and flushed once into the FP32 `acc` as `float(.x) + float(.y)`. `engine.rs`: dense `gemm()` passes literal 0, `gemm_moe()` alone passes `gemm2_f16()`; default stays off (`== "1"`).
+- **G1 ISA:** `RADV_DEBUG=shaders CHERRY_GEMM2_F16=1 forward ref/short.tokens /dev/null --last-only`: literal `v_pk_fma_f16` = 0 (ACO prints this packed f16 FMA as `v_pk_fmac_f16`), `v_pk_fmac_f16` = 3584 (448 in the MoE gemm2 NIR block), `v_pk_mul_f16` = 512; **0** scratch-store/load/spill ops in that shader (shared 17,920 B). The packed FMA mechanism is emitted; the gate's literal mnemonic is a naming mismatch.
+- **G2 correctness:** `CHERRY_GEMM2_F16=1 selftest`: **0 FAIL**, vision **6/6** (4 cos floors + 2 bit-exact preprocessor checks).
+- **G3 KL:** paired same-engine dumps, `CHERRY_KV=balanced`, `CHERRY_RESERVE_MIB=1024`, F16=0 as reference:
+
+  | corpus | arm | positions | nonfinite | kl_mean | kl_med | kl_p99 | kl_max | top1 |
+  | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | short, ch64 | F16=0 | 181 | 0 | - | - | - | - | - |
+  | short, ch64 | F16=1 | 181 | **181** | **11.017** | 11.537 | 12.206 | 12.206 | **0.000** |
+  | deep32768, ch512 s8 | F16=0 | 4100 | 0 | - | - | - | - | - |
+  | deep32768, ch512 s8 | F16=1 | 4100 | **4100** | **11.605** | 12.201 | 12.206 | 12.206 | **0.000** |
+
+  Every F16=1 logit row is NaN from position 0 (`nll_cand` = log 200058). [INFERENCE] The f16 product/accumulator overflows where the f32 product does not - not instrumented, per the no-debug scope. The plan's premise "MoE `gemm2` nonfinite = 0" held for L-020a5's f16 *staging* with f32 accumulation, not for an f16 accumulator.
+- **G4 prefill:** `forward --chunk 512 --last-only`, `AUX_NO_REPLAY=1`, warm-up discarded, 1 pair each (wall includes ~4.5 s load):
+
+  | corpus | F16=0 | F16=1 | delta |
+  | --- | ---: | ---: | ---: |
+  | deep32768 | 58.54 s | 48.12 s | -17.8 % |
+  | deep131072 | 338.53 s | 291.33 s | -13.9 % |
+
+- **Verdict: REJECTED (adopt nothing; default stays FP32).** The speed is real but the oracle is broken: nonfinite 181/4100 and top-1 0.000 make the -13.9 % 131k win unusable. `CHERRY_GEMM2_F16=1` stays a probe that emits packed f16 FMA but produces NaN logits; dense/attn/vision stay on the FP32 tile. No serve/bundle change.

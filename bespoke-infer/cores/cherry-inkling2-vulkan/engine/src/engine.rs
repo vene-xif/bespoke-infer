@@ -1215,7 +1215,7 @@ impl K<'_> {
     pub fn gemm(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, label: &'static str) -> Result<()> {
         let ks = split_k(t.rows(), t.k());
         ensure!(ks == 1 || ks * NMAX * t.rows() * 4 <= self.c.bufs.gsplit.bytes, "split-K buffer too small");
-        let p = self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32, 0, 0, 8, wskip(), gemm2_f16()])?;
+        let p = self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32, 0, 0, 8, wskip(), 0])?;
         let push = Push::new()
             .p(t.addr)
             .p(x)

@@ -8,7 +8,7 @@
 // from the routed pair list.
 #include "dq.glsl"
 #extension GL_KHR_shader_subgroup_ballot : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require   // L-020a5: packed-f16 LDS tiles
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require   // L-020a5b: packed-f16 MoE tiles
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint FMT = 0u;
 layout(constant_id = 1) const uint MOE = 0u;
@@ -20,22 +20,19 @@ layout(constant_id = 5) const uint KS = 1u;     // dense split-K: grid z = K sli
 layout(constant_id = 7) const uint KO = 0u;     // timing knock-outs: 1 = no decode math, 2 = 1/TK of the FMA loop
 layout(constant_id = 6) const uint RAW = 0u;
 layout(constant_id = 9) const uint WSKIP = 1u;   // waves whose tokens all lie past n_tok skip the math    // IQ2 / IQ3 experts: stage each row's raw superblock in shared memory
-layout(constant_id = 10) const uint FP16 = 0u;   // L-020a5: stage tiles as f16 and dot with f32 accumulators (v_dot2_f32_f16)
+layout(constant_id = 10) const uint FP16 = 0u;   // L-020a5b: MoE-only f16 tile + f16 FMA acc (v_pk_fma_f16); dense/attn FP32
 const uint TY = 256u / TX;                      // threads along tokens (TN = RN TY)
 const uint TM = RM * TX;
 const uint TN = RN * TY;
 shared vec4 Wt[TK][TM / 4u];
 shared vec4 Xt[TK][TN / 4u];
-// L-020a5: packed-f16 mirror of the tiles, same [k][row/4][row%4] bank-safe layout (half the LDS, half the
-// LDS traffic per FMA); sized 1x1 when FP16 = 0 so the FP32 build's footprint is unchanged
-shared f16vec4 Wt16[FP16 != 0u ? TK : 1u][FP16 != 0u ? TM / 4u : 1u];
-shared f16vec4 Xt16[FP16 != 0u ? TK : 1u][FP16 != 0u ? TN / 4u : 1u];
-// f16 pair -> f32 dot: no FP16 accumulator (dot(f16vec2,f16vec2) would accumulate in f16); ACO is expected
-// to fuse the convert-multiply-adds into v_dot2_f32_f16 (ISA gate in the L-020a5 record)
-float dot_f32_f16_(f16vec2 a, f16vec2 b) {
-    vec2 af = vec2(a), bf = vec2(b);        // f16 -> f32, then f32 dot; no FP16 accumulator
-    return af.x * bf.x + af.y * bf.y;
-}
+// L-020a5b: packed-f16 mirror of the MoE tiles, same [k][row/4][row%4] bank-safe layout (half the LDS,
+// half the LDS traffic per FMA); sized 1x1 unless FP16 = 1 AND MOE = 1, so the dense build's footprint is unchanged
+const bool F16_MOE = FP16 != 0u && MOE != 0u;
+shared f16vec4 Wt16[F16_MOE ? TK : 1u][F16_MOE ? TM / 4u : 1u];
+shared f16vec4 Xt16[F16_MOE ? TK : 1u][F16_MOE ? TN / 4u : 1u];
+// One TK-step tile accumulates in f16 pairs (fma(f16vec2,...) -> v_pk_fma_f16) and flushes to the FP32
+// accumulator once per step; ACO is expected to keep the f16 pairs packed end to end (ISA gate in L-020a5b).
 const uint DQ16_GRID_ = FMT == 6u ? 512u : FMT == 7u ? 1024u : FMT == 8u ? 2048u : FMT == 9u ? 256u : 288u;
 shared uint WT[DQ16_GRID_ + 128u];
 #include "dq16.glsl"
@@ -200,7 +197,7 @@ void main() {
                     for (uint j = 0u; j < 16u; ++j) w[j] = 0.0;
                 }
                 for (uint j = 0u; j < 16u; ++j) Wt[16u * hh + j][r >> 2][r & 3u] = w[j];
-                if (FP16 != 0u) for (uint j = 0u; j < 16u; ++j) Wt16[16u * hh + j][r >> 2u][r & 3u] = float16_t(w[j]);
+                if (F16_MOE) for (uint j = 0u; j < 16u; ++j) Wt16[16u * hh + j][r >> 2u][r & 3u] = float16_t(w[j]);
             }
         } else if (dq16_fmt()) {
             for (uint q = t; q < TM * TK / 16u; q += 256u) {
@@ -213,7 +210,7 @@ void main() {
                     for (uint j = 0u; j < 16u; ++j) w[j] = 0.0;
                 }
                 for (uint j = 0u; j < 16u; ++j) Wt[16u * hh + j][r >> 2][r & 3u] = w[j];
-                if (FP16 != 0u) for (uint j = 0u; j < 16u; ++j) Wt16[16u * hh + j][r >> 2u][r & 3u] = float16_t(w[j]);
+                if (F16_MOE) for (uint j = 0u; j < 16u; ++j) Wt16[16u * hh + j][r >> 2u][r & 3u] = float16_t(w[j]);
             }
         } else for (uint s = 0u; s < WS; ++s) {
             uint q = t + 256u * s;
@@ -226,7 +223,7 @@ void main() {
                 for (uint j = 0u; j < 8u; ++j) w[j] = 0.0;
             }
             for (uint j = 0u; j < 8u; ++j) Wt[ul * 8u + j][r >> 2][r & 3u] = w[j];
-            if (FP16 != 0u) for (uint j = 0u; j < 8u; ++j) Wt16[ul * 8u + j][r >> 2u][r & 3u] = float16_t(w[j]);
+            if (F16_MOE) for (uint j = 0u; j < 8u; ++j) Wt16[ul * 8u + j][r >> 2u][r & 3u] = float16_t(w[j]);
         }
         for (uint s = 0u; s < XS; ++s) {
             uint idx = t + 256u * s;
@@ -237,7 +234,7 @@ void main() {
             Xt[4u * kq + 1u][tok >> 2][tok & 3u] = v.y;
             Xt[4u * kq + 2u][tok >> 2][tok & 3u] = v.z;
             Xt[4u * kq + 3u][tok >> 2][tok & 3u] = v.w;
-            if (FP16 != 0u) {
+            if (F16_MOE) {
                 Xt16[4u * kq][tok >> 2u][tok & 3u] = float16_t(v.x);
                 Xt16[4u * kq + 1u][tok >> 2u][tok & 3u] = float16_t(v.y);
                 Xt16[4u * kq + 2u][tok >> 2u][tok & 3u] = float16_t(v.z);
@@ -251,8 +248,10 @@ void main() {
         barrier();
         // a wave whose tokens all lie past n_tok skips the math (partly filled expert items: ~40 % of the slots)
         if (WSKIP != 0u && wave_tok0 >= n_tok) continue;
-        if (FP16 != 0u) {
-            // K in pairs: one LDS vec4 read serves two K values per row group; acc stays FP32
+        if (F16_MOE) {
+            // K in pairs: one LDS vec4 read serves two K values per row group; one f16 tile per TK step
+            f16vec2 acc16[RM][RN];
+            for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < RN; ++j) acc16[i][j] = f16vec2(0.0);
             for (uint kp = 0u; kp < (KO == 2u ? 1u : TK / 2u); ++kp) {
                 f16vec2 w2[RM], x2[RN];
                 for (uint gq = 0u; gq < RM / 4u; ++gq) {
@@ -273,8 +272,10 @@ void main() {
                 }
                 for (uint i = 0u; i < RM; ++i)
                     for (uint j = 0u; j < RN; ++j)
-                        acc[i][j] += dot_f32_f16_(w2[i], x2[j]);
+                        acc16[i][j] = fma(w2[i], x2[j], acc16[i][j]);
             }
+            for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < RN; ++j)
+                acc[i][j] += float(acc16[i][j].x) + float(acc16[i][j].y);
         } else {
             for (uint k = 0u; k < (KO == 2u ? 1u : TK); ++k) {
                 float wv[RM];
