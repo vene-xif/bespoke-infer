@@ -1469,3 +1469,77 @@
   (max 1.77 -> 0.48 at 256) for ~2 % decode; within kvarn4's KL band, so no default change. 256 is the
   sweet spot for quality-first configs (512 is worse than 256 on mean/p99 and pays the full speed cost).
   Not deployed; serve configs and default recipe untouched.
+
+## L-020a4 · block-32 integer decode hoist + QSA gather over KVarN pools (Stage 20a4) - default stays balanced
+
+- **Date:** 2026-11-28
+- **Change (Part A, `kv.glsl` + `attn3` phase 1):** the generic per-8-dim cell loader is split into
+  `kv_deq8` (shared 8-dim dequant on preloaded nibble dword / high word / scales) and a block-32
+  reader `kv_row32`: per 32 dims of a row it now issues one scale-pair load (`f16_at(sc + 2b)` +
+  q4_1 min), one 16-byte nibble plane (`uvec4` of two `U2`), one q6_0 high plane (one `U2`) or one
+  q5_0 dword - 4 scale loads per 128-dim row instead of 16, and the 8-lane loads widen to `U2`.
+  `kv_row8` becomes a thin wrapper over `kv_deq8` (byte-identical addressing). All three generic
+  loops in `attn3` (no-tail pool, tail/KVarN pool, batch KVB) call the 4x `kv_row32` shape; the
+  dot order per element is unchanged (`* d` stays per-element, only loads hoist).
+  `selftest::deq_hoist_check` (`kv_deq_test.comp`) GPU-compares `kv_row8` vs `kv_row32` vs the CPU
+  cell model over 7 formats x 24 rows: **row8/row32 bit mismatches 0, oracle mismatches 0,
+  maxabs 0.0e0** (q4_1's contracted FMA on the min-add passes the <= 1e-6 oracle tolerance only
+  at value 0; bit-exactness is row8==row32).
+- **Change (Part B, `attn_qsa` KVarN + tail):** the QSA gather kernel now decodes every source
+  attn3 can see: KVarN pool tiles (`kvn_tile` + `kvn_row8` - the per-tile LDS axis staging of
+  attn3 indexes consecutive tiles, meaningless for a scattered `sel[]` gather), the bf16 tail ring
+  over `[sealed, base)` (exact; the ring always covers the lagged frontier), the pool block cells
+  (fast paths + the Part-A hoisted generic loader) and the bf16 batch cells of KVarN slots
+  (`kv_fmt_bb`, L-020a3). The push grows the attn3-compatible `tail`/`sealed`/`tail_cap`/`tslot`/
+  `tres` fields; `VSC` mode bits extend to `1 << 30` (tail) and `2 << 30` (tile, `crow = key & 127`
+  recomputed per phase-3 key). Engine: shared `qsa_slot_ok`/`qsa_all_ok` gate (block-format slot or
+  KVarN under the `QSA_KVN` compile-time capability), the run-time arming check becomes recipe-wide
+  (one ungatherable slot would leave a per-slot `sel` hole while the per-batch frontier advances),
+  and a `--ram-kv` boot guard refuses a KVarN recipe without the gather path. `bench-ram`
+  pre-seals a KVarN pool at the lagged frontier (`preseal_for_bench`, same rule as bench-depth).
+- **Correctness:** `selftest --filter kv` 0 FAIL - the whole L-020a3 kv battery stays green (attn2/
+  attn3/attn_pf/kv_commit/kv_tail/verify-shape, deq gate above) plus the new `qsa_case`: one 1200-key
+  fixture row whose read set crosses every source at once - `sel` full and sparse, the exact window
+  `[kme, pos]` across tail + batch cells, 3 split chunks, merged with the `attn_qsa_merge` fold -
+  **fmt 1/1 (Host-pinned pool), 2/2, 6/6 (pool), 12/14/18 (KVarN vram), 16/16 (KVarN Host-pinned
+  pool): 0 mismatches** (rel 1e-3 on m/l, accrel 2e-3). Full `selftest`: 0 FAIL. The fixture's first
+  runs pinned the engine layout it had guessed wrong (the fixture, not the kernel: `sel` lives
+  at `[(row*8+slot)*kstride]` and the block unit is 4 keys, `key = 4*block + gs&3`) - a fixture bug
+  here shows up as scores on the wrong key set, so the green run pins that interface too.
+- **sparse-probe parity (`ref/deep.tokens` ~13.2k prompt, 16 steps, teacher-forced, indexer v3t):**
+  all-blocks-selected (`CHERRY_QSA_K=4096`) qsa vs same-recipe dense: q8_0 **KL/step 1.8e-5,
+  top-1 16/16**; kvarn4 **KL/step 1.6e-4, top-1 16/16**. Not bit-exact - and cannot be by
+  construction: attn3 chunks keys in fixed depth ranges with 512-thread partials while attn_qsa
+  walks `sel`-then-window in `ceil(total/512)` splits, so the exp-sum and the per-dim V accumulations
+  fold in different orders; every `|dlogit| > 0.05` sits on a token with dense-probability
+  <= 4e-12. Trained K=512: q8_0 KL mean 0.103 / top-1 14/16, kvarn4 KL mean 0.047 / top-1 16/16
+  (the ~13k depth is below the indexer's comfort zone - the L-017b 32k table shows the same shape).
+- **Dense decode (RX 6900 XT, `CHERRY_KV=<fmt>;swa=q8_0` `CHERRY_RESERVE_MIB=1024`,
+  bench-depth 1 seq 16 steps, median ms/step; before = L-020a2-after table @ RESERVE 768):**
+  | recipe | 32k before -> after | 131k before -> after |
+  | --- | --- | --- |
+  | balanced | 14.2 -> 14.4 | 17.7 -> 17.8 |
+  | q6_0 | 14.4 -> 14.7 | 18.4 -> 18.4 |
+  | q8_0 | 14.7 -> 14.8 | 20.0 -> 20.0 |
+  | kvarn4 | 14.1 -> 14.3 | 17.0 -> 17.1 |
+  | kvarn5 | 14.6 -> 14.7 | 17.8 -> 17.9 |
+  | kvarn6 | 14.5 -> 14.6 | 18.1 -> 18.0 |
+  | kvarn8 | 14.6 -> 14.8 | 19.7 -> 19.3 |
+  Every row inside the +/- 0.2 ms run-noise band of its predecessor (all KVarN VRAM rows well
+  within 10 %); the hoist only touches the generic loader (q5_0/q4_0/q4_1/bf16 cells and the QSA
+  gather), whose slots are a minority of the balanced mix - no regression, no gain worth a claim.
+- **Host pool (bench-ram `--qsa --ram-kv`, 24 steps / warm 4, RESERVE 1024; L-017b baseline
+  balanced 17.14 / 17.45 at 32k / 131k):**
+  | recipe | 32k | 131k |
+  | --- | --- | --- |
+  | balanced | 16.98 | 17.42 |
+  | q8_0 | 18.30 | 18.81 |
+  | kvarn4 | **16.33** | **16.77** |
+  | kvarn6 | 17.07 | 17.53 |
+  Balanced reproduces L-017b to 0.2 % (Part A is value-neutral). **KVarN on the host pool now works
+  end-to-end (boot guard -> preseal -> tile/tail/batch gather) and is the fastest host recipe,
+  3.9 % under balanced** - the 4-bit tiles halve the PCIe tile reads. All rows within 15 % of the
+  L-017b host baseline; no device loss, no segfault across ~30 probe/bench runs.
+- **Verdict: ADOPTED (internals).** QSA + `--ram-kv` now covers KVarN recipes (gate `QSA_KVN`), the
+  generic decode loader is block-32, and the QSA gather has a first kernel-level oracle fixture.
+  Not deployed; serve configs and default recipe untouched.

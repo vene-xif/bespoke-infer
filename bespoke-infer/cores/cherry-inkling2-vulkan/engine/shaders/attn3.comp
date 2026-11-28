@@ -250,15 +250,21 @@ void main() {
                     }
                 }
             } else {
-                // the other block formats (bf16 / q5_0 / q4_0 / q4_1 / iq4_nl): a loader per 8 dims
+                // the other block formats (bf16 / q5_0 / q4_0 / q4_1 / iq4_nl): the block-32 loader
+                // (L-020a4: f16 scales / nibble / high-bit planes load once per 32 dims, not per 8;
+                // same per-8 dot order -> bit-identical to the 16 x kv_row8 loop it replaces)
                 uint64_t ksc = bat_scale(kpl, cap, 0u, g, idx);
-                for (uint l = 0u; l < 16u; ++l) {
-                    float v[8];
-                    kv_row8(KQ, kd, ksc, l, v);
-                    vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
-                    d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
-                    d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
-                    d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                for (uint b32 = 0u; b32 < 4u; ++b32) {
+                    float vw[32];
+                    kv_row32(KQ, kd, ksc, b32, vw);
+                    for (uint j = 0u; j < 4u; ++j) {
+                        uint l = 4u * b32 + j;
+                        vec4 a = vec4(vw[8u * j], vw[8u * j + 1u], vw[8u * j + 2u], vw[8u * j + 3u]),
+                             bb = vec4(vw[8u * j + 4u], vw[8u * j + 5u], vw[8u * j + 6u], vw[8u * j + 7u]);
+                        d0 += dot(a, QS[0][2u * l]) + dot(bb, QS[0][2u * l + 1u]);
+                        d1 += dot(a, QS[1][2u * l]) + dot(bb, QS[1][2u * l + 1u]);
+                        d2 += dot(a, QS[2][2u * l]) + dot(bb, QS[2][2u * l + 1u]);
+                    }
                 }
             }
         } else {
@@ -292,12 +298,17 @@ void main() {
                     cache_loc(cc, pt, rs, 0u, key, kpl, cap, idx);
                     uint64_t kd = bat_data(kpl, cap, 0u, g, idx);
                     uint64_t ksc = bat_scale(kpl, cap, 0u, g, idx);
-                    for (uint l = 0u; l < 16u; ++l) {
-                        kv_row8(KQ, kd, ksc, l, v);
-                        vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
-                        d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
-                        d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
-                        d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                    for (uint b32 = 0u; b32 < 4u; ++b32) {   // block-32 loader (L-020a4, as above)
+                        float vw[32];
+                        kv_row32(KQ, kd, ksc, b32, vw);
+                        for (uint j = 0u; j < 4u; ++j) {
+                            uint l = 4u * b32 + j;
+                            vec4 a = vec4(vw[8u * j], vw[8u * j + 1u], vw[8u * j + 2u], vw[8u * j + 3u]),
+                                 bb = vec4(vw[8u * j + 4u], vw[8u * j + 5u], vw[8u * j + 6u], vw[8u * j + 7u]);
+                            d0 += dot(a, QS[0][2u * l]) + dot(bb, QS[0][2u * l + 1u]);
+                            d1 += dot(a, QS[1][2u * l]) + dot(bb, QS[1][2u * l + 1u]);
+                            d2 += dot(a, QS[2][2u * l]) + dot(bb, QS[2][2u * l + 1u]);
+                        }
                     }
                 }
             } else if (key < base) {
@@ -314,12 +325,17 @@ void main() {
                 uint idx = r0 + (key - base);
                 uint64_t kd = bat_data(kpl, p.nmax, 0u, g, idx);
                 uint64_t ksc = bat_scale(kpl, p.nmax, 0u, g, idx);
-                for (uint l = 0u; l < 16u; ++l) {
-                    kv_row8(KVB, kd, ksc, l, v);
-                    vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
-                    d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
-                    d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
-                    d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                for (uint b32 = 0u; b32 < 4u; ++b32) {   // block-32 loader (L-020a4; KVB == 0 bf16 for KVarN slots)
+                    float vw[32];
+                    kv_row32(KVB, kd, ksc, b32, vw);
+                    for (uint j = 0u; j < 4u; ++j) {
+                        uint l = 4u * b32 + j;
+                        vec4 a = vec4(vw[8u * j], vw[8u * j + 1u], vw[8u * j + 2u], vw[8u * j + 3u]),
+                             bb = vec4(vw[8u * j + 4u], vw[8u * j + 5u], vw[8u * j + 6u], vw[8u * j + 7u]);
+                        d0 += dot(a, QS[0][2u * l]) + dot(bb, QS[0][2u * l + 1u]);
+                        d1 += dot(a, QS[1][2u * l]) + dot(bb, QS[1][2u * l + 1u]);
+                        d2 += dot(a, QS[2][2u * l]) + dot(bb, QS[2][2u * l + 1u]);
+                    }
                 }
             }
         }

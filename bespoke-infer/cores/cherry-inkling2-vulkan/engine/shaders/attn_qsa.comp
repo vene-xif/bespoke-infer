@@ -11,17 +11,21 @@
 // part buffer) that attn_qsa_merge folds with the sink logit. nch = ceil((4*min(K, nblk_g_max) + 3)/CK)
 // is constant per visit: the work is O(K) regardless of depth (32k or 512k), and every unselected KV
 // row is never read (that is the PCIe win on the host-resident pool).
-// Key sources exactly as attn3's no-tail path: key < base from the pool pages (device OR the pinned
-// host arena - Cache.base is a plain device address either way, L-017 Phase B), key >= base from the
-// batch planes. KVarN / tail-ring slots never dispatch this kernel (engine gates tail_cap == 0 and
-// spec < 12, so the kvn / tail branches of attn3 are dead code here and were dropped).
+// Key sources exactly as attn3 (L-020a4: every source attn3 can see - the engine gate qsa_slot_ok
+// and the arming check agree on what this kernel decodes): key < sealed from the pool pages (block
+// formats, or KVarN tiles decoded with the portable kvn_row8 loader - attn3's per-tile LDS axis
+// staging cannot index a scattered sel[] gather), sealed <= key < base from the bf16 tail ring
+// (exact; the seal frontier is held back by seal_lag <= tail_cap - 640, and every selected key is
+// below the always-exact window kme, so no selected sealed key falls outside the ring), key >= base
+// from the batch planes. The pool pages may be the pinned host arena (L-017 Phase B): Cache.base is
+// a plain device address either way, no extra addressing.
 #include "kv.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
-    uint64_t q, tab, bkv, base, part, tick, page_bytes, slot_off, sel;
+    uint64_t q, tab, bkv, base, part, tick, tail, page_bytes, slot_off, sealed, sel;
     uint nmax, slot, nsw, ring, nblk, kstride, nch;
-    uint extent;
+    uint extent, tail_cap, tslot, tres;
     float scale;
 } p;
 // KQ / VQ / KVB / VVB (constant_id 0..3) come from kv.glsl, exactly as in attn3.
@@ -34,8 +38,19 @@ shared vec4 QS[3][32];
 shared float S[3][KMAX];
 shared float red[3][4];
 shared float acc2[NSUB][16][24];
-shared uint64_t VAD[KMAX];          // V row data address per key
-shared uint VSC[KMAX];              // mode << 30 | scale byte offset from VAD (0: pool, 3: batch)
+shared uint64_t VAD[KMAX];          // V row data address (or KVarN tile address) per key
+shared uint VSC[KMAX];              // mode << 30 | scale byte offset from VAD (mode: 0 block, 1 tail, 2 KVarN, 3 batch)
+
+// the bf16 tail row address of (res, kv, kvh, key) of this visit's tail slot (identical to attn3.comp)
+uint64_t tail_row(uint res, uint kv, uint kvh, uint key) {
+    return p.tail + uint64_t(res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 2048u) + uint64_t(kv) * (p.tail_cap * 2048u) + uint64_t(key % p.tail_cap) * 2048ul + uint64_t(kvh) * 256ul;
+}
+// slot -> key, one source of truth for all three phases: slots [0, 4*n_sel) walk the sel block list
+// (4 contiguous keys per block), slots past it walk the exact window
+uint qsa_key(uint gs, uint n_sel, uint kme, uint64_t selb) {
+    return gs < 4u * n_sel ? 4u * uint(I32(selb + uint64_t(gs >> 2u) * 4ul).v[0]) + (gs & 3u)
+                           : kme + (gs - 4u * n_sel);
+}
 
 void main() {
     uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y, r = gl_WorkGroupID.z;
@@ -45,6 +60,9 @@ void main() {
     uint64_t pt = row_pt(p.tick, r);
     uint rs = row_ring(p.tick, r);
     Cache cc = Cache(p.base, p.page_bytes, p.slot_off, 0u, p.slot, p.nsw, p.ring);
+    // the KVarN seal boundary of this row's sequence (identical to attn3.comp:115): for a block-format
+    // slot kvn_fmt(KQ) is false and sealed == base, so the tail / tile branches are inert
+    uint sealed = kvn_fmt(KQ) ? U32(p.sealed).v[row_seq(p.tick, r) * 8u + p.slot] : base;
     // the read list, EXACTLY the set attn3's spm path reads (KL/top-1 parity with L-017):
     //   - every selected block's keys BELOW kme (blocks at/past the window boundary contribute nothing
     //     here - their keys come from the window, each key exactly once), and
@@ -76,16 +94,38 @@ void main() {
         bool valid = slot < nk;
         uint key = 0u;
         if (valid) {
-            if (gs < 4u * n_sel) {
-                key = 4u * uint(I32(selb + uint64_t(gs >> 2) * 4ul).v[0]) + (gs & 3u);
-                valid = key < kme;   // at/past the window: the window walk reads it, not this slot
-            } else {
-                key = kme + (gs - 4u * n_sel);
-            }
+            key = qsa_key(gs, n_sel, kme, selb);
+            if (gs < 4u * n_sel) valid = key < kme;   // at/past the window: the window walk reads it, not this slot
         }
         float s[3] = float[](-1e30, -1e30, -1e30);
         if (valid) {
             float d0 = 0.0, d1 = 0.0, d2 = 0.0;
+            if (key < sealed && kvn_fmt(KQ)) {
+                // L-020a4: KVarN pool tile, portable per-key loader (kvn_row8 fetches the tile's
+                // axis once per 8-dim group and reuses them across the three query heads; attn3's
+                // per-tile LDS axis staging indexes consecutive tiles, meaningless for a gather)
+                uint64_t tl = kvn_tile(cc, pt, 0u, key, g);
+                uint crow = key & 127u;
+                for (uint l = 0u; l < 16u; ++l) {
+                    float v[8];
+                    kvn_row8(KQ, tl, crow, l, true, v);
+                    vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
+                    d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
+                    d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
+                    d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                }
+            } else if (key >= sealed && key < base) {
+                // L-020a4: bf16 tail ring [sealed, base), exact values (identical to attn3's tail path)
+                uint64_t tr = tail_row(row_seq(p.tick, r), 0u, g, key);
+                for (uint l = 0u; l < 16u; ++l) {
+                    float v[8];
+                    tail_row8(tr, l, v);
+                    vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
+                    d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
+                    d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
+                    d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                }
+            } else {
             uint64_t kpl;
             uint cap, idx;
             if (key < base) {
@@ -94,6 +134,10 @@ void main() {
                 kpl = batch_plane(p.bkv, p.nmax, 0u);
                 cap = p.nmax; idx = r0 + (key - base);
             }
+            // block-format sources: the pool plane carries KQ (kvn_fmt(KQ) was routed above, so KQ < 12
+            // here), the batch planes kv_fmt_bb(0u) = KVB (== KQ unless the slot is KVarN, whose batch
+            // cells are bf16 - L-020a3). The q8_0 / q6_0 fast paths are identical for both (KVB == KQ);
+            // the generic loader picks the format per source.
             uint64_t kd = bat_data(kpl, cap, 0u, g, idx);
             uvec2 ksc = U2(bat_scale(kpl, cap, 0u, g, idx)).v[0];
             vec4 ks = vec4(unpackHalf2x16(ksc.x), unpackHalf2x16(ksc.y));
@@ -130,16 +174,23 @@ void main() {
                     }
                 }
             } else {
-                // the other block formats (bf16 / q5_0 / q4_0 / q4_1 / iq4_nl): a loader per 8 dims
-                uint64_t ksc = bat_scale(kpl, cap, 0u, g, idx);
-                for (uint l = 0u; l < 16u; ++l) {
-                    float v[8];
-                    kv_row8(KQ, kd, ksc, l, v);
-                    vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
-                    d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
-                    d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
-                    d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                // the other block formats (bf16 / q5_0 / q4_0 / q4_1 / iq4_nl): the block-32 loader
+                // (L-020a4: scales / planes load once per 32 dims; same dot order as the 16 x kv_row8 loop)
+                uint64_t ksc64 = bat_scale(kpl, cap, 0u, g, idx);
+                uint kfmt = key < base ? KQ : kv_fmt_bb(0u);
+                for (uint b32 = 0u; b32 < 4u; ++b32) {
+                    float vw[32];
+                    kv_row32(kfmt, kd, ksc64, b32, vw);
+                    for (uint j = 0u; j < 4u; ++j) {
+                        uint l = 4u * b32 + j;
+                        vec4 a = vec4(vw[8u * j], vw[8u * j + 1u], vw[8u * j + 2u], vw[8u * j + 3u]),
+                             bb = vec4(vw[8u * j + 4u], vw[8u * j + 5u], vw[8u * j + 6u], vw[8u * j + 7u]);
+                        d0 += dot(a, QS[0][2u * l]) + dot(bb, QS[0][2u * l + 1u]);
+                        d1 += dot(a, QS[1][2u * l]) + dot(bb, QS[1][2u * l + 1u]);
+                        d2 += dot(a, QS[2][2u * l]) + dot(bb, QS[2][2u * l + 1u]);
+                    }
                 }
+            }
             }
             uint dist = min(pos - key, p.extent);
             uint64_t tabr = (uint64_t(r) * 24u + g * 3u) * (p.extent + 1u) + dist;
@@ -175,16 +226,27 @@ void main() {
     }
     barrier();
     for (uint h = 0u; h < 3u; ++h) lsum[h] = (red[h][0] + red[h][1]) + (red[h][2] + red[h][3]);
-    // stage the V addressing of the chunk (pool | batch, formats per source)
+    // stage the V addressing of the chunk (pool block | KVarN tile | bf16 tail | batch, four modes
+    // exactly as attn3.comp's stage_v; keys via qsa_key - the one slot -> key source of truth)
     for (uint j = t; j < nk; j += 256u) {
         uint gs = s0 + j;
-        uint key = gs < 4u * n_sel ? 4u * uint(I32(selb + uint64_t(gs >> 2) * 4ul).v[0]) + (gs & 3u) : kme + (gs - 4u * n_sel);
-        if (key < base) {
-            uint64_t vpl; uint cap, idx;
-            cache_loc(cc, pt, rs, 1u, key, vpl, cap, idx);
-            uint64_t d = bat_data_f(vpl, cap, VQ, g, idx);
-            VAD[j] = d;
-            VSC[j] = uint(bat_scale_f(vpl, cap, VQ, g, idx) - d);
+        uint key = qsa_key(gs, n_sel, kme, selb);
+        if (key < sealed) {
+            if (kvn_fmt(VQ)) {
+                VAD[j] = kvn_tile(cc, pt, 1u, key, g);
+                VSC[j] = 2u << 30;
+            } else {
+                uint64_t vpl; uint cap, idx;
+                cache_loc(cc, pt, rs, 1u, key, vpl, cap, idx);
+                uint64_t d = bat_data_f(vpl, cap, VQ, g, idx);
+                VAD[j] = d;
+                VSC[j] = uint(bat_scale_f(vpl, cap, VQ, g, idx) - d);
+            }
+        } else if (key < base && p.tail_cap != 0u) {
+            // the tail ring only exists for tail_cap > 0 (KVarN slots: sealed < base; block recipes have
+            // sealed == base, so the branch is unreachable there exactly as in attn3's stage_v)
+            VAD[j] = tail_row(row_seq(p.tick, r), 1u, g, key);
+            VSC[j] = 1u << 30;
         } else {
             uint64_t kp = batch_plane(p.bkv, p.nmax, 1u);
             uint idx = r0 + (key - base);
@@ -205,6 +267,12 @@ void main() {
         uint mode = VSC[j] >> 30;
         if (mode == 0u) {
             kv_row8(VQ, vd, vd + (VSC[j] & ((1u << 30) - 1u)), l, vf);
+        } else if (mode == 1u) {
+            tail_row8(vd, l, vf);
+        } else if (mode == 2u) {
+            // KVarN tile: the row-in-tile index is the key's position inside its 128-key tile
+            uint crow = qsa_key(s0 + j, n_sel, kme, selb) & 127u;
+            kvn_row8(VQ, vd, crow, l, false, vf);
         } else {
             kv_row8(kv_fmt_bb(1u), vd, vd + (VSC[j] & ((1u << 30) - 1u)), l, vf);
         }

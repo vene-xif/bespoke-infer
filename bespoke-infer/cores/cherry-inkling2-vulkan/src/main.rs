@@ -916,6 +916,11 @@ fn main() -> Result<()> {
             // nothing to copy out: the whole context exists only as zero-filled host pages
             e.qsa_ram_evict(0, pages)?;
             e.qsa_advance(0, depth as u32);
+            // L-020a4: a KVarN recipe on a host pool needs the seal frontier pre-sealed (see
+            // `preseal_for_bench`): without it the decode reads its whole context from the tail ring
+            if e.card.kvf.kvarn() {
+                e.preseal_for_bench(0, depth as u32);
+            }
             let mut tavg = 0.0f64;
             for si in 0..steps {
                 let pos = (depth + si) as u32;

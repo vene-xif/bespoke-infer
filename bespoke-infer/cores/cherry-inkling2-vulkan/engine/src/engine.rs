@@ -116,6 +116,11 @@ pub const MAXPAGES: usize = 2048;
 /// one microbatch in flight: a single GPU has no second device to ping-pong against
 pub const NMB: usize = 1;
 const PART_BYTES: usize = 64 << 20;
+/// L-020a4 capability: `attn_qsa` decodes KVarN pool tiles (with the bf16 tail fallback for
+/// [sealed, base)). A partial backport without the shader path must flip this to false - the boot
+/// guard then refuses `CHERRY_RAM_KV` + KVarN instead of letting `segment_cb`'s dense-refusal be
+/// bypassed by an armed-but-ungatherable QSA batch (O(depth^2) host PCIe reads, audit finding 6).
+const QSA_KVN: bool = true;
 const TICK_ROWS: usize = 16;
 const ROWD: usize = 12;
 const OUTS_OFF: usize = TICK_ROWS + NMAX * ROWD;
@@ -984,6 +989,10 @@ impl Card {
         // masked (QSA) passes may read a host pool (segment_cb refuses the dense ones).
         let ram_kv = std::env::var("CHERRY_RAM_KV").is_ok_and(|v| v != "0");
         ensure!(!ram_kv || qsa_spec.is_some(), "CHERRY_RAM_KV needs --qsa <indexer>: only QSA-masked passes may read a host pool");
+        // L-020a4: a host-resident KVarN pool is only safe while the QSA arming gate and the
+        // attn_qsa decode agree (both under QSA_KVN); if the gather path is not compiled in, the
+        // armed batch would bypass segment_cb's dense refusal - refuse at boot instead.
+        ensure!(!ram_kv || !kvf.kvarn() || QSA_KVN, "CHERRY_RAM_KV with a KVarN recipe needs the 20a4 attn_qsa KVarN path");
         let mut pa = Arena::new(if ram_kv { Place::Host } else { Place::DeviceOnly }, 0);
         let pool = pa.alloc(&g, npages * page_bytes)?;
         std::mem::forget(pa);
@@ -1793,7 +1802,12 @@ impl Engine {
         // rows alike; one workgroup per sequence run, rows ascending). nrm[1] is the k_proj input.
         let qsa_full = if k.qsa {
             match v.kind {
-                Kind::Full(i) if c.tail_cap == 0 && c.kvf.spec(v.kind)[0] < 12 => Some(i),
+                // L-020a4: the gate is the shared qsa_slot_ok predicate (attn_qsa now decodes every
+                // source attn3 can see: pool block formats, KVarN tiles + the bf16 tail fallback,
+                // batch planes). A KVarN slot whose format the gather could not decode must appear
+                // here as None AND keep run_cb from arming (audit: a frontier advanced with no
+                // indexer append was the L-017b hole on --ram-kv + KVarN).
+                Kind::Full(i) if self.qsa_slot_ok(i) => Some(i),
                 _ => None,
             }
         } else {
@@ -2017,6 +2031,9 @@ impl Engine {
             // L-017b: the QSA visit gathers its keys from the compact sel list (no attn3 scan, no mask):
             // grid (splits, 8 kv heads, rows) is fixed per visit; partials land in the attn3 part layout
             // with nch = splits, folded by attn_qsa_merge. KQ/VQ/KVB/VVB specs as attn3; KMAX = 512 keys.
+            // L-020a4: the push grows the attn3-compatible tail / seal fields (the kernel decodes KVarN
+            // pool tiles + the bf16 tail ring), field order identical to attn2 / attn3 up to `sealed`,
+            // then `sel` and the QSA budget fields.
             let pq = g.pipe("attn_qsa", &[sp[0], sp[1], sp[2], sp[3], 512, 4])?;
             let pushq = Push::new()
                 .p(b.q.addr)
@@ -2025,8 +2042,10 @@ impl Engine {
                 .p(base)
                 .p(b.part.addr)
                 .p(k.tick)
+                .p(c.tail.addr)
                 .p(c.page_bytes as u64)
                 .p(so)
+                .p(c.sealed.addr)
                 .p(qsel)
                 .u(NMAX as u32)
                 .u(slot)
@@ -2036,6 +2055,9 @@ impl Engine {
                 .u(qcap.1)
                 .u(qattn)
                 .u(hp.extent as u32)
+                .u(c.tail_cap as u32)
+                .u(if ts == usize::MAX { 0 } else { ts as u32 })
+                .u((c.kvf.ntslots() * 2 * c.tail_cap * 2048) as u32)
                 .f(1.0 / (hp.hd as f32).sqrt());
             rec.dispatch(g, &pq, &pushq, (qattn, 8, k.n as u32));
         } else if !self.emu && std::env::var("AUX_NO_ATTN3").is_err() {
@@ -2667,8 +2689,13 @@ impl Engine {
         // (c) fit the 8-run grid the append kernel is dispatched on. A miss runs the batch dense and
         // arms nothing: since the pass would append nothing, every slot in it gets a hole -> disarmed
         // until its sequence restarts at position 0 (correct output, dense speed).
+        // L-020a4: the recipe itself must also be gatherable (qsa_all_ok = the same predicate the
+        // per-visit qsa_full gate uses). Arming a batch whose indexer appends the gate suppresses
+        // advanced qsa_frontier over a stream with no keys, and under --ram-kv segment_cb's dense
+        // refusal was then bypassed: O(depth^2) host-pool reads (audit finding 6). A recipe-level
+        // miss arms nothing and disarms nothing (nothing was ever appended: no hole to mark).
         let mut qsa = false;
-        if self.card.qsa.is_some() && self.card.qsa_on.get() && !self.emu && std::env::var("AUX_NO_ATTN3").is_err() && n <= NMAX {
+        if self.card.qsa.is_some() && self.card.qsa_on.get() && !self.emu && std::env::var("AUX_NO_ATTN3").is_err() && n <= NMAX && self.qsa_all_ok() {
             let mut runs = 0usize;
             let mut ok = true;
             let mut i = 0;
@@ -3277,6 +3304,23 @@ impl Engine {
         self.card.kvf.kvarn()
     }
 
+    /// L-020a4: can `attn_qsa` decode full-attention slot `slot`'s pool format? Block formats (< 12)
+    /// always can (the kernel's tail split is inert for them: `sealed == base` without KVarN). KVarN
+    /// (>= 12) needs this stage's gather + bf16 tail fallback: `QSA_KVN`. One predicate for the
+    /// per-visit indexer gate (`qsa_full`: append + select + the attn_qsa dispatch) and the
+    /// per-batch arming check in `run_cb` - they must agree or the frontier advances over a stream
+    /// with no indexer keys (the L-017b `--ram-kv` + KVarN hole).
+    pub fn qsa_slot_ok(&self, slot: usize) -> bool {
+        self.card.kvf.spec(Kind::Full(slot))[0] < 12 || (self.card.kvf.kvarn() && QSA_KVN)
+    }
+
+    /// A QSA batch arms only if EVERY full slot's indexer appends would run under the same predicate
+    /// `qsa_full` uses: one gated slot inside an otherwise-armed batch means the sel[] stream is
+    /// incomplete while the per-batch frontier keeps advancing.
+    pub fn qsa_all_ok(&self) -> bool {
+        (0..8).all(|i| self.qsa_slot_ok(i))
+    }
+
     /// Committed positions the drafter's context KV can hold (its share of the VRAM above the pool floor).
     pub fn draft_ctx(&self) -> usize {
         self.card.draft.as_ref().map_or(0, |d| d.dctx)
@@ -3315,6 +3359,16 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// L-020a4: bench-ram with a KVarN recipe. The fake context is built by `qsa_advance` and nothing ever
+    /// seals tiles (the host pool stays zero-filled), so `seal_after` would never run and the first decode
+    /// step's tail window check would bail. Pre-seal the frontier exactly like the bench-depth block in
+    /// `main.rs`: frontier = `depth - seal_lag` rounded down to the tile, so the decode reads pool tiles
+    /// below `sealed` and tail rows above it - the read-path shape of a real deep lagged decode.
+    pub fn preseal_for_bench(&self, res: usize, depth: u32) {
+        let hi = ((depth as usize - self.card.kvf.seal_lag.min(depth as usize)) / 128 * 128) as u32;
+        self.card.sealed.write(res * 8, &[hi; 8]);
     }
 
     /// Attaches speculation to resident slot `res` at `dlen` committed positions: valid only when every position

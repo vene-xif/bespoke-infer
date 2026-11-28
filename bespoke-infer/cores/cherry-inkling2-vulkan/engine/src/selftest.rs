@@ -1078,12 +1078,15 @@ fn bat_off(cap: usize, fmt: u32, kvh: usize, idx: usize, scale: bool) -> usize {
 /// Build the fixture. Block formats: pool cells are quantized by the CPU model; tail rows (bf16) are written for
 /// every key in [0, base). KVarN: the pool starts empty (seal fills it later); tail rows are the truth anyway.
 fn mk_fix(kf: u32, vf: u32, kbf: u32, vbf: u32, slot: usize, seed: u64) -> Fix {
+    mk_fix_at(kf, vf, kbf, vbf, slot, seed, 500, 350, 512)
+}
+
+/// The fixture with an explicit context shape (`nk` keys, batch from `base`, tail-ring capacity).
+/// L-020a4: the QSA gate needs a > 1024-key context so the exact window `[kme, pos]` is non-trivial.
+fn mk_fix_at(kf: u32, vf: u32, kbf: u32, vbf: u32, slot: usize, seed: u64, nk: usize, base: usize, tail_cap: u32) -> Fix {
     use crate::engine::NMAX;
     let kvarn = kf >= 12;
-    let nk = 500usize;
-    let base = 350usize;
     let sealed = if kvarn { 128 } else { base };
-    let tail_cap = 512u32;
     let mut seed = seed;
     let src: Vec<f32> = (0..2 * nk * 1024).map(|_| lcg(&mut seed) * 4.0).collect();
     let npages = (nk + 255) / 256;
@@ -1297,6 +1300,186 @@ fn attn_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice
             if rel(got[b + hj], m) > 1e-3 || rel(got[b + 3 + hj], l) > 1e-3 || maxerr > 2e-3 {
                 bad += 1;
                 eprintln!("  {kern} tcap {tcap_push} g{gidx} h{hj}: m {} vs {m} | l {} vs {l} | accrel {maxerr:.2e}", got[b + hj], got[b + 3 + hj]);
+            }
+        }
+    }
+    Ok(bad)
+}
+
+/// L-020a4: the QSA gather kernel (attn_qsa) over a fixture whose row crosses every source.
+/// Context 1200 keys, batch from 1150: pos = 1199 gives the exact window kme = 160 (the kernel's
+/// `pos + 1 > 1024` rule), so the read set is sel-block keys below kme (KVarN: pool tiles [0, 128),
+/// bf16 tail rows [128, kme); block: pool cells) plus the whole window [kme, pos] (tail rows plus
+/// the bf16 batch cells). Runs a full and a sparse (every other block) sel list, checks the merged
+/// partials against the reference softmax over exactly the keys attn_qsa must read, and fails if the
+/// kernel would read a key outside that set (an unselected key with a nonzero reference row would
+/// shift l / acc; the sel list itself moves keys in and out of the read set between the two runs).
+fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice) -> Result<usize> {
+    use crate::engine::NMAX;
+    let kvarn = f.kf >= 12;
+    let slot = f.slot;
+    let pos = f.nk - 1;
+    let kme = if pos + 1 > 1024 { (pos + 1 - 1024) & !31 } else { 0 };
+    assert!(kme > 0 && kme >= 32, "fixture must place selected blocks below the window");
+    let mut seed = 4242 + (f.kf as u64) * 29 + (f.slot as u64) * 3;
+    let q: Vec<f32> = (0..3072).map(|_| lcg(&mut seed) * 3.0).collect();
+    let qs = arena.alloc(g, 3072 * 4)?;
+    qs.write(0, &q);
+    let tab = arena.alloc(g, 24 * 17 * 4)?;
+    tab.write(0, &vec![0f32; 24 * 17]); // the arena does not zero: a dirty bias table swamps the fixture scores
+    let mut tickw = vec![0u32; 16 + 12];
+    tickw[0] = 1;
+    tickw[1] = 1;
+    tickw[2] = 1;
+    let pt = arena.alloc(g, 8)?;
+    let pages: Vec<u32> = (0..f.nk.div_ceil(256) as u32).collect(); // pool pages 0.. : the fixture lays them at (page + slot) * page_bytes, slot_off = slot * page_bytes
+    pt.write(0, &pages);
+    tickw[16 + 5] = pt.addr as u32;
+    tickw[16 + 6] = (pt.addr >> 32) as u32;
+    tickw[16 + 0] = 0; // seq
+    tickw[16 + 1] = pos as u32;
+    tickw[16 + 2] = f.base as u32;
+    tickw[16 + 3] = 0; // r0
+    tickw[16 + 4] = 1; // nseq
+    tickw[16 + 7] = 0; // ring
+    let tick = arena.alloc(g, tickw.len() * 4)?;
+    tick.write(0, &tickw);
+    let mut sealw = vec![0u32; 8];
+    sealw[slot] = f.sealed as u32;
+    let seal_s = arena.alloc(g, 32)?;
+    seal_s.write(0, &sealw);
+
+    // KVarN: seal tile 0 from the tail rows first, then take the reference from the sealed bytes
+    // (identical to attn_case: the pool tiles are produced by the real seal kernel)
+    if kvarn {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("kvarn_seal", &[f.kf, f.vf, 1, 1])?;
+        let push = Push::new()
+            .p(tail_s.addr).p(pool_s.addr).p(f.page_bytes as u64).p(f.slot_off as u64).p(pt.addr)
+            .u(f.tail_cap).u(0).u(slot as u32).u(0).u(0).u((2 * f.tail_cap as usize * 1024) as u32);
+        rec.dispatch(g, &p, &push, (1, 8, 2));
+        rec.end(g)?;
+        let fl = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, fl)?;
+        gpu::wait(g, fl, 0)?;
+        unsafe { g.device.destroy_fence(fl, None) };
+        let pb = pool_s.read::<u8>(0, f.pool.len());
+        let tb = 2048 * (f.kf - 10) as usize + 1024;
+        let plane_k = 16 * tb;
+        for key in 0..f.sealed {
+            for kvh in 0..8usize {
+                for kv in 0..2usize {
+                    let off = f.slot_off + (kvh * 2 + 0) * tb + kv * plane_k;
+                    let row = kvarn_row(&pb[off..(off + tb + 8).min(pb.len())], f.kf, key & 127, kv == 0);
+                    let dst = if kv == 0 { &mut f.kref[key] } else { &mut f.vref[key] };
+                    dst[kvh * 128..kvh * 128 + 128].copy_from_slice(&row);
+                }
+            }
+        }
+    }
+
+    let scale = 0.1f32;
+    let mut bad = 0usize;
+    // full sel list (every 4-key block below kme, the QSA block unit: key = 4*block + gs&3) and a
+    // sparse subset: the kernel must read exactly the selected keys plus the window, and both runs
+    // must match their own reference
+    let full: Vec<i32> = (0..(kme / 4) as i32).collect();
+    let sparse: Vec<i32> = full.iter().step_by(2).copied().collect();
+    for sel in [full.as_slice(), sparse.as_slice()] {
+        let nsel = sel.len();
+        let total = 4 * nsel + (pos + 1 - kme);
+        let nch = total.div_ceil(512);
+        assert!(total.div_ceil(nch) <= 512, "the engine's split rule must keep chunks <= KMAX");
+        let sel_s = arena.alloc(g, 8 * nsel * 4)?; // engine layout: sel[(row*8+slot)*kstride + i] - row 0, this slot
+        sel_s.write(slot * nsel, sel);
+        let part = arena.alloc(g, 8 * nch * 392 * 4)?;
+        let spec = [f.kf, f.vf, f.kbf, f.vbf, 512, 4];
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("attn_qsa", &spec)?;
+        let push = Push::new()
+            .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(tail_s.addr)
+            .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel_s.addr)
+            .u(NMAX as u32).u(slot as u32).u(40).u(1056)
+            .u(nsel as u32).u(nsel as u32).u(nch as u32).u(16)
+            .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
+            .f(scale);
+        rec.dispatch(g, &p, &push, (nch as u32, 8, 1));
+        rec.end(g)?;
+        let fl = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, fl)?;
+        gpu::wait(g, fl, 0)?;
+        let got = part.read::<f32>(0, 8 * nch * 392);
+        unsafe { g.device.destroy_fence(fl, None) };
+        // the reference reads exactly the key set attn_qsa gathers: sel-block keys (all < kme by
+        // construction of the list) then the window [kme, pos]
+        let mut keys: Vec<usize> = sel.iter().flat_map(|&b| (b as usize) * 4..(b as usize) * 4 + 4).collect();
+        keys.extend(kme..=pos);
+        let ntag = if nsel == full.len() { "full" } else { "sparse" };
+        for gidx in 0..8usize {
+            for hj in 0..3usize {
+                let h = gidx * 3 + hj;
+                let qv = &q[h * 128..h * 128 + 128];
+                let mut m = f32::MIN;
+                for &key in &keys {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 {
+                        d += qv[e] * kr[e];
+                    }
+                    m = m.max(d * scale);
+                }
+                let mut l = 0f32;
+                let mut acc = [0f32; 128];
+                for &key in &keys {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let vr = &f.vref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 {
+                        d += qv[e] * kr[e];
+                    }
+                    let ex = (d * scale - m).exp();
+                    l += ex;
+                    for (o, a) in acc.iter_mut().enumerate() {
+                        *a += ex * vr[o];
+                    }
+                }
+                // fold the split partials exactly as attn_qsa_merge does
+                let mut mm = [f32::MIN; 3];
+                for c in 0..nch {
+                    let b = (gidx * nch + c) * 392;
+                    for hj2 in 0..3 {
+                        mm[hj2] = mm[hj2].max(got[b + hj2]);
+                    }
+                }
+                let mut l2 = [0f32; 3];
+                let mut acc2 = [[0f32; 128]; 3];
+                for c in 0..nch {
+                    let b = (gidx * nch + c) * 392;
+                    for hj2 in 0..3 {
+                        let w = (got[b + hj2] - mm[hj2]).exp();
+                        l2[hj2] += got[b + 3 + hj2] * w;
+                        for e in 0..128 {
+                            acc2[hj2][e] += got[b + 8 + hj2 * 128 + e] * w;
+                        }
+                    }
+                }
+                let rel = |a: f32, e: f32| (a - e).abs() / (e.abs() + 1e-2);
+                let mut mag = 0f32;
+                for e in 0..128 {
+                    mag = mag.max(acc[e].abs());
+                }
+                let mut maxerr = 0f32;
+                for e in 0..128 {
+                    maxerr = maxerr.max((acc2[hj][e] - acc[e]).abs() / (mag + 1e-3));
+                }
+                if rel(mm[hj], m) > 1e-3 || rel(l2[hj], l) > 1e-3 || maxerr > 2e-3 {
+                    bad += 1;
+                    if bad < 12 {
+                        eprintln!("  attn_qsa {ntag} g{gidx} h{hj}: m {} vs {m} | l {} vs {l} | accrel {maxerr:.2e}", mm[hj], l2[hj]);
+                    }
+                }
             }
         }
     }
@@ -1646,10 +1829,71 @@ fn block_rt(x: &[f32], f: u32) -> [f64; 2] {
     [sq, sx]
 }
 
+/// L-020a4 bit-exact gate: the same random cell bytes through `kv_row8` (16 per-8-dim calls) and
+/// `kv_row32` (4 block-32 calls, the hoisted f16 scale / nibble-plane / high-bit-plane loads), plus the
+/// CPU `dequant_cell` oracle - all three must agree bit-for-bit on every one of the 128 floats
+/// (q4_1's min scale, q6_0's split planes, q5_0's high-bit bytes included).
+fn deq_hoist_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    let mut fails = 0usize;
+    let mut seed = 20240u64;
+    for f in 0..7u32 {
+        let nrow = 24usize; // 3 rows x 8 kv heads
+        let mut bytes = Vec::new();
+        let mut refs: Vec<Vec<f32>> = Vec::new();
+        for _ in 0..nrow {
+            let x: Vec<f32> = (0..128).map(|_| lcg(&mut seed) * 6.0).collect();
+            let cell = quant_cell(&x, f);
+            bytes.extend_from_slice(&cell);
+            refs.push(dequant_cell(&cell, f));
+        }
+        let src = arena.alloc(g, bytes.len())?;
+        src.write(0, &bytes);
+        let o8 = arena.alloc(g, nrow * 128 * 4)?;
+        let o32 = arena.alloc(g, nrow * 128 * 4)?;
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("kv_deq_test", &[0, 0, 0, 0, f])?;
+        let push = Push::new().p(src.addr).p(o8.addr).p(o32.addr);
+        rec.dispatch(g, &p, &push, (nrow as u32, 1, 1));
+        rec.end(g)?;
+        let fl = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, fl)?;
+        gpu::wait(g, fl, 0)?;
+        let g8 = o8.read::<f32>(0, nrow * 128);
+        let g32 = o32.read::<f32>(0, nrow * 128);
+        unsafe { g.device.destroy_fence(fl, None) };
+        let (mut bit, mut mo, mut maxabs) = (0usize, 0usize, 0f32);
+        for r in 0..nrow {
+            for d in 0..128usize {
+                let i = r * 128 + d;
+                if g8[i].to_bits() != g32[i].to_bits() {
+                    bit += 1;
+                }
+                if g32[i].to_bits() != refs[r][d].to_bits() {
+                    mo += 1;
+                    if bit + mo < 4 {
+                        eprintln!("      fmt {f} row{r} dim{d}: gpu {:x} cpu {:x} (row8 {:x})", g32[i].to_bits(), refs[r][d].to_bits(), g8[i].to_bits());
+                    }
+                }
+                maxabs = maxabs.max((g32[i] - refs[r][d]).abs());
+            }
+        }
+        // the oracle bit-compare is strict except where the shader may contract a mul+add into an FMA
+        // (q4_1's `u * d + mn`): there a bit difference is legal, only the magnitude is gated.
+        let ok = bit == 0 && mo == 0 || f == 5 && bit == 0 && maxabs <= 1e-6;
+        fails += (!ok) as usize;
+        eprintln!("{:5} fmt {:2} row8/row32 bit mismatches {}, oracle bit mismatches {}, maxabs {:.1e} {}", "deq", f, bit, mo, maxabs, if ok { "ok" } else { "FAIL" });
+    }
+    Ok(fails)
+}
+
 fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     use crate::engine::NMAX;
     let mut fails = 0usize;
     let mut seed = 787u64;
+
+    // 0a) L-020a4: the block-32 decode hoist is bit-identical to the per-8-dim loader
+    fails += deq_hoist_check(g, arena)?;
 
     // 0) KVarN seal round-trip (L-018): the fixture tile through the real seal + the loaders' dequant model
     for &f in [14u32, 16, 18].iter() {
@@ -1740,7 +1984,25 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         eprintln!("{:11} fmt {kf}/{vf} mismatches {} {}", "kv_commit", bad, if bad == 0 { "ok" } else { "FAIL" });
     }
 
-    // 2b) kv_tail is format-free: one case pins the ring addressing and the push layout
+    // 3a1) L-020a4: the QSA gather kernel over a fixture that crosses every source: sel blocks below
+    // kme (KVarN tiles + bf16 tail rows), the exact window [kme, pos] (tail rows + bf16 batch cells),
+    // several 512-key splits, full and sparse sel lists, and one host-pinned pool placement.
+    let mut host_arena = gpu::Arena::new(gpu::Place::Host, 64 << 20);
+    for (kf, vf, host) in [(1u32, 1u32, true), (2u32, 2u32, false), (6u32, 6u32, false), (12u32, 12u32, false), (14u32, 14u32, false), (16u32, 16u32, true), (18u32, 18u32, false)] {
+        let mut f = mk_fix_at(kf, vf, if kf < 12 { kf } else { 0 }, if kf < 12 { vf } else { 0 }, 1, seed, 1200, 1150, 2048);
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let pool_s = if host { host_arena.alloc(g, f.pool.len())? } else { arena.alloc(g, f.pool.len())? };
+        pool_s.write(0, &f.pool);
+        let tail_s = arena.alloc(g, f.tail.len() * 2)?;
+        tail_s.write(0, &f.tail);
+        let bkv_s = arena.alloc(g, f.bkv.len())?;
+        bkv_s.write(0, &f.bkv);
+        let bad = qsa_case(g, arena, &mut f, &pool_s, &tail_s, &bkv_s)?;
+        fails += (bad > 0) as usize;
+        eprintln!("{:9} fmt {kf}/{vf} pool {} mismatches {} {}", "attn_qsa", if host { "host" } else { "vram" }, bad, if bad == 0 { "ok" } else { "FAIL" });
+    }
+
+    // 3b) kv_tail is format-free: one case pins the ring addressing and the push layout
     {
         let bad = tail_check(g, arena)?;
         fails += (bad > 0) as usize;

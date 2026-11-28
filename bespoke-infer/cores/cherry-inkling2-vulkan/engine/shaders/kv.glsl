@@ -97,39 +97,74 @@ void bf_unpack8(uvec4 w0, uvec4 w1, out float v[8]) {
         v[2u * i + 1u] = uintBitsToFloat(b & 0xFFFF0000u);
     }
 }
-void kv_row8(uint f, uint64_t data, uint64_t sc, uint l, out float v[8]) {
+// One 8-dim dequant (dims 8l .. 8l + 7) of a block-format row. All per-32-dim quantities (the f16 scales
+// d / mn, the nibble dword, the high-bit word) arrive pre-selected per l, so the identical arithmetic
+// serves the per-8-dim loader (kv_row8) and the block-32 hoist (kv_row32):
+//   lo4 = the dword of nibbles at data + 4l (formats 2..6: dim 8l + e at bits 4e; unused for bf16 / q8_0)
+//   hi  = f == 2: the u16 at data + 64 + 2l (dim 8l + e's high 2 bits at bits 2e);
+//         f == 3: the high byte (data + 64 + 4b) >> (8 * (l & 3)) (dim 8l + e's bit at bit e)
+void kv_deq8(uint f, uint64_t data, uint l, uint lo4, uint hi, float d, float mn, out float v[8]) {
     if (f == 0u) {
         bf_unpack8(U4(data + l * 16u).v[0], U4(data + l * 16u + 8u).v[0], v);
     } else if (f == 1u) {
-        float d = f16_at(sc + (l >> 2u) * 2u);
-        uint a = U32(data + l * 8u).v[0], b = U32(data + l * 8u + 4u).v[0];
+        uvec2 w = U2(data + l * 8u).v[0];   // one 8-B load: the q8_0 codes of dims 8l .. 8l + 7
         for (uint e = 0u; e < 4u; ++e) {
-            v[e] = float(bitfieldExtract(int(a), int(8u * e), 8)) * d;
-            v[4u + e] = float(bitfieldExtract(int(b), int(8u * e), 8)) * d;
+            v[e] = float(bitfieldExtract(int(w.x), int(8u * e), 8)) * d;
+            v[4u + e] = float(bitfieldExtract(int(w.y), int(8u * e), 8)) * d;
         }
     } else if (f == 2u) {
-        float d = f16_at(sc + (l >> 2u) * 2u);
-        uint lo = U32(data + l * 4u).v[0];
-        uint hi = uint(U16(data + 64u + l * 2u).v[0]);
-        for (uint e = 0u; e < 8u; ++e) v[e] = float(int(((lo >> (4u * e)) & 15u) | (((hi >> (2u * e)) & 3u) << 4)) - 32) * d;
+        for (uint e = 0u; e < 8u; ++e) v[e] = float(int(((lo4 >> (4u * e)) & 15u) | (((hi >> (2u * e)) & 3u) << 4)) - 32) * d;
     } else if (f == 3u) {
-        float d = f16_at(sc + (l >> 2u) * 2u);
-        uint lo = U32(data + l * 4u).v[0];
-        uint hb = U32(data + 64u + (l >> 2u) * 4u).v[0] >> (8u * (l & 3u));
-        for (uint e = 0u; e < 8u; ++e) v[e] = float(int(((lo >> (4u * e)) & 15u) | (((hb >> e) & 1u) << 4)) - 15) * d;
+        for (uint e = 0u; e < 8u; ++e) v[e] = float(int(((lo4 >> (4u * e)) & 15u) | ((hi >> e) & 1u) << 4) - 15) * d;
     } else if (f == 4u) {
-        float d = f16_at(sc + (l >> 2u) * 2u);
-        uint lo = U32(data + l * 4u).v[0];
-        for (uint e = 0u; e < 8u; ++e) v[e] = float(int((lo >> (4u * e)) & 15u) - 7) * d;
+        for (uint e = 0u; e < 8u; ++e) v[e] = float(int((lo4 >> (4u * e)) & 15u) - 7) * d;
     } else if (f == 5u) {
-        float d = f16_at(sc + (l >> 2u) * 2u);
-        float mn = f16_at(sc + 8u + (l >> 2u) * 2u);
-        uint lo = U32(data + l * 4u).v[0];
-        for (uint e = 0u; e < 8u; ++e) v[e] = float(int((lo >> (4u * e)) & 15u)) * d + mn;
+        for (uint e = 0u; e < 8u; ++e) v[e] = float(int((lo4 >> (4u * e)) & 15u)) * d + mn;
     } else {
-        float d = f16_at(sc + (l >> 2u) * 2u);
-        uint lo = U32(data + l * 4u).v[0];
-        for (uint e = 0u; e < 8u; ++e) v[e] = IQ4NL[int((lo >> (4u * e)) & 15u)] * d;
+        for (uint e = 0u; e < 8u; ++e) v[e] = IQ4NL[int((lo4 >> (4u * e)) & 15u)] * d;
+    }
+}
+// 8 dequantized dims (8l .. 8l + 7) of a block-format row; sc = the row's scale area (ignored for bf16)
+void kv_row8(uint f, uint64_t data, uint64_t sc, uint l, out float v[8]) {
+    if (f == 0u) {
+        bf_unpack8(U4(data + l * 16u).v[0], U4(data + l * 16u + 8u).v[0], v);
+        return;
+    }
+    float d = f16_at(sc + (l >> 2u) * 2u);
+    float mn = f == 5u ? f16_at(sc + 8u + (l >> 2u) * 2u) : 0.0;
+    uint lo4 = f >= 2u ? U32(data + l * 4u).v[0] : 0u;
+    uint hi = f == 2u ? uint(U16(data + 64u + l * 2u).v[0])
+            : f == 3u ? U32(data + 64u + (l >> 2u) * 4u).v[0] >> (8u * (l & 3u)) : 0u;
+    kv_deq8(f, data, l, lo4, hi, d, mn, v);
+}
+// 32 dequantized dims (32b .. 32b + 31) of a block-format row (L-020a4): the per-32-dim quantities load
+// once - the f16 scales (4 loads per row instead of 16), the q4_1 mins, the 16-B nibble plane (2 U2
+// loads instead of 4 U32), the q6_0 high-bit plane (one U2 instead of four U16) and q5_0's high dword.
+// Every address stays 8-B aligned, legal for all cell strides (kv_cell is 8-B aligned; batch / ring
+// cells are not 16-B). The arithmetic is byte-identical to 16 x kv_row8 (kv_deq8, same per-8 grouping,
+// same per-element `* d` order - folding d into the weights would change the FP order).
+void kv_row32(uint f, uint64_t data, uint64_t sc, uint b, out float v[32]) {
+    if (f == 0u) {
+        for (uint j = 0u; j < 4u; ++j) {
+            float t[8];
+            bf_unpack8(U4(data + (4u * b + j) * 16u).v[0], U4(data + (4u * b + j) * 16u + 8u).v[0], t);
+            for (uint e = 0u; e < 8u; ++e) v[8u * j + e] = t[e];
+        }
+        return;
+    }
+    float d = f16_at(sc + 2ul * b);
+    float mn = f == 5u ? f16_at(sc + 8ul + 2ul * b) : 0.0;
+    uvec4 lo4 = uvec4(0u);
+    uvec2 hi2 = uvec2(0u);
+    uint hi32 = 0u;
+    if (f >= 2u) lo4 = uvec4(U2(data + 16ul * b).v[0], U2(data + 16ul * b + 8ul).v[0]);
+    if (f == 2u) hi2 = U2(data + 64ul + 8ul * b).v[0];
+    if (f == 3u) hi32 = U32(data + 64ul + 4ul * b).v[0];
+    for (uint j = 0u; j < 4u; ++j) {
+        float t[8];
+        uint hi = f == 2u ? (hi2[j >> 1u] >> (16u * (j & 1u))) & 0xFFFFu : hi32 >> (8u * j);
+        kv_deq8(f, data, 4u * b + j, lo4[j], hi, d, mn, t);
+        for (uint e = 0u; e < 8u; ++e) v[8u * j + e] = t[e];
     }
 }
 // K tile axis block (1024 B, L-018): Ak[c] f32 at cb+[0,512), Bk[c] f16 at cb+[512,768), Ck[t] f16 at cb+[768,1024).
