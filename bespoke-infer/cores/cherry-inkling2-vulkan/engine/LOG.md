@@ -1364,3 +1364,62 @@
   per-round seal machinery land. DSpark on KVarN stays refused exactly as in L-007, now with the seal
   mechanism in place and the drift precisely fenced for a follow-up stage. Default stays balanced
   (speculation + balanced unchanged, spec-mt PASS).
+
+## L-020a2 · KVarN split bitplanes (kvarn5/kvarn6) + algebraic axis hoist in attn3 (Stage 20a2) - default stays balanced
+
+- **Date:** 2026-11-28
+- **Change (split bitplanes, `kvarn_seal` pack + `kv.glsl` unpack, N == 5, 6):** the row's 64/96-byte
+  contiguous N-bit code stream splits into two planes: a nibble plane (bytes [0, 64) of the row, the low 4
+  bits of all 128 codes, one dword per 8 dims - the N==4 layout) and a high plane in dim order (N==5: one
+  bit per dim at bytes [64, 80); N==6: two bits per dim at bytes [64, 96)). `kvn_codes8` reads the pair with
+  two aligned dword loads + a byte/u16 extract (w.x = low dword, w.y = the 8 dims' high bits);
+  `q_j = ((lo >> 4j) & 15) | ((hi >> j&2j) & 1|3) << 4` - zero cross-dword shifts, zero dynamic indexing
+  (the old generic window path cost N=5/6 eight dynamic word-selects + two-shift merges per 8 dims). The
+  raw-code extraction splits out of `kvn_unpack8` into `kvn_codes_q` (shared with the hoisted attn3 loop).
+  The seal packer gains an N==5/6 branch (nibble accumulator + HN-bit accumulator, vector stores - rows are
+  16-aligned at 80/96 B); N = 2, 3, 4, 7, 8 keep the generic packer and their L-020a unpack paths. Tile size,
+  axes block and every other format untouched. CPU mirror `selftest::kvarn_row` (seal round-trip + audit)
+  updated with the same split layout - the CHERRY_KV_DUMP audit path reads it too.
+- **Change (algebraic axis hoist, `attn3` phase 1, all N):** per key t, `dot(Q,K)` =
+  `Ck[t] * (sum_c (Q[c]*Ak[c]) q[c] + sum_c Q[c]*Bk[c])`. Per u-iteration the two covered tiles stage
+  `QAK[h][qh][c] = QS[qh][c] * Ak[c]` into LDS (3 x 32 vec4, 3 KiB) and the subgroup partials of
+  `sum_c QS[qh][c]*Bk[c]` (QBS, folded to QBSF[h][qh] after the staging barrier - fold range covers only the
+  half of the waves that stage tile h; an all-slots sum of never-written slots read arena garbage and was the
+  bring-up red). The l loop is now raw codes x QAK dots: zero Ak multiplies, zero Bk adds, zero Ck
+  multiplies inside; one `ck * (d_qh + QBSF[h][qh])` per key x head after it (Ck[t] stays one f16 per key).
+  Replaces the L-018 KAK/KBK staging (KAK/KBK arrays deleted; QAK+QBS/QBSF net +1.3 KiB LDS, trivial on
+  RDNA2).
+  KVarN-only (`kvn_fmt` const guard), block formats' fast paths byte-identical, zero-init guard for QBS.
+- **Change (algebraic axis hoist, `attn3` phase 3, all N):** the V-thread's per-key
+  `a[h][e] += w * Cv[c] * (Av q + Bv)` becomes per-128-token-tile registers `t_acc[3][8] / t_wb[3]`
+  (`wa = w*av; t_wb += w*bv; t_acc += wa*qf` - pure raw-code FMAs), flushed with the tile's Cv once per 128
+  keys on a VAD change or at the loop end (cvc/t_acc/t_wb zero-init: no-op when the chunk has no KVarN keys;
+  the tile's sources are monotone in key order so no tile is ever re-entered). Non-KVarN keys keep the
+  direct accumulate branch.
+- **Correctness:** selftest --filter kv 0 FAIL - attn2/attn3/attn_pf KVarN fmt 12/14/15/16/18 zero
+  mismatches, seal round-trip SNR bit-identical to L-020a (q4 23.5/23.6, q6 34.5/34.6, q8 39.4/39.0 dB vs
+  block 36.2); full selftest green incl. vision floors. KL vs same-engine bf16 reference, short.tokens
+  ch64 (`l020a2.kvarn5/kvarn6`, aq.ref pipeline): kvarn5 0.005814 (99.45 %), kvarn6 0.004791 (98.90 %) -
+  EXACTLY the L-018 table values (top-1 identical, dumps deleted after). Balanced gates: decode-check x2
+  fresh processes identical; spec-check `ref/long.tokens` widths 0,1,3,7: 0 mismatches, max |dlogit|
+  0.00e0, PASS.
+- **Dense decode (RX 6900 XT paired same-session sweep, `CHERRY_KV=<fmt>;swa=q8_0`
+  `CHERRY_RESERVE_MIB=768`, bench-depth 1 seq 12 steps, median ms/step; before = HEAD 20a binary):**
+  | recipe | 32k before -> after | 131k before -> after | pages |
+  | --- | --- | --- | --- |
+  | balanced | 14.4 -> 14.2 | 17.7 -> 17.7 | 1,310 |
+  | q6_0 | 14.6 -> 14.4 | 18.3 -> 18.4 | 1,147 |
+  | q8_0 | 15.0 -> 14.7 | 19.8 -> 20.0 | 892 |
+  | kvarn4 | 14.5 -> **14.1** | 17.4 -> **17.0** | 1,748 |
+  | kvarn5 | 14.8 -> 14.6 | 18.7 -> **17.8** | 1,430 |
+  | kvarn6 | 14.9 -> 14.5 | 19.1 -> **18.1** | 1,210 |
+  | kvarn8 | 15.2 -> 14.6 | 20.4 -> **19.7** | 925 |
+  (block-format and balanced deltas are the +/- 0.2 ms run noise band - their decode paths are untouched;
+  KVarN fmt 12/14 keep the generic packer, so kvarn4/8's gains are the hoist alone.)
+- **Parity check (after, 131k / 32k):** kvarn4 17.0 vs balanced 17.7 -> fastest recipe at depth again, at
+  +33 % capacity. kvarn5 17.8 vs q6_0 18.4 (3.3 % faster) and balanced 17.7 (~parity, 0.6 % slower).
+  kvarn6 18.1 vs q6_0 18.4 -> **faster than q6_0** (32k 14.5 vs 14.4 = parity). kvarn8 19.7 vs q8_0 20.0
+  -> faster than q8_0 (32k 14.6 vs 14.7 too). Every KVarN arm now at parity with or ahead of its integer
+  equivalent at both depths.
+- **Verdict: ADOPTED.** The gate to L-020b (AutoQuant sweep with KVarN in the candidate set) is open.
+  Not deployed (serve configs untouched); default stays balanced.

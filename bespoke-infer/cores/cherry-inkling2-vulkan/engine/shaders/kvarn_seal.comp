@@ -24,6 +24,19 @@ shared float row_s[128], col_s[128];
 uint16_t hpack16(float x) { return uint16_t(packHalf2x16(vec2(x, 0.0)) & 0xFFFFu); }
 float hunpack(uint16_t h) { return unpackHalf2x16(uint(h)).x; }
 
+// quantize one code of the balancing matrix (M[r][cj]) with the column (K) / row (V) affine in AUX
+uint qcode(uint r, uint cj, uint kv, uint mask) {
+    float x = hunpack(M[r][cj]);
+    float mn = kv == 0u ? AUX[0][cj] : AUX[0][r];
+    float step = kv == 0u ? AUX[1][cj] : AUX[1][r];
+    uint q = 0u;
+    if (step != 0.0) {
+        float y = (x - mn) / step;
+        q = uint(clamp(int(sign(y) * floor(abs(y) + 0.5)), 0, int(mask)));
+    }
+    return q;
+}
+
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint tile_no = p.t0 + gl_WorkGroupID.x, kvh = gl_WorkGroupID.y, kv = gl_WorkGroupID.z;
@@ -131,21 +144,40 @@ void main() {
         }
     }
     barrier();   // AUX (the per-column / per-row min and step) must be visible to every packing thread
-    // pack the codes: thread (row r = t & 127, code half h = t >> 7) writes dwords [2hN .. 3hN) of its row
-    {
+    // quantize one code of the balancing matrix (shared by both packers)
+    // L-020a2 split bitplanes for N == 5, 6: the low 4 bits of all 128 codes of a row go to a nibble
+    // plane (bytes [0, 64): one dword per 8 dims, the N==4 layout), the high N-4 bits to a second
+    // plane in dim order (bytes [64, 80): one bit per dim at N==5; bytes [64, 96): two bits per dim at
+    // N==6). kvn_codes8 / kvn_codes_q read the two planes back with zero cross-dword shifts.
+    // thread (row r = t & 127, code half h = t >> 7) writes low bytes [32h, 32h + 32) and its
+    // share of the high plane.
+    if (N == 5u || N == 6u) {
+        uint r = t & 127u, h = t >> 7u;
+        uint64_t rb = tile + uint64_t(r) * (N * 16u);
+        uint lo[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        uint hi[4] = uint[4](0u, 0u, 0u, 0u);
+        for (uint e = 0u; e < 64u; ++e) {
+            uint q = qcode(r, h * 64u + e, kv, mask);
+            lo[e >> 3u] |= (q & 15u) << (4u * (e & 7u));
+            uint hb = e * (N - 4u);
+            hi[hb >> 5u] |= (q >> 4u) << (hb & 31u);
+        }
+        U4(rb + 32u * h).v[0] = uvec4(lo[0], lo[1], lo[2], lo[3]);
+        U4(rb + 32u * h + 16u).v[0] = uvec4(lo[4], lo[5], lo[6], lo[7]);
+        if (N == 5u) {
+            U2(rb + 64u + 8u * h).v[0] = uvec2(hi[0], hi[1]);
+        } else {
+            U4(rb + 64u + 16u * h).v[0] = uvec4(hi[0], hi[1], hi[2], hi[3]);
+        }
+    }
+    // generic contiguous bit-packer (N = 2, 3, 4, 7, 8): thread (row r, code half h) writes
+    // dwords [2hN .. 3hN) of its row
+    else {
         uint r = t & 127u, h = t >> 7u;
         uint64_t wb = tile + uint64_t(r) * (N * 16u) + uint64_t(h) * (8u * N);
         uint acc = 0u, sh = 0u, w = 0u;
         for (uint e = 0u; e < 64u; ++e) {
-            uint cj = h * 64u + e;
-            float x = hunpack(M[r][cj]);
-            float mn = kv == 0u ? AUX[0][cj] : AUX[0][r];
-            float step = kv == 0u ? AUX[1][cj] : AUX[1][r];
-            uint q = 0u;
-            if (step != 0.0) {
-                float y = (x - mn) / step;
-                q = uint(clamp(int(sign(y) * floor(abs(y) + 0.5)), 0, int(mask)));
-            }
+            uint q = qcode(r, h * 64u + e, kv, mask);
             if (sh + N <= 32u) {
                 acc |= q << sh;
                 sh += N;

@@ -1008,16 +1008,29 @@ pub(crate) fn kvarn_row(c: &[u8], f: u32, t: usize, chan: bool) -> Vec<f32> {
     let r16 = |o: usize| u16::from_le_bytes([at(o), at(o + 1)]);
     let mut v = vec![0.0f32; 128];
     for cc in 0..128usize {
-        let bit = cc * n as usize;
-        let byte = (bit / 8) + t * (16 * n as usize);
-        let sh = (bit % 8) as u32;
-        let mut w = 0u64;
-        for i in 0..8 {
-            if byte + i < c.len() {
-                w |= (c[byte + i] as u64) << (8 * i);
+        // L-020a2 split bitplanes (N == 5, 6): low nibble plane bytes [0, 64) of the row + high plane
+        // (N-4 bits per dim in dim order) at bytes [64, 64 + 16*(N-4)); other N: one contiguous stream
+        let q = if n == 5 || n == 6 {
+            let rb = t * (16 * n as usize);
+            let lo = (at(rb + cc / 2) >> (4 * (cc & 1))) & 15;
+            let (hb, hs, hm) = if n == 5 {
+                (rb + 64 + cc / 8, (cc % 8) as u32, 1u8)
+            } else {
+                (rb + 64 + cc / 4, (2 * (cc % 4)) as u32, 3u8)
+            };
+            (lo | ((at(hb) >> hs) & hm) << 4) as u32
+        } else {
+            let bit = cc * n as usize;
+            let byte = (bit / 8) + t * (16 * n as usize);
+            let sh = (bit % 8) as u32;
+            let mut w = 0u64;
+            for i in 0..8 {
+                if byte + i < c.len() {
+                    w |= (c[byte + i] as u64) << (8 * i);
+                }
             }
-        }
-        let q = ((w >> sh) as u32) & mask;
+            ((w >> sh) as u32) & mask
+        };
         // K tiles (chan): Ak f32 at cc*4, Bk f16 at 512+2cc, the row's Ck f16 at 768+2t; V tiles: Cv f32[cc], Av 512+2t, Bv 768+2t
         let cv = f32::from_bits(u32::from_le_bytes([c[ax + 4 * cc], c[ax + 4 * cc + 1], c[ax + 4 * cc + 2], c[ax + 4 * cc + 3]]));
         if chan {

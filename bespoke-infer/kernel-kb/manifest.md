@@ -115,3 +115,8 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 ### 2026-11-28 - L-020a follow-through: speculation+KVarN refused (drift fenced)
 - `records/2026-11-28_spec-kvarn-verify-drift_attempt01.md` (new, open: full bisection evidence chain for the verify-vs-plain drift; next probes listed)
 - `index.md` (+1 line), `deadends.md` (+1 line: speculation on KVarN pools stays refused)
+
+## 2026-11-28 L-020a2 KVarN split bitplanes + attn3 axis hoist (cherry, gfx1030)
+
+- `records/2026-11-28_kvarn-split-bitplanes-axis-hoist_attempt01.md` (new, adopted: N==5/6 two-plane code layout + Q*Ak/Q*Bk/Cv hoists; 131k decode -2.3..-5.2 % on every KVarN arm, KL/SNR bit-identical)
+- `index.md` (+1 line), `deadends.md` (+1 line: fold per-tile subgroup partials only over the waves that stage the tile)

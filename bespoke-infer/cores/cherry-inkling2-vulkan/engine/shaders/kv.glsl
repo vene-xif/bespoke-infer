@@ -146,9 +146,13 @@ void kvn_kaxes8(uint f, uint64_t tile, uint l, out vec4 aka, out vec4 bka, out v
 }
 // codes of dims 8l..8l+7 of a row as one uvec4. Fast paths (L-020a): N == 4 is one whole dword at
 // row * 64 + l * 4 (8 nibbles, no bit-offset math); N == 8 is one uvec2 at row * 128 + l * 8 (8 bytes, the
-// N*16 B rows dword-aligned). Generic windowed path for N = 2, 3, 5, 6, 7: one aligned uvec4 (128 bits >=
-// the 56-bit span at N=7, scalar align=4), clamped to the last valid uvec4 of the row (N*4 - 4) so l=15
-// never over-reads past the row end.
+// N*16 B rows dword-aligned). L-020a2 split bitplanes for N == 5, 6: the low 4 bits of all 128 codes are a
+// nibble plane (bytes [0, 64) of the row, one dword per 8 dims at l * 4, the N==4 layout) and the high
+// N-4 bits a second plane (bytes [64, 64 + 16*(N-4)): N==5 one bit per dim, N==6 two bits per dim, both in
+// dim order) - w.x = the low dword, w.y = the high bits of the 8 dims (8 bit for N==5, 16 bit for N==6),
+// zero cross-dword shifts. Generic windowed path for N = 2, 3, 7: one aligned uvec4 (128 bits >= the 56-bit
+// span at N=7, scalar align=4), clamped to the last valid uvec4 of the row (N*4 - 4) so l=15 never
+// over-reads past the row end.
 uvec4 kvn_codes8(uint f, uint64_t tile, uint row, uint l, out uint xw) {
     uint N = kv_nbits(f);
     if (N == 4u) {
@@ -160,24 +164,39 @@ uvec4 kvn_codes8(uint f, uint64_t tile, uint row, uint l, out uint xw) {
         uvec2 w2 = U2(tile + uint64_t(row) * 128ul + l * 8u).v[0];
         return uvec4(w2.x, w2.y, 0u, 0u);
     }
+    if (N == 5u) {
+        xw = 0u;
+        uint64_t rb = tile + uint64_t(row) * 80ul;
+        uint hi = (U32(rb + 64u + (l >> 2u) * 4u).v[0] >> (8u * (l & 3u))) & 0xFFu;
+        return uvec4(U32(rb + l * 4u).v[0], hi, 0u, 0u);
+    }
+    if (N == 6u) {
+        xw = 0u;
+        uint64_t rb = tile + uint64_t(row) * 96ul;
+        uint hi = (U32(rb + 64u + (l >> 1u) * 4u).v[0] >> (16u * (l & 1u))) & 0xFFFFu;
+        return uvec4(U32(rb + l * 4u).v[0], hi, 0u, 0u);
+    }
     uint64_t rb = uint64_t(N) * 16u;
     uint d0 = min((N * 8u * l) >> 5, N * 4u - 4u);
     xw = d0 * 32u;
     return U4(tile + uint64_t(row) * rb + uint64_t(d0) * 4ul).v[0];
 }
-// dequant of those dims. chan: K tile - aka/akb = Ak, bka/bkb = Bk (from kvn_kaxes8 or LDS staging), cs = the
-// row's Ck[t]. Else V tile: aka/akb = Cv[c] of the 8 dims (a hoisted register vector, kvn_kaxes8's shape),
-// av / bv = the row's Av[t] / Bv[t]. `xw` carries the starting bit offset `d0 * 32u` from kvn_codes8.
-void kvn_unpack8(uint f, uint64_t tile, uint row, uint l, bool chan, uvec4 w, uint xw,
-                 vec4 aka, vec4 bka, vec4 akb, vec4 bkb, float cs, float av, float bv, out float v[8]) {
+// the 8 raw N-bit codes from the window returned by kvn_codes8 (L-020a2: split out of kvn_unpack8 so the
+// hoisted attn3 loop can dot the raw codes against the per-tile hoisted axes)
+void kvn_codes_q(uint f, uint l, uvec4 w, uint xw, out uint q[8]) {
     uint N = kv_nbits(f);
-    uint q[8];
     if (N == 4u) {
         // fast path (L-020a): w.x = the whole dword of 8 nibbles, dims 8l + j at bits 4j
         for (uint j = 0u; j < 8u; ++j) q[j] = (w.x >> (4u * j)) & 15u;
     } else if (N == 8u) {
         // fast path (L-020a): w.xy = the 8 bytes of the row's dword pair, dim 8l + j at byte j
         for (uint j = 0u; j < 4u; ++j) { q[j] = (w.x >> (8u * j)) & 255u; q[4u + j] = (w.y >> (8u * j)) & 255u; }
+    } else if (N == 5u) {
+        // fast path (L-020a2): w.x = the 8 low nibbles, w.y = their high bits (bit j of dim 8l + j)
+        for (uint j = 0u; j < 8u; ++j) q[j] = ((w.x >> (4u * j)) & 15u) | (((w.y >> j) & 1u) << 4u);
+    } else if (N == 6u) {
+        // fast path (L-020a2): w.x = the 8 low nibbles, w.y = their 2-bit high pairs at bits 2j
+        for (uint j = 0u; j < 8u; ++j) q[j] = ((w.x >> (4u * j)) & 15u) | (((w.y >> (2u * j)) & 3u) << 4u);
     } else {
         uint mask = (1u << N) - 1u;
         uint win = xw;                                            // bit offset of w.x inside the row
@@ -190,6 +209,14 @@ void kvn_unpack8(uint f, uint64_t tile, uint row, uint l, bool chan, uvec4 w, ui
             q[j] &= mask;
         }
     }
+}
+// dequant of those dims. chan: K tile - aka/akb = Ak, bka/bkb = Bk (from kvn_kaxes8 or LDS staging), cs = the
+// row's Ck[t]. Else V tile: aka/akb = Cv[c] of the 8 dims (a hoisted register vector, kvn_kaxes8's shape),
+// av / bv = the row's Av[t] / Bv[t]. `xw` carries the starting bit offset `d0 * 32u` from kvn_codes8.
+void kvn_unpack8(uint f, uint64_t tile, uint row, uint l, bool chan, uvec4 w, uint xw,
+                 vec4 aka, vec4 bka, vec4 akb, vec4 bkb, float cs, float av, float bv, out float v[8]) {
+    uint q[8];
+    kvn_codes_q(f, l, w, xw, q);
     float a0[8] = float[8](aka.x, aka.y, aka.z, aka.w, akb.x, akb.y, akb.z, akb.w);
     float a1[8] = float[8](bka.x, bka.y, bka.z, bka.w, bkb.x, bkb.y, bkb.z, bkb.w);
     for (uint j = 0u; j < 8u; ++j) {
