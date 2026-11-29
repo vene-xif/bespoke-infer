@@ -2933,7 +2933,7 @@ impl Engine {
             let cap = qsa_union_cap(qs.cfg.kblk);
             if qsa_chain && (2..=4).contains(&n) && same_seq && qs.cfg.kblk <= 1024
                 && cap * 392 * 4 * 8 * n <= PART_BYTES
-                && std::env::var("CHERRY_QSA_UNION").map_or(false, |v| v == "1") {
+                && std::env::var("CHERRY_QSA_UNION").map_or(true, |v| v != "0") {
                 qsa_union = true;
             }
         }

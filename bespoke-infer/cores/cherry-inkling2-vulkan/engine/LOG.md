@@ -2327,3 +2327,40 @@ the chain win are real, but the oracle is not green at depth. Reopen only after 
 spec-check mismatch is fixed and three fresh repeats reach 0 mismatches in both arms. No live
 speed table was collected because the deploy precondition failed.
 
+## L-024e · D-UNION token-identical bisect: default ON, deployed (Stage 24e)
+
+2026-11-29 (UTC). Built on `a51e13d8`; exclusive GPU, service stopped for offline runs; deployed via
+`deploy/install.sh`. `/mnt/dura/inkling/lkg-L013` untouched (sha256 `c0accf3b…` before and after).
+
+### Bisect of the 22 (2040) / 27 (32k) W=0↔W=3 mismatches
+
+A temporary env-gated token dump in `spec-check` (removed before the final build) compared full
+greedy streams at prompt 32000, 64 steps, `--draft intuit`: W=0 u=0 and u=1 are both
+`c4b871c6…` (63 tokens); W=3 u=0 and u=1 are both `7733f90a…` (63 tokens) — **0 diffs between
+union off/on**. Both arms still show the pre-existing W=0↔W=3 drift (27 mismatches, first
+divergence gen 37), so D-UNION is exact and the mismatch is a separate issue.
+
+At 2040 the same 22 mismatches (first divergence gen 42, dlogit 5.55e0) survive
+`AUX_NO_REPLAY=1`, `CHERRY_QSA_KB=0`, `AUX_NO_MMV7=1`, `AUX_NO_MMV3=1`, both batched-matvec
+toggles together, `CHERRY_QSA_SHORT=0` and `CHERRY_MOE7=0`. Width sweep: W=1 **0/64**, W=2/3/4
+**22/64**. With no QSA indexer at all (dense, VRAM pool, 1040/1088 pages): W=3 **0/64**,
+max |dlogit| 1.89e-1. Root cause: a **pre-existing QSA-path-only, batch-shape-dependent logit
+drift in speculative verify**, which flips near-ties at depth (pos ~2082 / ~32037); it is not
+the replay cache, mmv3/mmv7 batching, qsa_k's sliced shape, the short-context bypass, grouped
+MoE or D-UNION. D-DET removed the run-to-run flake only. A 0-mismatch depth oracle remains a
+separate prerequisite for lossless speculation, not a regression of this change.
+
+### Gates
+
+| Gate | Result |
+| --- | --- |
+| `cargo build --release -p cherry-inkling2-vulkan -p bespoke-shell` | PASS |
+| `CHERRY_QSA_UNION` default | ON with `=0` escape hatch (`engine.rs`); SPEC.md D8 updated |
+| live `:8088` 303-token Rust prompt | HTTP 200, `prompt_n=303`, 114.9 decode tok/s, draft 40/17 |
+| live `:8088` 32k (`"word "*32000`, 32 tokens) | HTTP 200, **788.99 prefill / 22.37 decode tok/s**, draft 25/22 |
+| `e2e_stress.py --only 11` | **10 PASS / 0 FAIL** in 26 s (fork 3, detach 6, 0 hard/panic lines) |
+| `journalctl -b -k` since 00:50Z | 0 amdgpu faults / timeouts / resets / device loss |
+
+**Verdict: ADOPTED.** D-UNION is token-exact; L-024d's speed gates hold; live gates green. The
+W=0↔W=3 drift stays open as an independent correctness item.
+

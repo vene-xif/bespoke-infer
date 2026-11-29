@@ -5,12 +5,12 @@ stage: refine
 state: launch/sync-bound metadata pass (thread-0 serial scan) accumulating into a memory-bound decode chain
 action: replaced the serial 2048-word union scan with a 256-thread parallel gather/bitmap/prefix/emit pipeline, padded `attn_qsa_u` VT to 129 columns, and restored workgroup-uniform deterministic top-K emission in `qsa_sel`
 compiled: yes
-correct: no
+correct: union metadata/gather exact (L-024e W3 u0/u1 token-identical); W0/W3 drift pre-existing
 tolerance: exact u32 union metadata and selftest oracle; `spec-check` requires 0 committed-token mismatches
 latency_ms: qsa_union 0.219 ms/verify-round (was 21.160); union chain 7.046 (baseline window chain 7.738)
 speedup_vs_baseline: 96.6x metadata, 1.098x chain vs baseline
 verifier: glslc+spirv-val, cargo build --release, selftest --filter kv, spec-check 300/2040/32k x3, AUX_PROF 32k interleaved x2 per arm
-verdict: rejected
+verdict: adopted after L-024e (default ON, deployed); pre-existing W0/W3 drift stays open
 ---
 
 ## Evidence
@@ -57,7 +57,8 @@ ones; pad LDS row strides by one to break bank aliases when bit-exactness permit
 
 ## When not to apply
 
-Do not deploy this union path for lossless speculation while the 2040/32k `spec-check` mismatch is
-open. Do not hoist per-row barriers across a single row-less `acc2` buffer, and do not move L-024d's
-D-DET emission into a lane-divergent loop: both are correctness regressions. Reopen only after
-three fresh 0-mismatch repeats at prompt 2040 and 32k in both arms.
+Do not treat the open 2040/32k W0/W3 `spec-check` mismatch as a union regression: L-024e showed
+W3 u=0 and u=1 emit the same 63 tokens at 32k, and disabling QSA entirely gives 0/64. Do not
+hoist per-row barriers across a single row-less `acc2` buffer, and do not move L-024d's D-DET
+emission into a lane-divergent loop: both are correctness regressions. A 0-mismatch depth oracle
+for speculative verify is still required before claiming lossless speculation.

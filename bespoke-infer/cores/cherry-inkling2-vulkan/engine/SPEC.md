@@ -147,7 +147,7 @@ the relative-bias table; sliding-window slots address 40 rings per set (`nsw = 4
 `CHERRY_ATTN_V1=1` selects the pre-L-003 attention kernels. The router's top-8 is a parallel rank-scatter.
 
 QSA decode uses per-row exact `sel[]` block lists. For 2..4 speculative verify rows of one sequence,
-L-024c D-UNION (`CHERRY_QSA_UNION=1`, default off until the end-to-end gates are green) merges those
+L-024c D-UNION (`CHERRY_QSA_UNION`, default ON, `=0` restores the per-row path) merges those
 lists into ascending block entries with four-bit row masks. `attn_qsa_u` decodes each selected K/V key
 once for all active rows; the exact recent window stays in per-row `attn_qsa` chunks. `uhead[1] =
 ceil(U/32)` is the indirect grid and the window offset; all three writers/merge use the same fixed
