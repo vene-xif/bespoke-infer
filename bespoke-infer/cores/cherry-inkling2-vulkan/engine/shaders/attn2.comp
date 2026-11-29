@@ -2,8 +2,8 @@
 // Decode attention (the reference kernel: used for emulation runs and with AUX_NO_ATTN3). Same workgroup shape and
 // partial output as attn3 - one workgroup per (key chunk c, kv head g, row r), keys k0 + t + 64 u - but 64 threads
 // and only the generic per-source loaders (no q8_0 / q6_0 fast paths): correctness first, attn3 is the tuned one.
-// Cache sources per key (L-007): key < sealed_end from the pool page (KQ / VQ), sealed_end <= key < base from the
-// bf16 tail ring, key >= base from the batch planes (KVB / VVB).
+// Cache sources per key (L-007): key >= 128 && key < sealed_end from the pool page (KVarN tiles; tile 0 stays
+// lossless in the tail), sealed_end <= key < base / key < 128 from the f16 tail ring, key >= base batch planes.
 #extension GL_EXT_control_flow_attributes : require
 #include "kv.glsl"
 layout(local_size_x = 64) in;
@@ -19,9 +19,9 @@ shared float S[3][KMAX];
 shared float red[3][2];
 shared float acc2[4][16][24];
 
-// the bf16 tail row address of (res, kv, kvh, key) of this visit's tail slot
+// the f16 tail row address of (res, kv, kvh, key) of this visit's tail slot (pinned tile 0 + ring tail_idx)
 uint64_t tail_row(uint res, uint kv, uint kvh, uint key) {
-    return p.tail + uint64_t(res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 2048u) + uint64_t(kv) * (p.tail_cap * 2048u) + uint64_t(key % p.tail_cap) * 2048ul + uint64_t(kvh) * 256ul;
+    return p.tail + uint64_t(res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 2048u) + uint64_t(kv) * (p.tail_cap * 2048u) + uint64_t(tail_idx(key, p.tail_cap)) * 2048ul + uint64_t(kvh) * 256ul;
 }
 
 void main() {
@@ -50,7 +50,7 @@ void main() {
     if (valid) {
         float d0 = 0.0, d1 = 0.0, d2 = 0.0;
         float v[8];
-        if (key < sealed && kvn_fmt(KQ)) {
+        if (key >= 128u && key < sealed && kvn_fmt(KQ)) {
             uint64_t tl = kvn_tile(cc, pt, 0u, key, g);
             for (uint l = 0u; l < 16u; ++l) {
                 kvn_row8(KQ, tl, key & 127u, l, true, v);
@@ -60,7 +60,7 @@ void main() {
             }
         } else {
             uint64_t kpl; uint cap, idx; uint fmt;
-            bool istot = key >= sealed && key < base;
+            bool istot = kvn_fmt(KQ) && key < base;
             if (istot) {
                 kpl = tail_row(row_seq(p.tick, r), 0u, g, key);
             } else if (key < sealed) {
@@ -137,11 +137,11 @@ void main() {
     for (uint j = grp; j < nk; j += 4u) {
         uint key = k0 + j;
         float vf[8];
-        if (key < sealed && kvn_fmt(VQ)) {
+        if (key >= 128u && key < sealed && kvn_fmt(VQ)) {
             kvn_row8(VQ, kvn_tile(cc, pt, 1u, key, g), key & 127u, l, false, vf);
         } else {
             uint64_t vpl; uint cap, idx; uint fmt;
-            bool istot = key >= sealed && key < base;
+            bool istot = kvn_fmt(VQ) && key < base;
             if (istot) {
                 vpl = tail_row(row_seq(p.tick, r), 1u, g, key);
             } else if (key < sealed) {

@@ -26,9 +26,10 @@ shared uint  AM[NK];              // 512 B
 shared uint64_t VAD[NK];          // 1024 B
 shared uint  VSC[NK];             // 512 B; 0xFFFFFFFF means no V read
 
+// the f16 tail row address of (res, kv, kvh, key) of this visit's tail slot (pinned tile 0 + ring tail_idx)
 uint64_t tail_row(uint res, uint kv, uint kvh, uint key) {
     return p.tail + uint64_t(res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 2048u)
-        + uint64_t(kv) * (p.tail_cap * 2048u) + uint64_t(key % p.tail_cap) * 2048ul
+        + uint64_t(kv) * (p.tail_cap * 2048u) + uint64_t(tail_idx(key, p.tail_cap)) * 2048ul
         + uint64_t(kvh) * 256ul;
 }
 
@@ -86,7 +87,7 @@ void main() {
             for (uint r = 0u; r < 4u; ++r)
                 for (uint h = 0u; h < 3u; ++h) d[r][h] = 0.0;
             bool ok = true;
-            if (key < sealed && kvn_fmt(KQ)) {
+            if (key >= 128u && key < sealed && kvn_fmt(KQ)) {
                 uint64_t tl = kvn_tile(cc, pt, 0u, key, g);
                 uint crow = key & 127u;
                 for (uint l = 0u; l < 16u; ++l) {
@@ -98,7 +99,7 @@ void main() {
                         d[r][2] += dot(a, QS[r][2][2u * l]) + dot(bb, QS[r][2][2u * l + 1u]);
                     }
                 }
-            } else if (key >= sealed && key < base_a) {
+            } else if (kvn_fmt(KQ) && key < base_a) {
                 uint64_t tr = tail_row(row_seq(p.tick, ra), 0u, g, key);
                 for (uint l = 0u; l < 16u; ++l) {
                     float v[8]; tail_row8(tr, l, v);
@@ -187,9 +188,9 @@ void main() {
             }
             if (!ok) amask = 0u;
             if (amask != 0u) {
-                if (key < sealed && kvn_fmt(VQ)) {
+                if (key >= 128u && key < sealed && kvn_fmt(VQ)) {
                     VAD[j] = kvn_tile(cc, pt, 1u, key, g); VSC[j] = 2u << 30;
-                } else if (key >= sealed && key < base_a && p.tail_cap != 0u) {
+                } else if (kvn_fmt(VQ) && key < base_a && p.tail_cap != 0u) {
                     VAD[j] = tail_row(row_seq(p.tick, ra), 1u, g, key); VSC[j] = 1u << 30;
                 } else if (key < base_a) {
                     uint64_t vpl; uint vcap, vidx;

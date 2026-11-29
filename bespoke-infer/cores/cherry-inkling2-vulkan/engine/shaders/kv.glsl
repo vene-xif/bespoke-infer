@@ -9,14 +9,16 @@
 //   4: q4_0      64 B nibbles of u = q + 7 + 4 x f16 (d = amax / 7, q in [-7, 7])
 //   5: q4_1      64 B unsigned nibbles u in [0, 15] + 4 x f16 scales d = (max - min) / 15 + 4 x f16 mins m: v = u * d + m
 //   6: iq4_nl    64 B nibble indices into IQ4NL + 4 x f16 (d = amax / 127): v = IQ4NL[u] * d
-// 12..18: KVarN 2..8 bit — pool only (a KVarN slot's batch cells are `bf16`, L-020a3: the verify batch's in-flight
-//        tokens must match their exact bf16 tail-ring cells; ring cells stay at the SWA formats): the pool plane of a 256-token
+//   7: f16      rows of 128 x u16 IEEE half (256 B), no scales (lossless recent-token tail and in-flight
+//              KVarN batch cells: bit-identical to the tile source, so spec=2 verify reads match plain decode)
+// 12..18: KVarN 2..8 bit — pool only (a KVarN slot's batch cells are f16, fmt 7: the verify batch's in-flight
+//        tokens must match their exact f16 tail-ring cells; ring cells stay at the SWA formats): the pool plane of a 256-token
 //        page holds 8 kv heads x 2 tiles of 128 tokens; a tile is `codes` (128 rows of 128 N-bit unsigned codes,
 //        N*16 B per row) followed by 1024 B of axes: K[t][c] = Ck[t] * (Ak[c] * q + Bk[c]) from per-channel pairs
 //        [c*8]: Ak f32 | Bk f16 in the low half of the next dword (L-018: one uvec4 read serves four channels),
 //        Ck f16[128] at +768; V[t][c] = Cv[c] * (Av[t] * q + Bv[t]) from Cv f32[128], Av f16[128] (512),
-//        Bv f16[128] (768). Sealed by kvarn_seal from the bf16 tail ring.
-// Scales: one f16 per 32 dims per plane row (8 B, 16 B for q4_1, 0 B for bf16). Pages hold all 8 full-attention
+//        Bv f16[128] (768). Sealed by kvarn_seal from the f16 tail ring.
+// Scales: one f16 per 32 dims per plane row (8 B, 16 B for q4_1, 0 B for bf16 / f16). Pages hold all 8 full-attention
 // slots of the GPU with a per-slot (K, V) format: page = sum of slot pairs at 16 B-aligned `slot_off[s]`
 // (cache_loc takes the pushed page_bytes / slot_off); rings hold the 40 sliding-window slots of a sequence (cap
 // RING, one shared format); the batch scratch holds the microbatch rows (cap NMAX).
@@ -37,9 +39,15 @@ bool kvn_fmt(uint f) { return f >= 12u && f <= 18u; }
 uint kv_nbits(uint f) { return f - 10u; }   // 12 -> 2 .. 18 -> 8
 uint kv_fmt_b(uint kv) { return kv == 0u ? KQ : VQ; }
 uint kv_fmt_bb(uint kv) { return kv == 0u ? KVB : VVB; }
+// Tile 0 (the first 128 sink tokens) is pinned permanently at the head of the tail; only positions >= 128
+// cycle through the ring portion [128, tail_cap). One mapping for every writer / reader / sealer.
+uint tail_idx(uint pos, uint tail_cap) {
+    if (tail_cap == 0u) return 0u;
+    return (pos < 128u || tail_cap <= 128u) ? (pos % tail_cap) : (128u + (pos - 128u) % (tail_cap - 128u));
+}
 // data bytes / scale bytes / cell bytes of one 128-dim row of a block format (pool cells and batch / ring cells)
-uint kv_db(uint f) { return f == 0u ? 256u : f == 1u ? 128u : f == 2u ? 96u : f == 3u ? 80u : 64u; }
-uint kv_sb(uint f) { return f == 0u ? 0u : f == 5u ? 16u : 8u; }
+uint kv_db(uint f) { return f == 0u || f == 7u ? 256u : f == 1u ? 128u : f == 2u ? 96u : f == 3u ? 80u : 64u; }
+uint kv_sb(uint f) { return f == 0u || f == 7u ? 0u : f == 5u ? 16u : 8u; }
 uint kv_cell(uint f) { return kv_db(f) + kv_sb(f); }
 // a KVarN tile: codes of 128 rows + the 1024 B axis block
 uint64_t kv_tile_bytes(uint f) { return uint64_t(2048u * kv_nbits(f)) + 1024ul; }
@@ -88,6 +96,14 @@ uint64_t kvn_tile(Cache c, uint64_t pt, uint kv, uint pos, uint kvh) {
 // bf16 helpers
 float bf16_at(uint64_t a) { return uintBitsToFloat(uint(U16(a).v[0]) << 16); }
 uint bf16_pack(float x) { uint b = floatBitsToUint(x); return (b + 32767u + ((b >> 16) & 1u)) >> 16; }
+uint f16_pack(float x) { return packHalf2x16(vec2(clamp(x, -65504.0, 65504.0), 0.0)) & 0xFFFFu; }
+// one uvec4 = 8 f16 values (dims 8l .. 8l + 7), decoded in ascending order
+void f16_unpack8(uvec4 w, out float v[8]) {
+    vec2 p0 = unpackHalf2x16(w.x), p1 = unpackHalf2x16(w.y);
+    vec2 p2 = unpackHalf2x16(w.z), p3 = unpackHalf2x16(w.w);
+    v[0] = p0.x; v[1] = p0.y; v[2] = p1.x; v[3] = p1.y;
+    v[4] = p2.x; v[5] = p2.y; v[6] = p3.x; v[7] = p3.y;
+}
 // 8 dequantized dims (8l .. 8l + 7) of a block-format row; sc = the row's scale area (ignored for bf16)
 void bf_unpack8(uvec4 w0, uvec4 w1, out float v[8]) {
     uvec4 w[2] = uvec4[2](w0, w1);
@@ -106,6 +122,8 @@ void bf_unpack8(uvec4 w0, uvec4 w1, out float v[8]) {
 void kv_deq8(uint f, uint64_t data, uint l, uint lo4, uint hi, float d, float mn, out float v[8]) {
     if (f == 0u) {
         bf_unpack8(U4(data + l * 16u).v[0], U4(data + l * 16u + 8u).v[0], v);
+    } else if (f == 7u) {
+        f16_unpack8(U4(data + l * 16u).v[0], v);
     } else if (f == 1u) {
         uvec2 w = U2(data + l * 8u).v[0];   // one 8-B load: the q8_0 codes of dims 8l .. 8l + 7
         for (uint e = 0u; e < 4u; ++e) {
@@ -130,6 +148,10 @@ void kv_row8(uint f, uint64_t data, uint64_t sc, uint l, out float v[8]) {
         bf_unpack8(U4(data + l * 16u).v[0], U4(data + l * 16u + 8u).v[0], v);
         return;
     }
+    if (f == 7u) {
+        f16_unpack8(U4(data + l * 16u).v[0], v);
+        return;
+    }
     float d = f16_at(sc + (l >> 2u) * 2u);
     float mn = f == 5u ? f16_at(sc + 8u + (l >> 2u) * 2u) : 0.0;
     uint lo4 = f >= 2u ? U32(data + l * 4u).v[0] : 0u;
@@ -144,6 +166,14 @@ void kv_row8(uint f, uint64_t data, uint64_t sc, uint l, out float v[8]) {
 // cells are not 16-B). The arithmetic is byte-identical to 16 x kv_row8 (kv_deq8, same per-8 grouping,
 // same per-element `* d` order - folding d into the weights would change the FP order).
 void kv_row32(uint f, uint64_t data, uint64_t sc, uint b, out float v[32]) {
+    if (f == 7u) {
+        for (uint j = 0u; j < 4u; ++j) {
+            float t[8];
+            f16_unpack8(U4(data + (4u * b + j) * 16u).v[0], t);
+            for (uint e = 0u; e < 8u; ++e) v[8u * j + e] = t[e];
+        }
+        return;
+    }
     if (f == 0u) {
         for (uint j = 0u; j < 4u; ++j) {
             float t[8];
@@ -284,8 +314,8 @@ void kvn_row8(uint f, uint64_t tile, uint row, uint l, bool chan, out float v[8]
     uvec4 w = kvn_codes8(f, tile, row, l, xw);
     kvn_unpack8(f, tile, row, l, chan, w, xw, aka, bka, akb, bkb, cs, av, bv, v);
 }
-// 8 bf16 dims of a tail row (the bf16 recent-token ring, exact values)
+// 8 f16 dims of a tail row (the lossless recent-token ring / pinned sink tile)
 void tail_row8(uint64_t row, uint l, out float v[8]) {
-    bf_unpack8(U4(row + l * 16u).v[0], U4(row + l * 16u + 8u).v[0], v);
+    f16_unpack8(U4(row + l * 16u).v[0], v);
 }
 #endif

@@ -238,7 +238,7 @@ pub struct KvCfg {
 
 fn fmt_db(f: u32) -> usize {
     match f {
-        0 => 256,
+        0 | 7 => 256,
         1 => 128,
         2 => 96,
         3 => 80,
@@ -246,10 +246,20 @@ fn fmt_db(f: u32) -> usize {
     }
 }
 fn fmt_sb(f: u32) -> usize {
-    if f == 0 { 0 } else if f == 5 { 16 } else { 8 }
+    if f == 0 || f == 7 { 0 } else if f == 5 { 16 } else { 8 }
 }
 fn fmt_cell(f: u32) -> usize {
     fmt_db(f) + fmt_sb(f)
+}
+// mirror of kv.glsl::tail_idx: tile 0 is pinned in the first 128 slots, the rest cycle the ring.
+fn tail_idx(pos: usize, tail_cap: usize) -> usize {
+    if tail_cap == 0 {
+        0
+    } else if pos < 128 || tail_cap <= 128 {
+        pos % tail_cap
+    } else {
+        128 + (pos - 128) % (tail_cap - 128)
+    }
 }
 /// a pool plane of `fmt` for one 256-token page (block: 8 heads x 256 cells; KVarN: 8 heads x 2 tiles)
 fn pool_plane_bytes(f: u32) -> usize {
@@ -263,6 +273,7 @@ fn pool_plane_bytes(f: u32) -> usize {
 fn fmt_name(f: u32) -> &'static str {
     match f {
         0 => "bf16",
+        7 => "f16",
         1 => "q8_0",
         2 => "q6_0",
         3 => "q5_0",
@@ -289,6 +300,7 @@ fn parse_fmt(s: &str) -> Result<u32> {
         "q4_0" | "q4" | "k4" | "v4" => 4,
         "q4_1" => 5,
         "iq4_nl" | "iq4" => 6,
+        "f16" => 7,
         _ => {
             if let Some(n) = s.strip_prefix("kvarn") {
                 let n: u32 = n.trim().parse()?;
@@ -448,13 +460,14 @@ impl KvCfg {
     pub fn ntslots(&self) -> usize {
         self.kfull.iter().zip(&self.vfull).filter(|(k, v)| **k >= 12 || **v >= 12).count()
     }
-    /// bf16 tail ring capacity (positions); >= tail + 144 rounded up, so a tile of 128 sealed tokens plus the
-    /// look-ahead is never overwritten before kvarn_seal runs
+    /// f16 tail capacity (positions): 128 permanent slots pin tile 0 (the first 128 sink tokens, never sealed),
+    /// followed by a full ring of `tail + 144` rounded to a tile; only positions >= 128 cycle, so a sealed
+    /// tile plus the look-ahead is never overwritten before kvarn_seal runs.
     pub fn tail_cap(&self) -> usize {
         if self.tail == 0 {
             0
         } else {
-            (self.tail + 144).next_multiple_of(128)
+            128 + (self.tail + 144).next_multiple_of(128)
         }
     }
     /// bytes of one page (all 8 full-attention slot pairs, 16 B-aligned) and the per-slot offsets
@@ -474,14 +487,14 @@ impl KvCfg {
         cap * 8 * (fmt_cell(self.kswa) + fmt_sb(self.kswa) + fmt_cell(self.vswa) + fmt_sb(self.vswa))
     }
     /// bkv scratch holds the widest planes any visit writes: a slot's batch formats are its own pool formats
-    /// (block slots) or bf16 (KVarN slots, L-020a3)
+    /// (block slots) or f16 (KVarN slots: bit-identical to the f16 tail cells)
     pub fn bkv_bytes(&self) -> usize {
         let kplane = |f: u32| fmt_cell(f) + fmt_sb(f);
         let mut kmax = kplane(self.kswa);
         let mut vmax = kplane(self.vswa);
         for s in 0..8 {
-            let kf = if self.kfull[s] >= 12 { 0 } else { self.kfull[s] };
-            let vf = if self.vfull[s] >= 12 { 0 } else { self.vfull[s] };
+            let kf = if self.kfull[s] >= 12 { 7 } else { self.kfull[s] };
+            let vf = if self.vfull[s] >= 12 { 7 } else { self.vfull[s] };
             kmax = kmax.max(kplane(kf));
             vmax = vmax.max(kplane(vf));
         }
@@ -491,19 +504,19 @@ impl KvCfg {
     pub fn spec(&self, kind: Kind) -> [u32; 4] {
         match kind {
             Kind::Full(i) => {
-                // L-020a3: a KVarN slot's batch cells are bf16, not the ring format. The verify batch's
-                // in-flight rows (spec=2) sit in bkv and must carry the SAME values as the bf16 tail ring
-                // cells those tokens occupy in plain decode; reading them as q8_0 drifted the verify
-                // logits by up to 0.28 (LOG L-020a, kernel-kb spec-kvarn-verify-drift).
-                let kb = if self.kfull[i] >= 12 { 0 } else { self.kfull[i] };
-                let vb = if self.vfull[i] >= 12 { 0 } else { self.vfull[i] };
+                // A KVarN slot's batch cells are f16 (fmt 7), not the ring format. The verify batch's
+                // in-flight rows (spec=2) sit in bkv and must carry the SAME bits as the f16 tail ring
+                // cells those tokens occupy in plain decode (0.00e0 spec=2 drift); reading them as
+                // q8_0 drifted the verify logits by up to 0.28 (LOG L-020a, kernel-kb spec-kvarn-verify-drift).
+                let kb = if self.kfull[i] >= 12 { 7 } else { self.kfull[i] };
+                let vb = if self.vfull[i] >= 12 { 7 } else { self.vfull[i] };
                 [self.kfull[i], self.vfull[i], kb, vb]
             }
             Kind::Swa(_) => [self.kswa, self.vswa, self.kswa, self.vswa],
         }
     }
-    /// auto rotation mask of a format pair (Hadamard rotation pays for the nibble formats; off for bf16,
-    /// q8_0 and KVarN, which balances instead). CHERRY_KV_ROT / AUX_KV_ROT overrides: 0 / 1 / mask value
+    /// auto rotation mask of a format pair (Hadamard rotation pays for the nibble formats and for KVarN's
+    /// variance balancer; off for bf16 / q8_0). CHERRY_KV_ROT / AUX_KV_ROT overrides: 0 / 1 / mask value
     pub fn rot_mask(&self, kf: u32, vf: u32) -> u32 {
         if let Ok(v) = std::env::var("CHERRY_KV_ROT").or_else(|_| std::env::var("AUX_KV_ROT")) {
             if let Ok(x) = v.trim().parse::<u32>() {
@@ -514,7 +527,7 @@ impl KvCfg {
                 };
             }
         }
-        let bit = |f: u32| if (2..=6).contains(&f) { 1 } else { 0 };
+        let bit = |f: u32| if (2..=6).contains(&f) || f >= 12 { 1 } else { 0 };
         let (qk, v) = (bit(kf), bit(vf));
         qk | (qk << 1) | (v << 2)
     }
@@ -3434,26 +3447,30 @@ impl Engine {
             for &slot in &ks {
                 let idx = c.kvf.tslot(slot);
                 let cur = c.sealed.read::<u32>(res * 8 + slot, 1)[0];
+                // Tile 0 (the first 128 sink tokens) is NEVER sealed: its f16 rows are pinned in the tail,
+                // so the sealer / read path start at tile 1 even on a fresh sequence.
+                let cur_eff = cur.max(128);
                 // Seal tiles fully covered by [0, committed), held back by `seal_lag` (L-020a3): the
-                // most recent lag..lag+127 positions stay in exact bf16 tail cells and seal only once
+                // most recent lag..lag+127 positions stay in exact f16 tail cells and seal only once
                 // they age past `pos - seal_lag`.
                 let hi = committed.saturating_sub(c.kvf.seal_lag as u32) / 128 * 128;
-                if std::env::var("CHERRY_KV_DEBUG").is_ok() && hi > cur {
-                    eprintln!("seal: res {res} slot {slot} {cur}->{hi} (committed {committed}, pass_end {pass_end})");
+                if std::env::var("CHERRY_KV_DEBUG").is_ok() && hi > cur_eff {
+                    eprintln!("seal: res {res} slot {slot} {cur}->{cur_eff}->{hi} (committed {committed}, pass_end {pass_end})");
                 }
-                if hi > cur {
-                    // L-018: every seal source row comes from the bf16 tail ring (the shared f32 scratch is
+                if hi > cur_eff {
+                    // L-018: every seal source row comes from the f16 tail ring (the shared f32 scratch is
                     // rewritten by every visit's qkvr, so it cannot be a seal source after the batch ran).
-                    // The ring holds the last tail_cap rows: [pass_end - tail_cap, pass_end).
-                    let oldest = cur;
-                    if pass_end as u64 > oldest as u64 + tail_cap as u64 {
+                    // Only positions >= 128 cycle: the ring portion holds the last ring_cap rows up to pass_end.
+                    let ring_cap = tail_cap.saturating_sub(128);
+                    let oldest = cur_eff;
+                    if pass_end as u64 > oldest as u64 + ring_cap as u64 {
                         anyhow::bail!(
-                            "kvarn seal: ring window {tail_cap} cannot cover the {}-position gap since the last seal: raise the kv spec's tail= (>= pass rows + 128)",
+                            "kvarn seal: ring window {ring_cap} cannot cover the {}-position gap since the last seal: raise the kv spec's tail= (>= pass rows + 128)",
                             pass_end - oldest
                         );
                     }
-                    let t0 = cur / 128;
-                    let ntiles = (hi - cur) / 128;
+                    let t0 = cur_eff / 128;
+                    let ntiles = (hi - cur_eff) / 128;
                     if dump_on {
                         for t in t0..hi / 128 {
                             newly.push((slot, t));
@@ -3475,6 +3492,10 @@ impl Engine {
                     let p = g.pipe("kvarn_seal", &c.kvf.spec(Kind::Full(slot)))?;
                     rec.dispatch(g, &p, &push, (ntiles, 8, 2));
                     c.sealed.write(res * 8 + slot, &[hi]);
+                } else if hi > cur {
+                    // below tile 1 there is nothing to seal; the frontier may still announce tile 0
+                    // (inert to the read path, which never takes tile 0 from the pool).
+                    c.sealed.write(res * 8 + slot, &[hi.min(128)]);
                 }
             }
         }
@@ -3563,8 +3584,9 @@ impl Engine {
                 }
                 let pt = c.pt.read::<u32>(res * MAXPAGES, (ntiles * 128 + 255) / 256);
                 for t in 0..ntiles {
-                    // ring rows are only a valid truth inside the ring window
-                    if frontier as usize > tail_cap && 128 * t + 128 < frontier as usize - tail_cap {
+                    // tile 0 is permanently exact; ring rows are valid only inside [frontier - ring_cap, frontier)
+                    let ring_cap = tail_cap.saturating_sub(128);
+                    if t > 0 && frontier as usize > 128 && 128 * t + 128 <= (frontier as usize).saturating_sub(ring_cap) {
                         continue;
                     }
                     let page = pt[(128 * t + 64) >> 8] as usize;
@@ -3582,7 +3604,7 @@ impl Engine {
                             rec.copy_at(&c.g, &c.pool, off, staging, kvh * TBM, tbf);
                             for r in 0..128usize {
                                 let pos = 128 * t + r;
-                                let idx = pos % tail_cap;
+                                let idx = tail_idx(pos, tail_cap);
                                 let off = ((res * ntslots + ts) * 2 + kv) * tail_cap * 2048 + idx * 2048 + kvh * 256;
                                 rec.copy_at(&c.g, &c.tail, off, staging, off_ring + (r * 8 + kvh) * 256, 256);
                             }

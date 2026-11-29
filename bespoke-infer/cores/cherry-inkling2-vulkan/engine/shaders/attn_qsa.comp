@@ -42,9 +42,9 @@ shared float acc2[NSUB][16][24];
 shared uint64_t VAD[KMAX];          // V row data address (or KVarN tile address) per key
 shared uint VSC[KMAX];              // mode << 30 | scale byte offset from VAD (mode: 0 block, 1 tail, 2 KVarN, 3 batch)
 
-// the bf16 tail row address of (res, kv, kvh, key) of this visit's tail slot (identical to attn3.comp)
+// the f16 tail row address of (res, kv, kvh, key) of this visit's tail slot (pinned tile 0 + ring tail_idx)
 uint64_t tail_row(uint res, uint kv, uint kvh, uint key) {
-    return p.tail + uint64_t(res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 2048u) + uint64_t(kv) * (p.tail_cap * 2048u) + uint64_t(key % p.tail_cap) * 2048ul + uint64_t(kvh) * 256ul;
+    return p.tail + uint64_t(res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 2048u) + uint64_t(kv) * (p.tail_cap * 2048u) + uint64_t(tail_idx(key, p.tail_cap)) * 2048ul + uint64_t(kvh) * 256ul;
 }
 // slot -> key, one source of truth for all three phases: slots [0, 4*n_sel) walk the sel block list
 // (4 contiguous keys per block), slots past it walk the exact window
@@ -111,7 +111,7 @@ void main() {
         float s[3] = float[](-1e30, -1e30, -1e30);
         if (valid) {
             float d0 = 0.0, d1 = 0.0, d2 = 0.0;
-            if (key < sealed && kvn_fmt(KQ)) {
+            if (key >= 128u && key < sealed && kvn_fmt(KQ)) {
                 // L-020a4: KVarN pool tile, portable per-key loader (kvn_row8 fetches the tile's
                 // axis once per 8-dim group and reuses them across the three query heads; attn3's
                 // per-tile LDS axis staging indexes consecutive tiles, meaningless for a gather)
@@ -125,7 +125,7 @@ void main() {
                     d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
                     d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
                 }
-            } else if (key >= sealed && key < base) {
+            } else if (kvn_fmt(KQ) && key < base) {
                 // L-020a4: bf16 tail ring [sealed, base), exact values (identical to attn3's tail path)
                 uint64_t tr = tail_row(row_seq(p.tick, r), 0u, g, key);
                 for (uint l = 0u; l < 16u; ++l) {
@@ -250,7 +250,7 @@ void main() {
         uint key = qsa_key(gs, n_sel, kme, selb);
         bool vkey = !(gs < 4u * n_sel && key >= kme) && key <= pos;
         if (!vkey) { VAD[j] = 0ul; VSC[j] = 0xFFFFFFFFu; continue; }
-        if (key < sealed) {
+        if (key < sealed && (key >= 128u || !kvn_fmt(VQ))) {
             if (kvn_fmt(VQ)) {
                 VAD[j] = kvn_tile(cc, pt, 1u, key, g);
                 VSC[j] = 2u << 30;
@@ -261,7 +261,7 @@ void main() {
                 VAD[j] = d;
                 VSC[j] = uint(bat_scale_f(vpl, cap, VQ, g, idx) - d);
             }
-        } else if (key < base && p.tail_cap != 0u) {
+        } else if (kvn_fmt(VQ) && key < base) {
             // the tail ring only exists for tail_cap > 0 (KVarN slots: sealed < base; block recipes have
             // sealed == base, so the branch is unreachable there exactly as in attn3's stage_v)
             VAD[j] = tail_row(row_seq(p.tick, r), 1u, g, key);

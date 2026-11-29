@@ -52,9 +52,9 @@ shared float AKS[2][128];
 shared float BKS[2][128];
 shared float CVS[2][128];
 
-// the bf16 tail row address of (res, kv, kvh, key) of this visit's tail slot
+// the f16 tail row address of (res, kv, kvh, key) of this visit's tail slot (pinned tile 0 + ring tail_idx)
 uint64_t tail_row(uint res, uint kv, uint kvh, uint key) {
-    return p.tail + uint64_t(res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 2048u) + uint64_t(kv) * (p.tail_cap * 2048u) + uint64_t(key % p.tail_cap) * 2048ul + uint64_t(kvh) * 256ul;
+    return p.tail + uint64_t(res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 2048u) + uint64_t(kv) * (p.tail_cap * 2048u) + uint64_t(tail_idx(key, p.tail_cap)) * 2048ul + uint64_t(kvh) * 256ul;
 }
 
 void main() {
@@ -121,7 +121,7 @@ void main() {
             if ((kvn_fmt(KQ) || kvn_fmt(VQ)) && (staged != kb >> 7u || (kb + KB - 1u) >> 7u != staged)) {
                 uint h = t >> 7u, c = t & 127u;
                 uint tk = (h == 0u ? kb >> 7u : (kb + KB - 1u) >> 7u) * 128u;
-                if (tk < sealed) {
+                if (tk >= 128u && tk < sealed) {
                     if (kvn_fmt(KQ)) {
                         uint64_t cb = kvn_tile(cc, pt, 0u, tk, g) + 2048ul * kv_nbits(KQ);
                         AKS[h][c] = F32(cb + c * 4ul).v[0];
@@ -143,7 +143,7 @@ void main() {
                 float v[8];
                 for (uint e = 0u; e < 8u; ++e) v[e] = 0.0;
                 if (kpos < khi) {
-                    if (kpos < sealed && kvn_fmt(kv_fmt_b(kv))) {
+                    if (kpos >= 128u && kpos < sealed && kvn_fmt(kv_fmt_b(kv))) {
                         // L-020a: per-channel axes from the LDS-staged tile (zero global axis traffic in the
                         // l loop); the row scalar (Ck / Av / Bv) and the codes are the per-item loads
                         uint64_t tl = kvn_tile(cc, pt, kv, kpos, g);
@@ -165,7 +165,7 @@ void main() {
                         uint xw;
                         uvec4 w = kvn_codes8(kv_fmt_b(kv), tl, crow, l8, xw);
                         kvn_unpack8(kv_fmt_b(kv), tl, crow, l8, kv == 0u, w, xw, la, ba, lb, bb, cs, av, bv, v);
-                    } else if (kpos >= sealed && kpos < base) {
+                    } else if (kvn_fmt(kv_fmt_b(kv)) && kpos < base) {
                         tail_row8(tail_row(row_seq(p.tick, start), kv, g, kpos), l8, v);
                     } else {
                         uint64_t plane;

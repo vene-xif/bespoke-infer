@@ -2420,3 +2420,35 @@ pre-fix build whose fused tail accidentally skipped `rw` publication.
 | `e2e_stress.py --only 11` | **10 PASS / 0 FAIL in 30 s** (fork 3, detach 6, no panic/NaN/hard errors) |
 | `/mnt/dura/inkling/lkg-L013` | untouched (mtimes 2026-11-26 17:20, core sha256 `c0accf3b…`) |
 | `journalctl -k` through deploy + live runs | 0 GPUVM faults / ring resets / device wedged |
+
+## L-028 · KVarN v2: BeeLlama dual-axis balancer parity, lossless f16 sink tile, default WHT (compile gates only)
+
+2026-11-29 (UTC). Implemented from the KVarN v2 plan; **no GPU runs in this worker** (the coordinator owns
+the service / GPU oracle). Engine + shaders + selftest fixtures updated coherently:
+
+- `kvarn_seal.comp`: immutable 128x129 f16 tile in LDS (~39.2 KiB total), exact `kvarn.cu` mean-centered
+  unbiased std, `1e-3/1e3` std clamp, `[-0.3,10]` log clamp, 16 alternating Gauss-Seidel passes, a
+  warp-free min/max tree with the CUDA `<=` best-iterate rule at epsilon `1e-8`, single-pass f16-axis
+  quantization with a `1e-10` scale floor; packers unchanged. `roundEven` per plan (CUDA `roundf` rounds
+  ties away from zero — a deliberate divergence to revisit if a bit-parity oracle requires it).
+- Tail / batch now f16 (fmt 7): `kv.glsl`, `kv_tail.comp`, `kvq.comp`, `KvCfg::spec()` / `bkv_bytes()` /
+  format helpers. `tail_idx()` pins positions < 128 in permanent slots and cycles the rest; every shader
+  reader, the sealer, `engine.rs` audit path and the selftest mirror that map. `tail_cap()` reserves the
+  128 pinned slots on top of the full ring capacity; `seal_upto()` never seals tile 0 and checks the ring
+  window against `tail_cap - 128`.
+- KVarN pool reads start at tile 1 (`key >= 128 && key < sealed`); tile 0 always comes from the f16 tail.
+- WHT default ON for KVarN (`rot_mask` bit for `f >= 12`); `CHERRY_KV_ROT=0` still disables it.
+- Selftests: KVarN fixtures use fmt 7 batch cells, sealed tile 1, pinned tile 0, `tail_cap >= 384`;
+  `kv_tail` checks both wrapped ring rows and a pinned sink row; f16 paths added to the kvq / dequant
+  format sweeps.
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `glslc --target-env=vulkan1.2 -O` + `spirv-val --target-env vulkan1.2` on all 8 modified shaders | 8/8 PASS, 0 errors |
+| same 8 shaders at the build script's `vulkan1.3` target | 8/8 PASS, 0 errors |
+| `cargo build --release` (compiles all shaders via `build.rs`) | PASS, 0 errors / 0 warnings |
+
+GPU correctness (KL / seal SNR, spec=2 0.00e0 drift, 0 GPUVM faults) and speed gates are **not yet run**;
+verdict PENDING the coordinator's GPU selftest + benchmark pass.

@@ -6,10 +6,10 @@
 // memory. Phase 3 (engine LOG L-003 / L-007): thread (grp, l) (grp = t >> 4, l = t & 15) owns output dimensions
 // 8l .. 8l + 7 and streams every 16-th V row: one V row in LDS-staged addressing per key (VAD / VSC: data address
 // and the scale offset / format mode packed), so 16 keys are in flight per workgroup.
-// Cache sources per key (L-007): key < sealed_end from the pool page (per-slot format KQ / VQ), sealed_end <= key
-// < base from the bf16 tail ring, key >= base from the batch planes (formats KVB / VVB). The fast phase-1 paths
-// (q8_0, q6_0, page-aligned) apply when the sequence has no tail (tail_cap == 0: sealed_end == base); tail and
-// KVarN runs use the per-key loader path.
+// Cache sources per key (L-007): key >= 128 && key < sealed from the pool page (KVarN tiles; the first 128 sink
+// tokens stay lossless in the tail), key < 128 or sealed <= key < base from the f16 tail ring, key >= base from
+// the batch planes (formats KVB / VVB). The fast phase-1 paths (q8_0, q6_0, page-aligned) apply when the
+// sequence has no tail (tail_cap == 0: sealed == base); tail and KVarN runs use the per-key loader path.
 #include "kv.glsl"
 #include "sparse.glsl"
 #extension GL_EXT_control_flow_attributes : require
@@ -74,16 +74,16 @@ void dump_mass(uint h, float s, uint u, uint k0, uint r, uint g) {
     }
 }
 
-// the bf16 tail row address of (res, kv, kvh, key) of this visit's tail slot
+// the f16 tail row address of (res, kv, kvh, key) of this visit's tail slot (pinned tile 0 + ring tail_idx)
 uint64_t tail_row(uint res, uint kv, uint kvh, uint key) {
-    return p.tail + uint64_t(res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 2048u) + uint64_t(kv) * (p.tail_cap * 2048u) + uint64_t(key % p.tail_cap) * 2048ul + uint64_t(kvh) * 256ul;
+    return p.tail + uint64_t(res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 2048u) + uint64_t(kv) * (p.tail_cap * 2048u) + uint64_t(tail_idx(key, p.tail_cap)) * 2048ul + uint64_t(kvh) * 256ul;
 }
 // stage the V addressing of keys k0 + j (j < nk) into VAD / VSC
 void stage_v(Cache cc, uint64_t pt, uint rs, uint sealed, uint base, uint r0, uint k0, uint nk, uint g) {
     uint kv64 = 1u;
     for (uint j = gl_LocalInvocationID.x; j < nk; j += 256u) {
         uint key = k0 + j;
-        if (key < sealed) {
+        if (key < sealed && (key >= 128u || !kvn_fmt(VQ))) {
             uint64_t vpl; uint cap, idx;
             cache_loc(cc, pt, rs, kv64, key, vpl, cap, idx);
             if (kvn_fmt(VQ)) {
@@ -168,7 +168,7 @@ void main() {
     if (kvn_fmt(KQ)) {
         uint h = t >> 7u, c = t & 127u;
         uint tk = k0 + 256u * u + 128u * h;
-        if (tk < sealed) {
+        if (tk >= 128u && tk < sealed) {
             uint64_t tl = kvn_tile(cc, pt, 0u, tk, g), cb = tl + 2048ul * kv_nbits(KQ);
             float ak = F32(cb + c * 4ul).v[0], bk = f16_at(cb + 512ul + c * 2ul);
             float bsum[3] = float[](0.0, 0.0, 0.0);
@@ -270,7 +270,7 @@ void main() {
         } else {
             // tail / KVarN: resolve the source of each key (pool | bf16 tail | batch)
             float v[8];
-            if (key < sealed) {
+            if (key < sealed && (!kvn_fmt(KQ) || key >= 128u)) {
                 if (kvn_fmt(KQ)) {
                     // L-020a2 axis hoist: the l loop is raw codes x the LDS-staged per-tile products
                     // QAK[h][qh] only (zero Ak multiplies, zero Bk adds, zero Ck multiplies inside); one

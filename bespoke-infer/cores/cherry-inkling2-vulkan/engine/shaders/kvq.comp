@@ -1,6 +1,6 @@
 #version 460
-// Quantize the batch K and V rows into the batch planes (cap NMAX) in the batch formats KVB / VVB (kv.glsl):
-// bf16 (exact bf16, no scales), q8_0 as ggml's quantize_row_q8_0 (d = amax/127, q = roundf(x/d)), q6_0 d = amax/31,
+// bf16 (exact bf16, no scales), f16 (exact IEEE half, no scales - the KVarN in-flight batch cells), q8_0 as
+// ggml's quantize_row_q8_0 (d = amax/127, q = roundf(x/d)), q6_0 d = amax/31,
 // q5_0 d = amax/15 (u = q+15), q4_0 d = amax/7 (u = q+7), q4_1 (u in [0,15] from the block min/max), iq4_nl
 // (nearest codebook entry of x/d, d = amax/127). The scales are stored as f16; the quantization uses the f32 d.
 #include "kv.glsl"
@@ -15,11 +15,17 @@ void main() {
     uint fmt = kv == 0u ? KVB : VVB;
     uint64_t plane = batch_plane(p.bkv, p.nmax, kv);
     uint64_t data = bat_data(plane, p.nmax, kv, kvh, r);
-    if (fmt == 0u) {
-        // bf16: pack the 32 dims as 16 bf16 pairs, no scales
+    if (fmt == 0u || fmt == 7u) {
+        // bf16 / f16: pack the 32 dims as 16 half pairs, no scales. fmt 7 must be bit-identical to the
+        // f16 tail cell for the same row (spec=2 verify vs plain decode, 0.00e0 drift).
         U32 dst = U32(data + blk * 64u);
         for (uint wd = 0u; wd < 16u; ++wd) {
-            uint lo = bf16_pack(src.v[wd * 2u]), hi = bf16_pack(src.v[wd * 2u + 1u]);
+            uint lo, hi;
+            if (fmt == 0u) {
+                lo = bf16_pack(src.v[wd * 2u]); hi = bf16_pack(src.v[wd * 2u + 1u]);
+            } else {
+                lo = f16_pack(src.v[wd * 2u]); hi = f16_pack(src.v[wd * 2u + 1u]);
+            }
             dst.v[wd] = lo | (hi << 16);
         }
         return;
