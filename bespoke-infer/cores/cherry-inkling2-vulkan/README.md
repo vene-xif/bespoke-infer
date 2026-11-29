@@ -10,11 +10,11 @@ Custom Rust + Vulkan compute inference core for **Inkling 2 Mini** (MoE `UD-IQ3_
 - **QSA indexer**: `/mnt/dura/models/inkling2/qsa-indexer/inkling2-qsa-indexer-v3t.bin` (`--ram-kv` pins full-layer KV pool in host RAM, freeing ~3.6 GiB VRAM)
 - **KV recipe (`kvarn_hi`)**:
   `full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16`
-- **Speculative drafter**: **DFlash-2 `Q8_0`** (`/mnt/dura/models/inkling2/dflash2-Inkling-2-Mini-Q8_0.gguf`, 502 MiB, 5-layer block-diffusion drafter, fixed 21.9 MiB SWA rings, no 131k ctx ceiling). *Tight-VRAM alternative*: `dflash2-Inkling-2-Mini-IQ4_NL-imatrix-fcQ8.gguf` (332 MiB, saves 170 MiB VRAM with near-identical `T=1.0` speed).
+- **Speculative drafter**: **DFlash-2 `IQ4_NL-dyn-lite`** (`/mnt/dura/models/inkling2/dflash2-Inkling-2-Mini-IQ4_NL-dyn-lite.gguf`, **346 MiB**, −156 MiB vs `Q8_0`: 5-layer block-diffusion drafter quantized to `IQ4_NL` with on-policy + VENE `v3+ultrachat` imatrix, keeping the 6 high-outlier tensors `fc.weight`, `selector.hidden.weight`, `blk.0.attn_{q,k,v}.weight`, and `blk.4.ffn_down.weight` in `Q8_0`; fixed 21.9 MiB SWA rings, no 131k ctx ceiling).
 - **Draft width & adaptive gate**: `--draft-max 7` + `CHERRY_ADAPTIVE_W=0.45` (100% lossless; prunes low-confidence tail tokens using DFlash-2's calibrated T=1 cumulative confidence + exact `m`-row target verify). `CHERRY_DFLASH2_TOPK` defaults to 32 (full candidate set).
-- **Measured throughput (RX 6900 XT, 16-prompt paired benchmark × 256 tok = 4,096 tok, 0 mismatches)**:
-  - Live default `T=1.0` (`top_k=32, top_p=0.95, min_p=0.05`): **101.8 geo-mean / 103.6 mean / 94.0 median tok/s** (`IQ4_NL+imatrix+fcQ8` ties within 0.5% at `101.3 GEO / 103.3 MEAN / 95.2 MED`).
-  - Greedy `T=0.0`: **102.5 geo-mean / 104.1 mean / 101.9 median tok/s** (`code 102.6`, `math 125.7`, `struct 98.6`, `chat 84.6`), **~12.96 GiB / 16.37 GiB VRAM**.
+- **Measured throughput (RX 6900 XT, 10,240 `T=1.0` tokens across 16×256 + 12×512 prompts, 0 mismatches)**:
+  - Live default `T=1.0` (`top_k=32, top_p=0.95, min_p=0.05`): **101.8 mean / 99.9 geo-mean** on 12×512 (exact parity with `Q8_0`'s `101.4 mean / 100.2 geo-mean`, `6/12` wins, 95% CI `[-3.58, +4.79]`) and **103.8 mean / 101.9 geo-mean** on 16×256 (vs `Q8_0`'s `103.7 / 101.9`), **~12.85 GiB / 16.37 GiB VRAM**.
+  - Greedy `T=0.0` (16×256): **100.9 geo-mean / 102.6 mean / 100.4 median tok/s** (within 1.0% of `Q8_0`'s `102.1`).
 
 ### Direct Core Command
 
@@ -36,7 +36,7 @@ CHERRY_RESERVE_MIB="384" \
   --kv "$CHERRY_KV" \
   --state-slots 32 \
   --host-pages 4096 \
-  --draft /mnt/dura/models/inkling2/dflash2-Inkling-2-Mini-Q8_0.gguf \
+  --draft /mnt/dura/models/inkling2/dflash2-Inkling-2-Mini-IQ4_NL-dyn-lite.gguf \
   --draft-max 7
 ```
 
@@ -49,7 +49,7 @@ CHERRY_RESERVE_MIB="384" \
 | `CHERRY_ADAPTIVE_W` | `0.45` | DFlash-2 adaptive `W ∈ [1..draft_max]`: `0`/`off`/`false` = fixed width, `1`/`true` = threshold `0.45`, `util` = placeholder per-width ms curve, `util:c0,c1,...,c7` = calibrated curve (expected tokens / step cost), any other float in `(0,1]` = explicit threshold. |
 | `CHERRY_DFLASH2_TOPK` | `32` | Number of DFlash-2 selector candidates walked per slot (clamped `1..=32`); confidences stay at fixed `out_q[224..230]` so adaptive W is independent of topk. |
 | `CHERRY_RESERVE_MIB` | `384` | VRAM pool-sizing headroom required when combining QSA + drafter + `--ram-kv`. |
-| `--draft` | `dflash2-...-Q8_0.gguf` | 502 MiB `Q8_0` (default). Tight-VRAM alternative: `dflash2-...-IQ4_NL-imatrix-fcQ8.gguf` (332 MiB, near-identical `T=1.0` speed). Legacy: `dspark-Inkling-2-Mini-intuit-Q8_0.gguf` (`--draft-max 3`, `CHERRY_ADAPTIVE_W=0`, 131k ctx cap). Disable with `--no-draft` or `CHERRY_NO_SPEC=1`. |
+| `--draft` | `dflash2-...-IQ4_NL-dyn-lite.gguf` | 346 MiB Dynamic `IQ4_NL` + imatrix (default, parity with `Q8_0` at `T=1.0`, −156 MiB VRAM). Alternatives: `dflash2-...-Q8_0.gguf` (502 MiB) or legacy `dspark-Inkling-2-Mini-intuit-Q8_0.gguf` (`--draft-max 3`, `CHERRY_ADAPTIVE_W=0`, 131k ctx cap). Disable with `--no-draft` or `CHERRY_NO_SPEC=1`. |
 | `--slots` / `--state-slots` / `--host-pages` | `2` / `32` / `4096` | Concurrent active sequences and lazy host-RAM KV parking pool (~12.6 GiB max RAM). |
 
 ## Build, Verify & Deploy
