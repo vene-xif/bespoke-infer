@@ -1,0 +1,481 @@
+#version 460
+// v3: XQ = 1 reads pre-quantized Q8_1 activations from x_quant.comp (p.x points at the 40-byte-block buffer)
+// instead of re-quantizing f32 X inside every workgroup.
+// v3.1: RN = 8 calls dots_jg(0u) / dots_jg(1u) with literal jg (inlined -> statically indexed g_acc
+// registers); the v3 rolled jg loop turned g_acc into a stack array and cost 1.6-2x on every RN = 8 GEMM.
+// Quantized prefill GEMM v2: i8 x i8 with dotPacked4x8EXT (v_dot4_i32_i8 on gfx1030). Both operands are SIGNED:
+// gfx1030 does not accelerate mixed-signedness packed dots (playbook §8.6). Weights are expanded from GGUF
+// blocks into packed i8 tiles in LDS, activations are quantized on the fly per 32-element block, and the
+// block scales are applied once per half-block (16 or 32 values, per format) after the integer dot chain.
+//
+// v2 (attempt 2): 128 x 128 dense tiles (RN = 8, the gemm2 width); word-wise weight staging per format
+// (b32h / u32 loads, zero byte-by-byte reads and zero pack4 on the K-quant paths); transposed LDS tiles
+// (Wi[k4][row], Xi[k4][tok], four contiguous ints per thread -> ds_read_b128); one scale flush per 32 values
+// for the 1-scale formats (Q8_0 / Q4_K / IQ3_XXS); IQ3_XXS raw superblocks staged in LDS with a register
+// prefetch (RAW = 1, as gemm2) and a shared WT codebook; NVFP4 (2 * E2M1 is an exact signed i8).
+// v4: LDS trimmed per format (Ws keeps the second h-slot only for HALF_SCALE; Wm / Xsum exist only for
+// Q4_K; NVFP4 decodes nibbles through a 16-entry FP4_LUT instead of branches), which pays for the RAW = 1
+// superbuffer: IQ3_XXS RN = 4 now double-buffers too (BUF = 2, one barrier per 32 K values except the
+// once-per-superblock commit). LDS bytes (IQ3_XXS RAW=1 RN=4 BUF=2): Wi 2*8*128*4 = 8192, Ws 2*1*128*4 =
+// 1024, Xi 2*8*64*4 = 4096, Xs 2*64*4 = 512, WT 384*4 = 1536, RW 128*25*4 = 12800, RMIS 128*4 = 512
+// (+ 3 four-byte dummy slots) = 28684 B <= 32 KiB -> 2 WG/CU. Only RAW = 1 RN = 8 (selftest shape)
+// keeps BUF = 1.
+// Tile: 256 threads (TX=16 x TY=16), RM=8 rows x RN tokens per thread (TM=128 x TN=64 or 128), TK=32 = one
+// whole quant block per K step. LDS bytes (RN=8 dense, BUF=2):
+//   Wi 2*8*128*4 = 8192, Ws 2*2*128*4 = 2048, Wm 2*128*4 = 1024,
+//   Xi 2*8*128*4 = 8192, Xs 2*128*4 = 1024, Xsum 2*128*4 = 1024          => 21504 B (21.0 KiB).
+// Supported formats: FMT=2 Q8_0, 3 Q4_K, 5 Q6_K, 9 IQ3_XXS (MoE), 11 NVFP4 (MoE). MOE=0 dense / 1 grouped.
+// gemm2.comp is left untouched; this is an opt-in engine path (CHERRY_MMQ=1).
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "dq.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint FMT = 0u;
+layout(constant_id = 1) const uint MOE = 0u;
+layout(constant_id = 2) const uint TX = 16u;   // threads along M (TM = RM*TX, RM = 8)
+layout(constant_id = 3) const uint RN = 4u;    // tokens per thread (TN = RN*TY, TY = 256/TX)
+layout(constant_id = 4) const uint TK = 32u;   // one quant block per step
+layout(constant_id = 5) const uint KS = 1u;    // dense split-K: grid z = slice, y = partial sums
+layout(constant_id = 6) const uint WSKIP = 1u;
+layout(constant_id = 7) const uint RAW = 0u;   // IQ3_XXS: raw superblocks staged in LDS (RN = 4 double-buffered in v4)
+layout(constant_id = 8) const uint KO = 0u;    // timing knock-outs: 1 = no decode math, 2 = no dot loop
+layout(constant_id = 9) const uint XQ = 1u;    // 1: p.x = x_quant.comp Q8_1 blocks (40 B per 32 values); 0: f32 X, quantized on the fly
+const uint RM = 8u;
+const uint TY = 256u / TX;
+const uint TM = RM * TX;
+const uint TN = RN * TY;
+// formats with two scales per 32-value block (Q6_K sub-scales, NVFP4 ue4m3 sub-blocks): flush per 16 values
+const bool HALF_SCALE = (FMT == FMT_Q6_K) || (FMT == FMT_NVFP4);
+// v4: RAW = 1 double-buffers for RN = 4 (the trimmed LDS layout below fits 28 KiB); RN = 8 (selftest) stays single
+const uint BUF = (RAW != 0u && RN > 4u) ? 1u : 2u;
+
+shared int   Wi[BUF][8u][TM];       // 32 signed i8 weights per row, packed little-endian; [k4][row]: ds_read_b128
+shared float Ws[BUF][HALF_SCALE ? 2u : 1u][TM];   // half-h scale; h = 1 exists only for HALF_SCALE formats
+shared float Wm[FMT == FMT_Q4_K ? BUF : 1u][FMT == FMT_Q4_K ? TM : 1u];   // Q4_K min term, -dmin*m
+shared int   Xi[BUF][8u][TN];       // 32 signed i8 activations per token
+shared float Xs[BUF][TN];           // activation block scale d_x = max(|x|)/127
+shared float Xsum[FMT == FMT_Q4_K ? BUF : 1u][FMT == FMT_Q4_K ? TN : 1u]; // sum(x[0..31]) for the Q4_K min term
+// IQ3_XXS codebooks in shared memory (0..255 = T_IQ3XXS, 256..383 = T_KSIGNS), as gemm2's dq16 tables
+shared uint  WT[FMT == FMT_IQ3_XXS ? 384u : 1u];
+// v4: 2 * E2M1 nibble decode table (nib 0..15 -> { 0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12 }), zero branches
+shared int   FP4_LUT[FMT == FMT_NVFP4 ? 16u : 1u];
+// raw superblock staging (RAW = 1): bytes per superblock, words per staged row (odd: rows fall in different banks)
+const uint SBB = 98u;
+const uint RWW = ((SBB + 2u + 3u) / 4u) | 1u;
+shared uint RW[RAW != 0u ? TM * RWW : 1u];
+shared uint RMIS[RAW != 0u ? TM : 1u];
+uint rb8(uint r, uint o) { return (RW[r * RWW + (o >> 2)] >> (8u * (o & 3u))) & 255u; }
+uint rb16(uint r, uint o) { return (RW[r * RWW + (o >> 2)] >> (8u * (o & 2u))) & 0xFFFFu; }   // o even
+uint rb32(uint r, uint o) { return rb16(r, o) | (rb16(r, o + 2u) << 16); }
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, y, tick, list, items, scale, tabs;
+    uint row_bytes, K, M, n, ldx, ldy, expert_bytes;
+    uint xdiv, acc;
+} p;
+
+uint g_n_tok, g_off, g_m0, g_t;
+uint64_t g_wbase;
+uint64_t g_xa[TN / 64u];    // x row address of this thread's staging slots (fixed over K)
+bool g_xok[TN / 64u];
+float g_acc[RM][RN];        // FP32 tile accumulator (dots() runs per jg chunk on it)
+
+uint x_row(uint tok) {
+    return MOE != 0u ? GU32(p.list).v[g_off + tok] / p.xdiv : g_off + tok;
+}
+
+// Packed bytes are exact for the routed formats (Q8_0: signed byte, Q4_K: 0..15, Q6_K: -32..31,
+// IQ3_XXS: grid bytes in [-63, 63], NVFP4: [-12, 12]); no silent byte wrap (playbook §8.16).
+uint pack4(int a, int b, int c, int d) {
+    return (uint(a) & 255u) | ((uint(b) & 255u) << 8u) | ((uint(c) & 255u) << 16u) | ((uint(d) & 255u) << 24u);
+}
+// Negate the packed i8 bytes of an IQ3_XXS grid word whose mask byte is 0xFF. Every grid byte is strictly in
+// [1, 63], so (~g) + 1 = 256 - g never carries into the next byte.
+int apply_signs4(uint w, uint s4) {
+    uint m = ((s4 & 1u) != 0u ? 0x000000FFu : 0u)
+           | ((s4 & 2u) != 0u ? 0x0000FF00u : 0u)
+           | ((s4 & 4u) != 0u ? 0x00FF0000u : 0u)
+           | ((s4 & 8u) != 0u ? 0xFF000000u : 0u);
+    return int((w ^ m) + (m & 0x01010101u));
+}
+// pack the four nibbles of `q` at byte nibble-shift sh (0 or 4, never overflowing the shift). v4: the values
+// come from the shared FP4_LUT (2 * E2M1 as a signed int: 0..12, negated on the sign bit), zero branches.
+int fp4_pack4(uint q, uint sh) {
+    return int(pack4(FP4_LUT[(q >> sh) & 15u], FP4_LUT[(q >> (8u + sh)) & 15u],
+                    FP4_LUT[(q >> (16u + sh)) & 15u], FP4_LUT[(q >> (24u + sh)) & 15u]));
+}
+
+const uint RPS = RAW != 0u ? (TM * RWW + 255u) / 256u : 1u;   // raw words per thread per superblock
+uint rpre[RPS];
+uint rmis;
+// load superblock sb of every row of the tile into rpre (and this thread's row offset into rmis)
+void raw_load(uint sb) {
+    for (uint s2 = 0u; s2 < RPS; ++s2) {
+        uint idx = g_t + 256u * s2;
+        uint r = idx / RWW, j = idx - r * RWW;
+        uint v = 0u;
+        if (idx < TM * RWW && g_m0 + r < p.M) {
+            uint64_t a = g_wbase + uint64_t(g_m0 + r) * p.row_bytes + uint64_t(sb) * SBB;
+            uint mis = uint(a & 3ul);
+            uint64_t a0 = a - mis;
+            uint nb = mis + SBB, nw = (nb + 3u) / 4u;
+            if (j < nw) v = (j == nw - 1u && (nb & 3u) == 2u) ? b16(a0 + 4u * j) : U32(a0 + 4u * j).v[0];
+        }
+        rpre[s2] = v;
+    }
+    if (g_t < TM) {
+        uint64_t a = g_wbase + uint64_t(g_m0 + g_t) * p.row_bytes + uint64_t(sb) * SBB;
+        rmis = uint(a & 3ul);
+    }
+}
+
+// commit the prefetched superblock (rpre / rmis) into LDS; the caller's barrier publishes it
+void raw_commit() {
+    [[unroll]] for (uint s2 = 0u; s2 < RPS; ++s2) {
+        uint idx = g_t + 256u * s2;
+        if (idx < TM * RWW) RW[idx] = rpre[s2];
+    }
+    if (g_t < TM) RMIS[g_t] = rmis;
+}
+
+// Read the 32 pre-quantized Q8_1 activations of TN tokens into the packed i8 tile (XQ = 1): 4 lanes per
+// token, 8 values = two u32s per lane; TN = 128 runs two passes of 64. g_xa[pass] holds the xq row base,
+// so one 40-byte block per token is read per K step. Out-of-range tokens scale to 0 (their products are
+// dropped in the epilogue; the unread blocks are uninitialized scratch). Writes buffer b.
+void stage_x_q(uint k0, uint b) {
+    uint t = gl_LocalInvocationID.x;
+    uint kb = k0 >> 5u;
+    [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass) {
+        uint tok = pass * 64u + (t >> 2u);
+        uint part = t & 3u;
+        uint64_t xb = g_xa[pass] + uint64_t(kb) * 40ul;
+        Xi[b][2u * part][tok] = int(U32(xb + uint64_t(2u * part) * 4ul).v[0]);
+        Xi[b][2u * part + 1u][tok] = int(U32(xb + uint64_t(2u * part + 1u) * 4ul).v[0]);
+        if (part == 0u) {
+            Xs[b][tok] = g_xok[pass] ? F32(xb + 32ul).v[0] : 0.0;
+            if (FMT == FMT_Q4_K) Xsum[b][tok] = g_xok[pass] ? F32(xb + 36ul).v[0] : 0.0;
+        }
+    }
+}
+
+// Quantize the 32 activations of TN tokens into the packed i8 tile: 4 lanes per token, 8 values per lane;
+// TN = 128 runs two passes of 64. Activations are finite (no isnan/isinf guard). Writes buffer b.
+void stage_x(uint k0, uint b) {
+    if (XQ != 0u) { stage_x_q(k0, b); return; }   // v3: x_quant.comp did the math once, already bit-identical
+    uint t = gl_LocalInvocationID.x;
+    [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass) {
+        uint tok = pass * 64u + (t >> 2u);
+        uint part = t & 3u;
+        uint64_t xa = g_xa[pass] + uint64_t(k0 + 8u * part) * 4u;
+        vec4 va = V4(xa).v[0], vb = V4(xa).v[1];
+        float v[8] = { va.x, va.y, va.z, va.w, vb.x, vb.y, vb.z, vb.w };
+        float mx = 0.0, sum = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            mx = max(mx, abs(v[j]));
+            sum += v[j];
+        }
+        // lanes 4j..4j+3 own one token: xor 1 and 2 reduce within that group (all subgroup sizes >= 4)
+        mx = max(mx, subgroupShuffleXor(mx, 1u));
+        mx = max(mx, subgroupShuffleXor(mx, 2u));
+        sum += subgroupShuffleXor(sum, 1u);
+        sum += subgroupShuffleXor(sum, 2u);
+        float dx = mx / 127.0, inv = dx > 0.0 ? 1.0 / dx : 0.0;
+        int q[8];
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) q[j] = clamp(int(round(v[j] * inv)), -127, 127);
+        Xi[b][2u * part][tok] = int(pack4(q[0], q[1], q[2], q[3]));
+        Xi[b][2u * part + 1u][tok] = int(pack4(q[4], q[5], q[6], q[7]));
+        Xs[b][tok] = dx;
+        if (FMT == FMT_Q4_K) Xsum[b][tok] = g_xok[pass] ? sum : 0.0;
+    }
+}
+
+// Decode one row's 32-value block (thread h owns the values 16h..16h+15) into wp[0..3] (four packed ints) and
+// write Wi[b][4h + k4][r], Ws[b][h][r], Wm[b][r]. All writes go to buffer b; the caller's barriers publish/
+// retire it. No barrier here: this runs for every workgroup, including waves whose token range is empty
+// (WSKIP only skips the dots, never the staging).
+void stage(uint k0, uint b) {
+    if (KO == 1u) return;   // timing knockout: no staging, no decode math
+    uint t = gl_LocalInvocationID.x;
+    uint r = t & (TM - 1u);
+    uint h = t / TM;                     // 0: values 0..15, 1: values 16..31
+    uint kb = k0 >> 5;                   // 32-element block index
+    int wp[4] = { 0, 0, 0, 0 };
+    float wsc = 0.0, wmn = 0.0;
+    if (g_m0 + r < p.M) {
+        uint64_t row = g_wbase + uint64_t(g_m0 + r) * p.row_bytes;
+        if (FMT == FMT_Q8_0) {
+            uint64_t blk = row + uint64_t(kb) * 34u;
+            wsc = f16_at(blk);
+            uint64_t q = blk + 2u + 16u * h;     // 2-byte aligned: b32h, zero byte loads
+            [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) wp[k4] = int(b32h(q + 4u * k4));
+        } else if (FMT == FMT_Q4_K) {
+            uint g4 = (kb >> 1) & 3u, hi = kb & 1u;
+            uint64_t blk = row + uint64_t(kb >> 3) * 144u;      // 4-byte aligned
+            float d = f16_at(blk), dmin = f16_at(blk + 2u);
+            float sc, mn;
+            scale_min_k4(2u * g4 + hi, blk + 4u, sc, mn);
+            wsc = d * sc;
+            wmn = -dmin * mn;
+            uint64_t q = blk + 16u + 32u * g4 + 16u * h;
+            uint sh = 4u * hi;
+            [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4)
+                wp[k4] = int((U32(q + 4u * k4).v[0] >> sh) & 0x0F0F0F0Fu);
+        } else if (FMT == FMT_Q6_K) {
+            uint g6 = kb & 7u;
+            uint n = g6 >> 2u, quarter = g6 & 3u;
+            uint64_t blk = row + uint64_t(kb >> 3) * 210u;      // 2-byte aligned: b32h
+            float d = f16_at(blk + 208u);
+            wsc = d * float(I8(blk + 192u + 8u * n + 2u * quarter + h).v[0]);
+            uint64_t ql = blk + 64u * n + ((quarter & 1u) != 0u ? 32u : 0u) + 16u * h;
+            uint64_t qh = blk + 128u + 32u * n + 16u * h;
+            uint shl = quarter >= 2u ? 4u : 0u, hish = 2u * quarter;
+            [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) {
+                uint q0 = (b32h(ql + 4u * k4) >> shl) & 0x0F0F0F0Fu;
+                uint q1 = (b32h(qh + 4u * k4) >> hish) & 0x03030303u;
+                uint q = q0 | (q1 << 4u);                        // bytes 0..63
+                // q - 32 per byte without borrow: bit 5 set (32..63) -> q & 0x1F; clear (0..31) -> q | 0xE0
+                uint is_neg = (q & 0x20202020u) ^ 0x20202020u;   // 0x20 where q < 32, 0x00 where q >= 32
+                wp[k4] = int((q & 0x1F1F1F1Fu) | ((is_neg << 2u) | (is_neg << 1u) | is_neg));
+            }
+        } else if (FMT == FMT_NVFP4) {
+            uint64_t blk = row + uint64_t(kb >> 1) * 36u;       // 4-byte aligned
+            uint s = (kb & 1u) * 2u + h;                        // ue4m3 sub-block of the 64-value block
+            // ggml stores the packed value table DOUBLED (KVALUES_MXFP4 = 2 * E2M1), so the bytes packed here
+            // are the exact table values and the scale is ue4m3(byte) unadjusted (dq8 / dq16 semantics).
+            wsc = ue4m3(b8(blk + s));
+            uint64_t q = blk + 4u + uint64_t(s) * 8u;
+            uint q0 = U32(q).v[0], q1 = U32(q + 4u).v[0];       // values 0..7: low nibbles; 8..15: high
+            wp[0] = fp4_pack4(q0, 0u);
+            wp[1] = fp4_pack4(q1, 0u);
+            wp[2] = fp4_pack4(q0, 4u);
+            wp[3] = fp4_pack4(q1, 4u);
+        } else {                                                // FMT_IQ3_XXS (MoE): integer grid values
+            uint ib = kb & 7u;
+            uint o = 0u;
+            uint64_t blk = RAW != 0u ? 0ul : row + uint64_t(kb >> 3) * 98u;
+            float d;
+            uint aux;
+            if (RAW != 0u) {
+                o = RMIS[r];
+                d = unpackHalf2x16(rb16(r, o)).x;
+                aux = rb32(r, o + 66u + 4u * ib);
+            } else {
+                d = f16_at(blk);
+                aux = b32h(blk + 66u + 4u * ib);
+            }
+            wsc = d * (0.5 + float(aux >> 28)) * 0.5;
+            [[unroll]] for (uint l2 = 0u; l2 < 2u; ++l2) {
+                uint l = 2u * h + l2;
+                uint qq = RAW != 0u ? rb16(r, o + 2u + 8u * ib + 2u * l)
+                                    : b16(blk + 2u + 8u * ib + 2u * l);
+                uint signs = WT[256u + ((aux >> (7u * l)) & 127u)];
+                uint w1 = WT[qq & 255u], w2 = WT[qq >> 8u];
+                wp[2u * l2] = apply_signs4(w1, signs & 15u);           // values 8*l2 .. +3
+                wp[2u * l2 + 1u] = apply_signs4(w2, (signs >> 4u) & 15u);  // values 8*l2 + 4 .. +7
+            }
+        }
+    }
+    [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) Wi[b][4u * h + k4][r] = wp[k4];
+    Ws[b][HALF_SCALE ? h : 0u][r] = wsc;   // !HALF_SCALE: h = 1 writes the same value h = 0 already does
+    if (FMT == FMT_Q4_K && h == 0u) Wm[b][r] = wmn;
+    stage_x(k0, b);
+}
+
+// 8 rows x 4 tokens per jg chunk (ds_read_b128-friendly): rows 4TX*g + tx*4 + 0..3, tokens jg*4TY + ty*4 + 0..3.
+// The integer chain covers a whole 32-value block for the 1-scale formats (one flush) or one 16-value half
+// for the 2-scale ones (two flushes); the scales are preloaded to registers per flush.
+void dots_jg(uint b, uint jg) {
+    uint t = gl_LocalInvocationID.x;
+    uint tx = t % TX, ty = t / TX;
+    uint rbase0 = tx * 4u, rbase1 = 4u * TX + tx * 4u;
+    {
+        uint tbase = jg * 4u * TY + ty * 4u;
+        float xs[4], xsum[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            xs[j] = Xs[b][tbase + j];
+            if (FMT == FMT_Q4_K) xsum[j] = Xsum[b][tbase + j];
+        }
+        if (HALF_SCALE) {
+            [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                int iacc[RM][4];
+                [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j) iacc[i][j] = 0;
+                [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) {
+                    int wv[RM], xv[4];
+                    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                        wv[i] = Wi[b][4u * h + k4][rbase0 + i];
+                        wv[4u + i] = Wi[b][4u * h + k4][rbase1 + i];
+                    }
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) xv[j] = Xi[b][4u * h + k4][tbase + j];
+                    [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j)
+                        iacc[i][j] += dotPacked4x8EXT(wv[i], xv[j]);
+                }
+                float ws[RM];
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                    ws[i] = Ws[b][h][rbase0 + i];
+                    ws[4u + i] = Ws[b][h][rbase1 + i];
+                }
+                [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j)
+                    g_acc[i][4u * jg + j] += float(iacc[i][j]) * (ws[i] * xs[j]);
+            }
+        } else {
+            int iacc[RM][4];
+            [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j) iacc[i][j] = 0;
+            [[unroll]] for (uint k4 = 0u; k4 < 8u; ++k4) {
+                int wv[RM], xv[4];
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                    wv[i] = Wi[b][k4][rbase0 + i];
+                    wv[4u + i] = Wi[b][k4][rbase1 + i];
+                }
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) xv[j] = Xi[b][k4][tbase + j];
+                [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j)
+                    iacc[i][j] += dotPacked4x8EXT(wv[i], xv[j]);
+            }
+            float ws[RM];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                ws[i] = Ws[b][0u][rbase0 + i];
+                ws[4u + i] = Ws[b][0u][rbase1 + i];
+            }
+            [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j)
+                g_acc[i][4u * jg + j] += float(iacc[i][j]) * (ws[i] * xs[j]);
+        }
+        if (FMT == FMT_Q4_K) {   // min term once per 32-value block
+            float wm[RM];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                wm[i] = Wm[b][rbase0 + i];
+                wm[4u + i] = Wm[b][rbase1 + i];
+            }
+            [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j)
+                g_acc[i][4u * jg + j] += wm[i] * xsum[j];
+        }
+    }
+}
+
+// v3.1 (shaderstats): the rolled jg loop made g_acc[i][4u * jg + j] a dynamically indexed array - ACO
+// spilled the tile to stack memory and RN = 8 regressed hard (q 160 -> 236 ms, o 120 -> 150 ms,
+// down 438 -> 865 ms, gate_up 996 -> 1963 ms). Call dots_jg with the literal constants 0u / 1u instead:
+// ACO inlines the call, so every g_acc slot resolves to a static register index. RN is a specialization
+// constant, so the RN > 4u guard is compile-time dead code at RN = 4 (single chunk, no size change).
+void dots(uint b) {
+    dots_jg(b, 0u);
+    if (RN > 4u) dots_jg(b, 1u);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint gx = gl_WorkGroupID.x, gy = gl_WorkGroupID.y;
+    uint tx = t % TX, ty = t / TX;
+    uint m0 = gx * TM;
+    uint64_t wbase = p.w;
+    float sc = 1.0;
+    if (MOE != 0u) {
+        uint it = gy;
+        if (it >= GU32(p.items).v[0]) return;
+        uint e = GU32(p.items).v[4u + 3u * it];
+        g_off = GU32(p.items).v[5u + 3u * it];
+        g_n_tok = GU32(p.items).v[6u + 3u * it];
+        wbase += uint64_t(e) * p.expert_bytes;
+        sc = F32(p.scale).v[e];
+    } else {
+        uint n = p.n != 0u ? p.n : tick_n(p.tick);
+        g_off = gy * TN;
+        if (g_off >= n) return;
+        g_n_tok = min(TN, n - g_off);
+    }
+    if (m0 >= p.M) return;
+    // wave-uniform token guard (LOG L-020): broadcast before the branch, so all barriers stay uniform.
+    // RN = 8: the jg = 0 tokens (ty * 4) are the wave's minimum (jg = 1 adds 4*TY).
+    uint wave_tok0 = subgroupBroadcastFirst(((t & ~63u) / TX) * 4u);
+    uint kspan = p.K / KS, kb = gl_WorkGroupID.z * kspan;
+    uint64_t ybase = p.y + (KS > 1u ? uint64_t(gl_WorkGroupID.z) * p.expert_bytes * 4u : 0ul);
+    g_wbase = wbase;
+    g_m0 = m0;
+    g_t = t;
+    // x rows of this thread's staging slots (fixed over K: never re-read p.list per 32 K values).
+    // XQ = 1: p.x is the xq buffer, row stride K/32 blocks of 40 bytes.
+    [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass) {
+        uint tok = pass * 64u + (t >> 2u);
+        g_xok[pass] = tok < g_n_tok;
+        uint xr = g_xok[pass] ? x_row(tok) : 0u;   // always a valid row: llvmpipe speculates loads
+        g_xa[pass] = XQ != 0u ? p.x + uint64_t(xr) * uint64_t(p.K >> 5u) * 40ul : p.x + uint64_t(xr) * p.ldx * 4u;
+    }
+    if (FMT == FMT_IQ3_XXS) {
+        for (uint i = t; i < 256u; i += 256u) WT[i] = U32(p.tabs).v[T_IQ3XXS + i];
+        for (uint i = t; i < 128u; i += 256u) WT[256u + i] = U32(p.tabs).v[T_KSIGNS + i];
+    }
+    if (FMT == FMT_NVFP4 && t < 16u) {
+        uint mag = t & 7u;
+        int v = int(mag <= 4u ? mag : (mag == 5u ? 6 : (mag == 6u ? 8 : 12)));
+        FP4_LUT[t] = (t & 8u) != 0u ? -v : v;   // 2 * E2M1, negated on the sign bit (branch-free reads in stage)
+    }
+    if (RAW != 0u) raw_load(kb >> 8u);
+    for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < RN; ++j) g_acc[i][j] = 0.0;
+    uint end = kb + kspan;
+    if (RAW != 0u) {
+        // commit the first raw superblock, then stage / dot; the next superblock is prefetched into
+        // rpre while the dots of the current one run
+        raw_commit();
+        barrier();   // publish WT / FP4_LUT / RW / RMIS
+        stage(kb, 0u);
+        barrier();
+        if (BUF == 1u) {
+            // single-buffered (RN = 8): stage / dot / restage on one tile
+            for (uint k0 = kb; k0 < end; k0 += TK) {
+                if ((k0 & 255u) == 0u && k0 + 256u < end) raw_load((k0 >> 8u) + 1u);   // in flight during the dots
+                if (KO != 2u && (WSKIP == 0u || wave_tok0 < g_n_tok)) dots(0u);
+                barrier();   // retire the tile reads
+                if ((k0 & 255u) == 224u && k0 + 32u < end) {
+                    raw_commit();
+                    barrier();   // publish the next superblock before the stage that reads it
+                }
+                if (k0 + TK < end) stage(k0 + TK, 0u);
+                barrier();   // publish the next tile
+            }
+        } else {
+            // v4 double-buffered (RN = 4): the next 32-K tile is staged into nb while dots(b) runs, so
+            // SEVEN steps need only one barrier; the eighth ((k0 & 255) == 224) commits the prefetched
+            // superblock into RW - safely, after all eight stage() calls of the current superblock have
+            // retired - and stages the first tile of the new one from it
+            for (uint k0 = kb; k0 < end; k0 += TK) {
+                uint b = uint(((k0 - kb) / TK) & 1u), nb = b ^ 1u;
+                if ((k0 & 255u) == 0u && k0 + 256u < end) raw_load((k0 >> 8u) + 1u);   // in flight during the dots
+                if (k0 + TK < end && (k0 & 255u) != 224u) stage(k0 + TK, nb);   // next tile from the current RW
+                if (KO != 2u && (WSKIP == 0u || wave_tok0 < g_n_tok)) dots(b);
+                barrier();   // publish nb / retire b; executed by every wave, including skipped ones
+                if ((k0 & 255u) == 224u && k0 + TK < end) {
+                    raw_commit();
+                    barrier();   // publish the next superblock before the stage that reads it
+                    stage(k0 + TK, nb);   // first tile of the new superblock
+                    barrier();   // publish nb before its dots
+                }
+            }
+        }
+    } else {
+        barrier();       // publish WT (IQ3_XXS global-read path reads it during staging)
+        stage(kb, 0u);
+        barrier();
+        for (uint k0 = kb; k0 < end; k0 += TK) {
+            uint b = uint(((k0 - kb) / TK) & 1u), nb = b ^ 1u;
+            if (k0 + TK < end) stage(k0 + TK, nb);   // next block's loads/decode overlap these dots
+            if (KO != 2u && (WSKIP == 0u || wave_tok0 < g_n_tok)) dots(b);
+            barrier();   // publish nb / retire b; executed by every wave, including skipped ones
+        }
+    }
+    [[unroll]] for (uint jg = 0u; jg < RN / 4u; ++jg) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint tok = jg * 4u * TY + ty * 4u + j;
+            if (tok >= g_n_tok) continue;
+            uint yr = MOE != 0u ? GU32(p.list).v[g_off + tok] : g_off + tok;
+            [[unroll]] for (uint i = 0u; i < RM; ++i) {
+                uint m = m0 + (i >> 2u) * 4u * TX + tx * 4u + (i & 3u);
+                if (m < p.M) {
+                    uint64_t ya = ybase + (uint64_t(yr) * p.ldy + m) * 4u;
+                    float v = g_acc[i][4u * jg + j] * sc;
+                    if (p.acc != 0u) v += F32(ya).v[0];
+                    F32(ya).v[0] = v;
+                }
+            }
+        }
+    }
+}

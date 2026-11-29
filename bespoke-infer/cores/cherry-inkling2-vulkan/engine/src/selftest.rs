@@ -19,6 +19,141 @@ fn mmv6_dense_ok(fmt: u32, k: usize) -> bool {
         && (k % 256 == 0 || (matches!(fmt, 0..=2 | 10) && k % 32 == 0) || (fmt == 11 && k % 64 == 0))
 }
 
+/// dot4 GEMM parity (playbook P2): gemm_mmq vs the shipped gemm2 on the same weight bytes / activations.
+/// Q8_0 / Q6_K / Q4_K dense (RN = 8, 128 x 128 tile) and IQ3_XXS / NVFP4 grouped (MoE, RAW = 1 / 0, RN = 4
+/// TN=64 and RN = 8 TN=128 tiles); v3: the activations go through x_quant.comp first (XQ = 1, the Q8_1
+/// pre-quantized path). i8 activations allow ~0.5-1% relative L2, the gate is 2.5% and no nonfinite outputs.
+/// Dispatched directly, independent of CHERRY_MMQ.
+fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Result<usize> {
+    let mut seed = 991u64;
+    let mut fails = 0;
+    let nb = 80usize;   // one TN=128 token tile (RN = 8) in dense mode
+    for (fmt, expert, raw, rn) in [(2u32, false, 0u32, 8u32), (5, false, 0, 8), (3, false, 0, 8), (9, true, 1, 4), (9, true, 0, 4), (11, true, 0, 4), (9, true, 1, 8)] {
+        let tn = (rn * 16) as usize;   // tile width: the MoE item split
+        let mut candidates: Vec<(String, usize)> = model.gguf.tensors.iter()
+            .filter(|(name, info)| {
+                let ok = fmt_of(info.ty).is_ok_and(|f| f == fmt)
+                    && info.dims.len() == if expert { 3 } else { 2 }
+                    && info.dims[0] % if fmt == 11 { 64 } else { 32 } == 0 && info.dims[1] > 0;
+                ok && (expert || !name.contains("token_embd"))
+            })
+            .map(|(n, i)| (n.clone(), i.dims[1]))
+            .collect();
+        candidates.sort();
+        ensure!(!candidates.is_empty(), "gemm_mmq: no {} tensor in the model", fmt);
+        let name = &candidates[0].0;
+        let total_rows = candidates[0].1;
+        let info = model.gguf.info(name)?.clone();
+        let k = info.dims[0];
+        let rows = total_rows.min(if expert { 128 } else { 256 });
+        let rb = info.row_bytes();
+        let nex = if expert { 4usize.min(info.dims[2]) } else { 1 };
+        let eb = if expert { rb * total_rows } else { 0 };
+        let wbytes = if expert { nex * eb } else { rows * rb };
+        let all = model.gguf.bytes(name)?;
+        let w = arena.alloc(g, wbytes + 64)?;
+        w.write(0, &all[..wbytes]);
+        let x: Vec<f32> = (0..nb * k).map(|_| lcg(&mut seed)).collect();
+        let xs = arena.alloc(g, x.len() * 4)?;
+        xs.write(0, &x);
+        // XQ = 1: x_quant.comp pre-quantizes xs into Q8_1 blocks (gemm_mmq reads these instead of xs)
+        let xq = arena.alloc(g, nb * (k / 32) * 40 + 64)?;
+        let yr = rows * nb;
+        let y_ref = arena.alloc(g, yr * 4)?;
+        let y_got = arena.alloc(g, yr * 4)?;
+        y_ref.write(0, &vec![0f32; yr]);
+        y_got.write(0, &vec![0f32; yr]);
+        let tick = arena.alloc(g, 256)?;
+        tick.write(0, &[nb as u32, 1, nb as u32, 0]);
+        let ones = arena.alloc(g, 128)?;
+        ones.write(0, &vec![1f32; 32]);
+        let scale = arena.alloc(g, 512)?;
+        scale.write(0, &(0..128).map(|i| 1.0 + i as f32 * 0.01).collect::<Vec<f32>>());
+        let plist = arena.alloc(g, nb * 4 + 64)?;
+        let items = arena.alloc(g, 4096)?;
+        let mut it = vec![0u32; 1024];
+        if expert {
+            let ids: Vec<u32> = (0..nb as u32).map(|i| i % nex as u32).collect();
+            let mut order: Vec<u32> = (0..nb as u32).collect();
+            order.sort_by_key(|&i| ids[i as usize]);
+            plist.write(0, &order);
+            let mut ni = 0;
+            let mut s = 0;
+            for e in 0..nex {
+                while s < order.len() && ids[order[s] as usize] as usize == e {
+                    let mut end = s;
+                    while end < order.len() && ids[order[end] as usize] as usize == e && end - s < tn {
+                        end += 1;
+                    }
+                    let n = end - s;
+                    it[4 + 3 * ni] = e as u32;
+                    it[5 + 3 * ni] = s as u32;
+                    it[6 + 3 * ni] = n as u32;
+                    ni += 1;
+                    s = end;
+                }
+            }
+            it[0] = ni as u32;
+            it[1] = 1;
+            it[2] = ni as u32;
+            it[3] = 1;
+        }
+        items.write(0, &it);
+        let mut rec = Rec::new(g, false)?;
+        for (pipe, out) in [("gemm2", y_ref.addr), ("gemm_mmq", y_got.addr)] {
+            rec.begin(g, false)?;
+            if pipe == "gemm_mmq" {
+                let px = g.pipe("x_quant", &[])?;
+                let push = Push::new().p(xs.addr).p(xq.addr).p(tick.addr).u(k as u32).u(k as u32).u(nb as u32).u(1);
+                rec.dispatch(g, &px, &push, ((k / 32).div_ceil(64) as u32, nb as u32, 1));
+                rec.barrier(g);
+            }
+            // gemm_mmq: [fmt, moe, tx, rn, tk, ks, wskip, raw, ko, xq] (dense RN = 8; MoE RN = 4 / 8); gemm2: the shipped spec
+            let spec = if pipe == "gemm_mmq" {
+                vec![fmt, if expert { 1 } else { 0 }, 16, rn, 32, 1, 1, raw, 0, 1]
+            } else if expert {
+                vec![fmt, 1, 16, 4, 16, 1, if fmt == 9 { 1 } else { 0 }, 0, 8, 1, 0, 1]
+            } else {
+                vec![fmt, 0, 16, 8, 16, 1, 0, 0, 8, 1, 0, 1]
+            };
+            let p = g.pipe(pipe, &spec)?;
+            let push = Push::new()
+                .p(w.addr).p(if pipe == "gemm_mmq" { xq.addr } else { xs.addr }).p(out).p(tick.addr).p(plist.addr).p(items.addr)
+                .p(if expert { scale.addr } else { ones.addr }).p(tabs.addr)
+                .u(rb as u32).u(k as u32).u(rows as u32)
+                .u(if expert { 0 } else { nb as u32 })
+                .u(k as u32).u(rows as u32).u(if expert { eb as u32 } else { 0u32 })
+                .u(1).u(0);
+            if expert {
+                rec.dispatch_indirect(g, &p, &push, &items.sub(4, 12));
+            } else {
+                let gx = rows.div_ceil(128) as u32;
+                let gy = nb.div_ceil(128) as u32;
+                rec.dispatch(g, &p, &push, (gx, gy, 1));
+            }
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe { g.device.destroy_fence(f, None) };
+        }
+        let want = y_ref.read::<f32>(0, yr);
+        let got = y_got.read::<f32>(0, yr);
+        let (mut num, mut den, mut bad) = (0f64, 0f64, 0usize);
+        for (&a, &b) in got.iter().zip(&want) {
+            if !a.is_finite() || !b.is_finite() { bad += 1; continue; }
+            num += ((a - b) as f64).powi(2);
+            den += (b as f64).powi(2);
+        }
+        let rel = (num / den.max(1e-12)).sqrt();
+        let ok = bad == 0 && rel < 0.025;
+        fails += !ok as usize;
+        eprintln!("gemm_mmq fmt {fmt:2} {name:34} ({} RN={rn}) rows {rows} k {k}: rel L2 {rel:.3e} nonfinite {bad} {}",
+            if expert { "MoE" } else { "dense" }, if ok { "ok" } else { "FAIL" });
+    }
+    Ok(fails)
+}
+
 /// mmv6 F32 / BF16 on synthetic tensors (the model has no BF16 weights): rows of K = 64 (the G = 2 / RPW = 32 fast
 /// path, like the loop ctrl_gain / ctrl_forget projections) and K = 96 (groups of 32, no superblock alignment),
 /// against a CPU dot on the dequantized values.
@@ -412,6 +547,9 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
       }
     }
     // mmv6 F32 / BF16 synthetic cases (the GGUF has no BF16 tensors; L-003)
+    if filter.is_empty() || filter == "gemm_mmq" {
+        fails += gemm_mmq_check(&g, &mut arena, &tabs, model)?;
+    }
     if filter.is_empty() || filter == "mmv6" {
         fails += mmv6_plain(&g, &mut arena, &tabs, 13)?;
     }

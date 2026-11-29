@@ -195,9 +195,20 @@ impl Gpu {
         // values with the driver's report); if absent, the CHERRY_GEMM2_F16 / CHERRY_ATTN_PF_F16
         // toggles are forced off for this device, and an explicit request (=1) is a hard error.
         let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut qf2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q12);
+        let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut qf2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q12).push_next(&mut q13);
         unsafe { ii.get_physical_device_features2(pdev, &mut qf2) };
         let f16 = q12.shader_float16 != 0;
+        // Vulkan 1.3 shaderIntegerDotProduct: SPV_KHR_integer_dot_product's OpSDot (dotPacked4x8EXT).
+        // RADV/gfx1030 reports integerDotProduct4x8BitPackedSignedAccelerated, but gate on the feature
+        // so older/other drivers silently keep the gemm2 f32 path (CHERRY_MMQ=1 included).
+        let dot_i8 = q13.shader_integer_dot_product != 0;
+        if !dot_i8 {
+            if std::env::var("CHERRY_MMQ").is_ok_and(|v| v == "1") {
+                eprintln!("{name}: shaderIntegerDotProduct unsupported: CHERRY_MMQ stays off (gemm2)");
+            }
+            crate::engine::set_mmq_support(false);
+        }
         if !f16 {
             let wanted = ["CHERRY_GEMM2_F16", "CHERRY_ATTN_PF_F16"]
                 .iter()
@@ -219,7 +230,7 @@ impl Gpu {
             .timeline_semaphore(true)
             .vulkan_memory_model(true)
             .vulkan_memory_model_device_scope(true);
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true).shader_integer_dot_product(dot_i8);
         let core = vk::PhysicalDeviceFeatures::default().shader_int16(true).shader_int64(true);
         // external_memory_host: kept for host imports; external_memory_fd + dma_buf: the inter-card exchange area is
         // GTT memory exported by card A and imported by card B (a regular BO: imported host memory is revalidated by

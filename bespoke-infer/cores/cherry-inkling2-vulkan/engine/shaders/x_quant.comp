@@ -1,0 +1,57 @@
+#version 460
+// Q8_1 pre-quantization of the f32 activation matrix X[n][K] (row stride `ldx` in f32 elements, K a multiple
+// of 32) into XQ[n][K/32] blocks of 40 bytes (10 u32s, 4-byte aligned):
+//   u32[0..7]  8 packed ints: 32 signed i8 values in [-127, 127], little-endian
+//   u32[8]     f32 dx = max(|x[0..31]|) / 127
+//   u32[9]     f32 sum(x[0..31]) (the Q4_K min term)
+// gemm_mmq XQ = 1 reads these blocks instead of re-reading f32 X and quantizing on the fly inside every
+// workgroup (RADV shaderstats: every WG of gemm_gate_up / gemm_down / q / k / v / gate re-quantized X).
+// The quantization math is byte-identical to gemm_mmq v2 stage_x: same 4-lanes-per-token split (lane part
+// owns values 8*part..8*part+7), same xor-1/xor-2 reductions, same round/clamp/pack. Activations are finite
+// (no isnan/isinf guard, as stage_x).
+#extension GL_EXT_control_flow_attributes : enable
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t x, xq, tick;
+    uint K, ldx, n, xmul;
+} p;
+
+uint pack4(int a, int b, int c, int d) {
+    return (uint(a) & 255u) | ((uint(b) & 255u) << 8u) | ((uint(c) & 255u) << 16u) | ((uint(d) & 255u) << 24u);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint blk = gl_WorkGroupID.x * 64u + (t >> 2u);   // 64 blocks of 4 lanes per workgroup
+    uint part = t & 3u;
+    uint row = gl_WorkGroupID.y;
+    uint n_rows = p.n != 0u ? p.n : tick_n(p.tick) * p.xmul;   // MoE gemm_down: n * top_k rows from the tick
+    // no barriers here: the shuffles stay within the 4-lane group (blk is identical across the 4 lanes)
+    if (row >= n_rows || blk >= p.K / 32u) return;
+    uint64_t src = p.x + (uint64_t(row) * p.ldx + uint64_t(blk) * 32u + part * 8u) * 4u;
+    vec4 va = V4(src).v[0], vb = V4(src).v[1];
+    float v[8] = { va.x, va.y, va.z, va.w, vb.x, vb.y, vb.z, vb.w };
+    float mx = 0.0, sum = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        mx = max(mx, abs(v[j]));
+        sum += v[j];
+    }
+    // lanes 4j..4j+3 own one token: xor 1 and 2 reduce within that group (all subgroup sizes >= 4)
+    mx = max(mx, subgroupShuffleXor(mx, 1u));
+    mx = max(mx, subgroupShuffleXor(mx, 2u));
+    sum += subgroupShuffleXor(sum, 1u);
+    sum += subgroupShuffleXor(sum, 2u);
+    float dx = mx / 127.0, inv = dx > 0.0 ? 1.0 / dx : 0.0;
+    int q[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) q[j] = clamp(int(round(v[j] * inv)), -127, 127);
+    uint64_t dst = p.xq + (uint64_t(row) * (p.K / 32u) + uint64_t(blk)) * 40ul;
+    U32(dst + uint64_t(2u * part) * 4ul).v[0] = pack4(q[0], q[1], q[2], q[3]);
+    U32(dst + uint64_t(2u * part + 1u) * 4ul).v[0] = pack4(q[4], q[5], q[6], q[7]);
+    if (part == 0u) {
+        F32(dst + 32ul).v[0] = dx;
+        F32(dst + 36ul).v[0] = sum;
+    }
+}

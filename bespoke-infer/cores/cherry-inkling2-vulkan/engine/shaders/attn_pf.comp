@@ -14,6 +14,7 @@
 // with attn_merge's per-row chunk slots.
 #include "kv.glsl"
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require   // L-020a5: packed-f16 K / V staging
+#extension GL_EXT_control_flow_attributes : enable   // [[unroll]] on the FA2 block-softmax key loops (keeps sc[KB] statically indexed)
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t q, r, bkv, base, part, tick, sink, relb, tail, page_bytes, slot_off, sealed;   // relative bias = <r[row][h], relb[dist]> - sink[row][h]
@@ -24,9 +25,11 @@ layout(push_constant, scalar) uniform P {
 #define RT 21u
 #define KB 16u
 layout(constant_id = 4) const uint FP16 = 0u;   // L-020a5: f16 K / V staging + f32-accumulator dots (ids 0..3: kv.glsl)
-// 128 dims as 4 slices of 8 vec4, slice stride 9 vec4: the 4 lanes of a query read different banks
-shared vec4 Ks[KB][36];
-shared vec4 Vs[KB][36];
+// 128 dims as 4 slices of 8 vec4, slice stride 9 vec4: the 4 lanes of a query read different banks.
+// v2: the FP32 staging exists only for FP16 = 0 (its reads / writes are compile-time dead otherwise),
+// so the FP16 build's LDS drops to ~16.5 KiB -> 3 WG/CU instead of 1.
+shared vec4 Ks[FP16 == 0u ? KB : 1u][FP16 == 0u ? 36u : 1u];
+shared vec4 Vs[FP16 == 0u ? KB : 1u][FP16 == 0u ? 36u : 1u];
 // L-020a5: packed-f16 mirror of the K / V staging, same sidx mapping (half the LDS traffic); sized 1x1
 // when FP16 = 0 so the FP32 build's footprint is unchanged
 shared f16vec4 Ks16[FP16 != 0u ? KB : 1u][FP16 != 0u ? 36u : 1u];
@@ -99,7 +102,7 @@ void main() {
         for (uint e = 0u; e < 8u; ++e) qv[e] = live ? V4(p.q + (uint64_t(r) * 3072u + (g * 3u + hj) * 128u + sl * 32u) * 4u).v[e] : vec4(0.0);
         // L-020a5: f16 mirror of q for the packed score dots (q is only in registers anyway)
         f16vec4 q16[8];
-        for (uint e = 0u; e < 8u; ++e) q16[e] = f16vec4(qv[e]);
+        if (FP16 != 0u) for (uint e = 0u; e < 8u; ++e) q16[e] = f16vec4(qv[e]);
         vec4 acc[8];
         for (uint e = 0u; e < 8u; ++e) acc[e] = vec4(0.0);
         float m = -1e30, l = 0.0;
@@ -181,10 +184,12 @@ void main() {
                         kv_row8(fmt, bat_data_f(plane, cap, fmt, g, ci), bat_scale_f(plane, cap, fmt, g, ci), l8, v);
                     }
                 }
-                vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
-                if (kv == 0u) { Ks[key][sidx(2u * l8)] = a; Ks[key][sidx(2u * l8 + 1u)] = b; }
-                else { Vs[key][sidx(2u * l8)] = a; Vs[key][sidx(2u * l8 + 1u)] = b; }
-                if (FP16 != 0u) {   // L-020a5: packed-f16 mirror of the same two vec4s
+                if (FP16 == 0u) {   // v2: the FP32 staging writes only exist in the FP32 build
+                    vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
+                    if (kv == 0u) { Ks[key][sidx(2u * l8)] = a; Ks[key][sidx(2u * l8 + 1u)] = b; }
+                    else { Vs[key][sidx(2u * l8)] = a; Vs[key][sidx(2u * l8 + 1u)] = b; }
+                }
+                if (FP16 != 0u) {   // L-020a5: packed-f16 staging (the only one when FP16 = 1)
                     f16vec4 lo = f16vec4(v[0], v[1], v[2], v[3]);
                     f16vec4 hi = f16vec4(v[4], v[5], v[6], v[7]);
                     if (kv == 0u) { Ks16[key][sidx(2u * l8)] = lo; Ks16[key][sidx(2u * l8 + 1u)] = hi; }
@@ -215,21 +220,46 @@ void main() {
             }
             barrier();
             if (qlive) {
-                for (uint key = 0u; key < KB; ++key) {
+                // FA2 block softmax: phase 1 scores all KB keys (the score dots + lane shuffles run for
+                // every key, subgroup-uniform, before any validity branch), phase 2 folds the block max
+                // into the accumulator ONCE - one rescale of the 8 acc vec4s and one exp per key per
+                // KB block instead of per key. Both key loops are [[unroll]]ed so sc[KB] stays in plain
+                // VGPRs (a rolled loop turns it into a stack array; see gemm_mmq v3). When no key of
+                // the block is in the row's window, m / l / acc stay untouched (old `continue`).
+                float sc[KB];
+                float m_blk = m;
+                bool any_valid = false;
+                [[unroll]] for (uint key = 0u; key < KB; ++key) {
                     uint kpos = kb + key;
                     float d = 0.0;
                     if (FP16 != 0u) { for (uint e = 0u; e < 8u; ++e) d += dot4_f32_f16_(q16[e], Ks16[key][sl * 9u + e]); }
                     else { for (uint e = 0u; e < 8u; ++e) d += dot(qv[e], Ks[key][sl * 9u + e]); }
                     d += subgroupShuffleXor(d, 1u);
                     d += subgroupShuffleXor(d, 2u);
-                    if (!live || kpos < lo || kpos > pos) continue;
-                    float sc = d * p.scale + Tb[qi][key];
-                    float mn = max(m, sc);
-                    float corr = exp(m - mn), pp = exp(sc - mn);
-                    l = l * corr + pp;
-                    if (FP16 != 0u) { for (uint e = 0u; e < 8u; ++e) acc[e] = acc[e] * corr + pp * vec4(Vs16[key][sl * 9u + e]); }
-                    else { for (uint e = 0u; e < 8u; ++e) acc[e] = acc[e] * corr + pp * Vs[key][sl * 9u + e]; }
-                    m = mn;
+                    if (live && kpos >= lo && kpos <= pos) {
+                        float s = d * p.scale + Tb[qi][key];
+                        sc[key] = s;
+                        m_blk = max(m_blk, s);
+                        any_valid = true;
+                    } else {
+                        sc[key] = -1e30;
+                    }
+                }
+                if (any_valid) {
+                    const float LOG2E = 1.4426950408889634;
+                    float corr = exp2((m - m_blk) * LOG2E);
+                    l *= corr;
+                    for (uint e = 0u; e < 8u; ++e) acc[e] *= corr;
+                    m = m_blk;
+                    [[unroll]] for (uint key = 0u; key < KB; ++key) {
+                        uint kpos = kb + key;
+                        if (live && kpos >= lo && kpos <= pos) {
+                            float pp = exp2((sc[key] - m) * LOG2E);
+                            l += pp;
+                            if (FP16 != 0u) { for (uint e = 0u; e < 8u; ++e) acc[e] = fma(vec4(pp), vec4(Vs16[key][sl * 9u + e]), acc[e]); }
+                            else { for (uint e = 0u; e < 8u; ++e) acc[e] = fma(vec4(pp), Vs[key][sl * 9u + e], acc[e]); }
+                        }
+                    }
                 }
             }
         }

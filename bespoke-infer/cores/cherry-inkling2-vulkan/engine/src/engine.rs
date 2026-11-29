@@ -79,6 +79,33 @@ fn f16_supported() -> bool {
     F16_SUPPORT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// dot4 prefill GEMM (gemm_mmq): opt-in with CHERRY_MMQ=1; `Gpu::open` clears support when the device lacks
+/// Vulkan 1.3 shaderIntegerDotProduct (or VK_KHR_shader_integer_dot_product), so the f32 gemm2 stays the contract.
+static MMQ_SUPPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn set_mmq_support(ok: bool) {
+    MMQ_SUPPORT.store(ok, std::sync::atomic::Ordering::Relaxed);
+}
+/// Formats whose expanded weights fit signed i8 exactly (playbook §8.16); IQ4_NL / Q5_K stay on gemm2.
+/// NVFP4 joins the set in v2: 2 * E2M1 is an exact signed i8 ([-12, 12]), the ue4m3 sub-block scale halves.
+pub fn mmq_fmt(fmt: u32) -> bool {
+    matches!(fmt, 2 | 3 | 5 | 9 | 11)
+}
+/// CHERRY_MMQ=1 on a device with shaderIntegerDotProduct (format-agnostic half of `mmq_on`)
+fn mmq_active() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("CHERRY_MMQ").is_ok_and(|v| v == "1"));
+    *ON && MMQ_SUPPORT.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn mmq_on(fmt: u32) -> bool {
+    mmq_active() && mmq_fmt(fmt)
+}
+
+/// gemm_mmq v3: XQ = 1 consumes x_quant.comp's pre-quantized Q8_1 activations; CHERRY_MMQ_NO_XQ=1
+/// restores the v2 on-the-fly f32 quantization (clean A/B comparison). v4 fix: the predicate was
+/// inverted - the default ran XQ = 0 and the "NO_XQ" switch enabled XQ = 1.
+fn mmq_xq() -> bool {
+    !std::env::var("CHERRY_MMQ_NO_XQ").is_ok_and(|v| v != "0")
+}
+
 /// L-020a5: packed-f16 gemm2 LDS staging + f32-accumulator dots - REJECTED (kernel-kb
 /// gemm2-attn-pf_fp16-lds-staging_attempt01: ACO emits no packed FP16 instruction from this
 /// pattern), so the default is OFF; `CHERRY_GEMM2_F16=1` probes the f16 tiles, FP32 is the contract.
@@ -153,15 +180,20 @@ const MOE_TN_DN: u32 = 64;
 const MOE_GU: (u32, u32) = (16, 16);
 const MOE_DN: (u32, u32) = (32, 16);
 /// gate_up (tokens per item, threads along M, K step), overridable for experiments (AUX_GU=tn,tx,tk)
-/// down (tokens per item, threads along M, K step), overridable for experiments (AUX_DN=tn,tx,tk)
+/// down (tokens per item, threads along M, K step), overridable for experiments (AUX_DN=tn,tx,tk).
+/// gemm_mmq v3.1: with CHERRY_MMQ=1 the default is (64, 16, 32) - tx = 16 enables gemm_mmq for the
+/// NVFP4 down projection. The v3 (128, 16, 32) one-tile-per-run idea is kept available via
+/// `AUX_DN=128,16,32` for the static-jg A/B (RN = 8 vs two RN = 4 tiles); the gemm2 contract
+/// (CHERRY_MMQ unset) keeps (64, 32, 16).
 fn moe_dn() -> (u32, u32, u32) {
+    let dflt = if mmq_active() { (64, 16, 32) } else { (MOE_TN_DN, MOE_DN.0, MOE_DN.1) };
     std::env::var("AUX_DN")
         .ok()
         .and_then(|v| {
             let x: Vec<u32> = v.split(',').filter_map(|a| a.parse().ok()).collect();
             (x.len() == 3).then(|| (x[0], x[1], x[2]))
         })
-        .unwrap_or((MOE_TN_DN, MOE_DN.0, MOE_DN.1))
+        .unwrap_or(dflt)
 }
 
 fn gu_rm() -> u32 {
@@ -692,6 +724,8 @@ pub struct Bufs {
     pub pitems2: Slice,
     /// split-K partial sums of small prefill GEMMs [ks][n][M]
     pub gsplit: Slice,
+    /// gemm_mmq XQ = 1: Q8_1 activations pre-quantized by x_quant.comp, [rows][K / 32] blocks of 40 bytes
+    pub xq: Slice,
     /// topk.comp stage-1 partials: values then ids, [NOUT][TOPK_WGS][TOPK]
     pub topk_p: Slice,
     /// 1.0 x 4096: the per-expert scale of layers that have none (kernels never see a null pointer)
@@ -1006,6 +1040,9 @@ impl Card {
             pitems: s.alloc(&g, (4 + 3 * (128 + NMAX * 8 / 32)) * 4)?,
             pitems2: s.alloc(&g, (4 + 3 * (128 + NMAX * 8 / 32)) * 4)?,
             gsplit: alloc_f32(s, &g, NMAX * 2048)?,
+            // the widest pre-quantized X: MoE down (NMAX * top_k rows x ff) vs dense / gate_up (NMAX rows,
+            // K up to the attention output 3072); x_quant() asserts every dispatch against these bytes
+            xq: s.alloc(&g, (NMAX * D.div_ceil(32)).max(NMAX * 3072 / 32).max(NMAX * hp.top_k * hp.ff.div_ceil(32)) * 40)?,
             topk_p: s.alloc(&g, NOUT * TOPK_WGS as usize * TOPK * 8)?,
             tabs: {
                 let t = crate::tables::words();
@@ -1412,16 +1449,88 @@ impl K<'_> {
         Ok(())
     }
 
+    /// Q8_1 pre-quantization for gemm_mmq XQ = 1 (x_quant.comp): f32 X[n_rows][ldx] (ldx = row stride in
+    /// elements, K contiguous per row) -> bufs.xq rows x (K/32) blocks of 40 bytes. One dispatch per GEMM:
+    /// no cross-dispatch caching (zero aliasing risk), and AUX_PROF=1 shows the cost under `label`.
+    /// Barriers on BOTH sides: the xq scratch is rewritten while an earlier gemm_mmq of the same recording
+    /// may still be reading it (independent groups omit per-dispatch barriers - WAR), and the GEMM that
+    /// reads the fresh blocks must wait for the write (RAW).
+    pub fn x_quant(&self, rec: &mut Rec, x: u64, xq: u64, k: usize, ldx: usize, n_fixed: u32, xmul: u32, label: &'static str) -> Result<()> {
+        ensure!(k % 32 == 0 && ldx % 32 == 0, "x_quant: K/ldx must be multiples of 32 (k {k} ldx {ldx})");
+        let rows = if n_fixed > 0 { n_fixed as usize } else { self.n * xmul as usize };
+        ensure!(rows * (k / 32) * 40 <= self.c.bufs.xq.bytes, "x_quant: {rows} rows x k {k} exceed the xq buffer");
+        let p = self.g().pipe("x_quant", &[])?;
+        let push = Push::new().p(x).p(xq).p(self.tick).u(k as u32).u(ldx as u32).u(rows as u32).u(xmul);
+        rec.barrier(self.g());
+        rec.tag = Some(label);
+        rec.dispatch(self.g(), &p, &push, ((k / 32).div_ceil(64) as u32, rows as u32, 1));
+        rec.barrier(self.g());
+        Ok(())
+    }
+
+    /// gemm_mmq v4 (L1071 hoist): quantize the projection input norms into disjoint xq regions BEFORE
+    /// the group opens. x_quant barriers on both sides of its dispatch, so per-GEMM calls inside the
+    /// group serialize the whole fan-out (1,392 barriers for a 4096-token batch). Returns the region
+    /// base per norm input; all-zero means "not hoisted" (CHERRY_MMQ off / inverted NO_XQ, on-the-fly
+    /// quantization, split-K fallback shapes) and the GEMMs keep quantizing per dispatch. All layers
+    /// share one norm input (!full) -> one region. Falls back to no-hoist if the regions do not fit
+    /// the xq scratch. Gating mirrors mmv_l's forwarding condition (t.k() = D is always % 64).
+    pub fn x_quant_pf(&self, rec: &mut Rec, nrm: [u64; 3], _full: bool) -> Result<[u64; 3]> {
+        if !(self.pf() || self.n >= 2 && pf_fam("dense")) || self.emu || !mmq_active() || !mmq_xq() {
+            return Ok([0u64; 3]);
+        }
+        let shared = nrm[1] == nrm[0] && nrm[2] == nrm[0];
+        let stride = self.n * (D / 32) * 40; // one region: n rows x K/32 blocks x 40 bytes
+        if (if shared { stride } else { 3 * stride }) > self.c.bufs.xq.bytes {
+            return Ok([0u64; 3]);
+        }
+        let base = self.c.bufs.xq.addr;
+        self.x_quant(rec, nrm[0], base, D, D, 0, 1, "x_quant")?;
+        if shared {
+            return Ok([base; 3]);
+        }
+        self.x_quant(rec, nrm[1], base + stride as u64, D, D, 0, 1, "x_quant")?;
+        self.x_quant(rec, nrm[2], base + 2 * stride as u64, D, D, 0, 1, "x_quant")?;
+        Ok([base, base + stride as u64, base + 2 * stride as u64])
+    }
+
     /// Prefill GEMM (dense): y[n][M] = x[n][K] W^T. Tensors with few rows (loop controls, router) would leave most
     /// of the GPU idle on 128-row tiles: they split K over grid z into partial sums (gsplit), then ksum adds them. The
     /// split depends on the tensor shape only, so a row's result does not depend on the batch (G3).
     pub fn gemm(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, label: &'static str) -> Result<()> {
+        self.gemm_inner(rec, t, x, None, y, label)
+    }
+
+    /// Dense prefill GEMM over activations x_quant_pf already quantized into `xq` (n rows x K/32
+    /// blocks of 40 bytes): skips the per-dispatch x_quant, so the L1071 group stays barrier-free.
+    pub fn gemm_prexq(&self, rec: &mut Rec, t: &Tensor, x: u64, xq: u64, y: u64, label: &'static str) -> Result<()> {
+        self.gemm_inner(rec, t, x, Some(xq), y, label)
+    }
+
+    fn gemm_inner(&self, rec: &mut Rec, t: &Tensor, x: u64, xq_pre: Option<u64>, y: u64, label: &'static str) -> Result<()> {
         let ks = split_k(t.rows(), t.k());
         ensure!(ks == 1 || ks * NMAX * t.rows() * 4 <= self.c.bufs.gsplit.bytes, "split-K buffer too small");
-        let p = self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32, 0, 0, 8, wskip(), gemm2_f16(), gemm2_swizzle(false)])?;
+        let mmq = mmq_on(t.fmt);
+        let xq = mmq && mmq_xq();
+        let ko: u32 = std::env::var("AUX_GEMM_KO").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let xaddr = if !xq {
+            x
+        } else if let Some(a) = xq_pre {
+            a // v4: x_quant_pf hoisted this x's rows out of the group (or gemm_moe's own region)
+        } else {
+            // re-quantizing per GEMM (~0.03 ms) keeps the recording alias-free
+            self.x_quant(rec, x, self.c.bufs.xq.addr, t.k(), t.k(), self.n as u32, 1, "x_quant")?;
+            self.c.bufs.xq.addr
+        };
+        let p = if mmq {
+            // v3: RN = 8 (TM=128 x TN=128, the gemm2 tile); spec: [fmt, moe, tx, rn, tk, ks, wskip, raw, ko, xq]
+            self.g().pipe("gemm_mmq", &[t.fmt, 0, 16, 8, 32, ks as u32, wskip(), 0, ko, xq as u32])?
+        } else {
+            self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32, 0, 0, 8, wskip(), gemm2_f16(), gemm2_swizzle(false)])?
+        };
         let push = Push::new()
             .p(t.addr)
-            .p(x)
+            .p(xaddr)
             .p(if ks > 1 { self.c.bufs.gsplit.addr } else { y })
             .p(self.tick)
             .p(self.c.bufs.plist.addr)
@@ -1438,9 +1547,15 @@ impl K<'_> {
             .u(1)
             .u(0);
         rec.tag = Some(label);
-        let s = gemm2_swizzle(false) as usize;
-        let gx = if s > 1 { t.rows().div_ceil(128 * s) * s } else { t.rows().div_ceil(128) };
-        let gy = if s > 1 { self.n.div_ceil(128 * s) * s } else { self.n.div_ceil(128) };
+        let (gx, gy) = if mmq {
+            (t.rows().div_ceil(128), self.n.div_ceil(128))
+        } else {
+            let s = gemm2_swizzle(false) as usize;
+            (
+                if s > 1 { t.rows().div_ceil(128 * s) * s } else { t.rows().div_ceil(128) },
+                if s > 1 { self.n.div_ceil(128 * s) * s } else { self.n.div_ceil(128) },
+            )
+        };
         rec.dispatch(self.g(), &p, &push, (gx as u32, gy as u32, ks as u32));
         if ks > 1 {
             // explicit barriers: inside a group of independent dispatches the partial sums must still land before
@@ -1543,10 +1658,22 @@ impl K<'_> {
         // gate_up items of 32 tokens: 16 rows x 4 tokens per thread (same FMA per shared read as 8 x 8)
         let rm: u32 = if tn == 32 && xdiv != 1 { std::env::var("AUX_GU_RM").ok().and_then(|v| v.parse().ok()).unwrap_or(8) } else { 8 };
         let raw = raw && rm == 8;
-        let p = self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk, 1, raw as u32, ko, rm, wskip(), gemm2_f16(), gemm2_swizzle(true)])?;
+        let mmq = mmq_on(t.fmt) && (tn == 64 || tn == 128) && tx == 16;   // i8 tiles: TM=128 x TN=64 (RN=4) / TN=128 (RN=8)
+        let xq = mmq && mmq_xq();
+        let mmq_raw = (t.fmt == 9 && std::env::var("AUX_NO_RAW").is_err()) as u32;
+        if xq {
+            // x rows = pairs / xdiv: down reads act (n * top_k rows), gate_up the normalized input (n rows)
+            let rows = (self.n * self.hp.top_k / xdiv as usize) as u32;
+            self.x_quant(rec, x, b.xq.addr, t.k(), t.k(), rows, if xdiv == 1 { self.hp.top_k as u32 } else { 1 }, "x_quant")?;
+        }
+        let p = if mmq {
+            self.g().pipe("gemm_mmq", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32])?
+        } else {
+            self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk, 1, raw as u32, ko, rm, wskip(), gemm2_f16(), gemm2_swizzle(true)])?
+        };
         let push = Push::new()
             .p(t.addr)
-            .p(x)
+            .p(if xq { b.xq.addr } else { x })
             .p(y)
             .p(self.tick)
             .p(b.plist.addr)
@@ -2069,17 +2196,27 @@ impl Engine {
         };
 
         if !skip("proj") {
+        // gemm_mmq v4: XQ hoist. x_quant barriers on BOTH sides of its dispatch, so calling it per
+        // GEMM inside this group serializes the whole fan-out (1,392 barriers on a 4096-token batch).
+        // Quantize every distinct input norm ONCE before group_begin instead (full layers: three
+        // disjoint xq regions for nrm[0..3]; !full layers share one norm -> one region); inside the
+        // group the mmq GEMMs only read their region - readers only, no writers, zero in-group
+        // barriers (split-K ksum barriers unchanged).
+        let xqr = k.x_quant_pf(rec, nrm, full)?;
+        let proj = |k: &K, rec: &mut Rec, t: &Tensor, x: u64, xq: u64, y: u64, label: &'static str| -> Result<()> {
+            if xq != 0 { k.gemm_prexq(rec, t, x, xq, y, label) } else { k.mmv_l(rec, t, x, y, false, label) }
+        };
         // projections (independent: one barrier after all)
         rec.group_begin_t("L1071");
-        k.mmv_l(rec, lw.get("attn_q.weight"), nrm[0], b.q.addr, false, "q")?;
-        k.mmv_l(rec, lw.get("attn_rel.weight"), nrm[0], b.r.addr, false, "rel")?;
-        k.mmv_l(rec, lw.get("attn_gate.weight"), nrm[0], b.gte.addr, false, "gate")?;
-        k.mmv_l(rec, lw.get("attn_sink_proj.weight"), nrm[0], b.sink.addr, false, "sink")?;
-        k.mmv_l(rec, lw.get("attn_k.weight"), nrm[1], b.kpre.addr, false, "k")?;
-        k.mmv_l(rec, lw.get("attn_v.weight"), nrm[2], b.vpre.addr, false, "v")?;
+        proj(k, rec, lw.get("attn_q.weight"), nrm[0], xqr[0], b.q.addr, "q")?;
+        proj(k, rec, lw.get("attn_rel.weight"), nrm[0], xqr[0], b.r.addr, "rel")?;
+        proj(k, rec, lw.get("attn_gate.weight"), nrm[0], xqr[0], b.gte.addr, "gate")?;
+        proj(k, rec, lw.get("attn_sink_proj.weight"), nrm[0], xqr[0], b.sink.addr, "sink")?;
+        proj(k, rec, lw.get("attn_k.weight"), nrm[1], xqr[1], b.kpre.addr, "k")?;
+        proj(k, rec, lw.get("attn_v.weight"), nrm[2], xqr[2], b.vpre.addr, "v")?;
         if full {
-            k.mmv_l(rec, lw.get("attn_k_conv_proj.weight"), nrm[1], b.kdyn.addr, false, "kdyn")?;
-            k.mmv_l(rec, lw.get("attn_v_conv_proj.weight"), nrm[2], b.vdyn.addr, false, "vdyn")?;
+            proj(k, rec, lw.get("attn_k_conv_proj.weight"), nrm[1], xqr[1], b.kdyn.addr, "kdyn")?;
+            proj(k, rec, lw.get("attn_v_conv_proj.weight"), nrm[2], xqr[2], b.vdyn.addr, "vdyn")?;
         }
         rec.group_end(g);
         }
