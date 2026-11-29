@@ -218,8 +218,8 @@ void main() {
             uvec2 ksc = U2(bat_scale(kpl, cap, 0u, g, idx)).v[0];
             vec4 ks = vec4(unpackHalf2x16(ksc.x), unpackHalf2x16(ksc.y));
             if (KQ == 1u) {
-                for (uint i = 0u; i < 8u; ++i) {   // 16 dims per 16-byte load
-                    uvec4 w = U4(kd).v[i];
+                for (uint i = 0u; i < 8u; ++i) {   // 16 dims via 8-B-aligned U2 pair (q8_0 cell stride is 136 B)
+                    uvec4 w = uvec4(U2(kd).v[2u * i], U2(kd).v[2u * i + 1u]);
                     for (uint e = 0u; e < 4u; ++e) {
                         uint word = w[e];
                         vec4 kv4 = vec4(float(bitfieldExtract(int(word), 0, 8)), float(bitfieldExtract(int(word), 8, 8)),
@@ -230,11 +230,12 @@ void main() {
                 }
             } else if (KQ == 2u) {
                 // 6-bit: 16 dwords of low nibbles (dword l: dims 8l..8l+7), then 16 u16 of high bits
-                // (full signed-max: d = signed_max / -32, q = u - 32, same codebook as kv.glsl)
+                // (full signed-max: d = signed_max / -32, q = u - 32; U2 loads for 104-B cell stride)
                 uvec4 hw[2];
-                hw[0] = U4(kd + 64u).v[0]; hw[1] = U4(kd + 64u).v[1];
+                hw[0] = uvec4(U2(kd + 64u).v[0], U2(kd + 64u).v[1]);
+                hw[1] = uvec4(U2(kd + 64u).v[2], U2(kd + 64u).v[3]);
                 for (uint i = 0u; i < 4u; ++i) {
-                    uvec4 lw = U4(kd).v[i];
+                    uvec4 lw = uvec4(U2(kd).v[2u * i], U2(kd).v[2u * i + 1u]);
                     for (uint e = 0u; e < 4u; ++e) {
                         uint l = i * 4u + e;   // dims 8l .. 8l+7
                         uint lo4 = lw[e];

@@ -180,6 +180,8 @@ pub const PAGE: usize = 256;
 /// page-table capacity per resident slot (L-017 Phase B: 2048 x 256 = 512k tokens addressable;
 /// the VRAM pool and the QSA caches stay sized independently, pages past them live in host RAM)
 pub const MAXPAGES: usize = 2048;
+/// QSA indexer ceiling in tokens (qsa_union LDS bitmap 4x2048 words = 65536 blocks x 4 tokens).
+pub const QSA_MAX_CTX: usize = 262144;
 /// one microbatch in flight: a single GPU has no second device to ping-pong against
 pub const NMB: usize = 1;
 const PART_BYTES: usize = 64 << 20;
@@ -903,7 +905,7 @@ fn alloc_f32(a: &mut Arena, g: &Gpu, n: usize) -> Result<Slice> {
 }
 
 impl Card {
-    fn new(inst: &Arc<Instance>, pci: &str, model: &Model, nres: usize, pool_pages: Option<usize>, draft_path: Option<&std::path::Path>, mmproj: Option<&std::path::Path>) -> Result<Card> {
+    fn new(inst: &Arc<Instance>, pci: &str, model: &Model, nres: usize, pool_pages: Option<usize>, draft_path: Option<&std::path::Path>, mmproj: Option<&std::path::Path>, target_ctx: Option<usize>) -> Result<Card> {
         let g = Gpu::open(inst, pci, 0)?;
         let kvf = KvCfg::from_env()?;
         // VRAM the driver and others hold before us. A process that just exited (a restart) still shows for a few
@@ -1118,6 +1120,10 @@ impl Card {
         let qsa_spec = crate::qsa::from_env()?;
         ensure!(qsa_spec.is_none() || !sp_on, "CHERRY_QSA and CHERRY_SPARSE are mutually exclusive (both drive the attn3 mask)");
         let ram_kv = std::env::var("CHERRY_RAM_KV").is_ok_and(|v| v != "0");
+        if let Some(ctx) = target_ctx {
+            ensure!(ctx >= PAGE && ctx <= MAXPAGES * PAGE, "--ctx {ctx} out of range [{PAGE}, {}]", MAXPAGES * PAGE);
+            ensure!(qsa_spec.is_none() || ctx <= QSA_MAX_CTX, "--ctx {ctx} exceeds QSA indexer ceiling ({QSA_MAX_CTX} tokens): lower --ctx or disable --qsa");
+        }
         let mut qsa = None;
         if let Some((path, qcfg)) = &qsa_spec {
             let host = crate::qsa::Qsa::read_file(path)?;
@@ -1125,11 +1131,11 @@ impl Card {
             if std::env::var("CHERRY_QSA_DEBUG").is_ok_and(|v| v != "0") {
                 eprintln!("qsa-fit: total {} MiB non_engine {} ours0 {} draft {} page {} fit_pre {}", total >> 20, non_engine >> 20, ours0 >> 20, draft.as_ref().map_or(0, |d| d.warena.allocated) >> 20, page_bytes >> 10, fit_pre);
             }
-            // the cache depth is the mask capacity (262144 keys = 1024 pages), not MAXPAGES: kc/score
-            // stay bounded however long the (host) pool is; blocks past the cache are never selected.
-            // Under --ram-kv, the KV pool lives in host RAM (not VRAM), so do not shrink qsa_ctx by
-            // VRAM pool fit (which would silently drop deep keys while serving 262k context).
-            let qsa_ctx = if ram_kv { 262144 } else { fit_pre.min(262144 / PAGE) * PAGE };
+            // Derive QSA cache depth from --ctx (clamped to QSA_MAX_CTX = 262144). Under --ram-kv, the KV pool
+            // lives in host RAM (not VRAM), so never shrink qsa_ctx by VRAM pool fit (which would silently drop
+            // deep keys while serving --ctx).
+            let want_qsa_ctx = target_ctx.map_or(QSA_MAX_CTX, |c| c.next_multiple_of(PAGE).min(QSA_MAX_CTX));
+            let qsa_ctx = if ram_kv { want_qsa_ctx } else { fit_pre.min(want_qsa_ctx / PAGE) * PAGE };
             let q = crate::qsa::Qsa::new(&g, &mut scratch, &host, nres, qsa_ctx, *qcfg)?;
             eprintln!(
                 "{}: qsa: {} (8 indexers, {qsa_ctx} tok cache: {} MiB), budget {} blocks, local {}, sink {}",
@@ -1140,17 +1146,20 @@ impl Card {
         }
         let ours = w.arena.allocated + scratch.allocated + bar.allocated + draft.as_ref().map_or(0, |d| d.warena.allocated) + qsa.as_ref().map_or(0, |q| q.warena.allocated);
         let fit = total.saturating_sub(non_engine + ours) / page_bytes;
+        let max_pool_pages = 0xFFFF_0000 / page_bytes;
         let npages = if ram_kv {
-            // --ram-kv pins the pool in host RAM: do not size from VRAM fit (which may be < 1024 even
-            // with >3 GiB free). Host RAM is plentiful; keep at least 1024 pages (1280 for headroom).
-            pool_pages.unwrap_or(fit.max(1280)).max(1280).min(0xFFFF_0000 / page_bytes)
+            // --ram-kv pins the pool in host RAM: size from --ctx (+256 pages headroom), not VRAM fit.
+            let ctx_pages = target_ctx.map_or(1024, |c| c.div_ceil(PAGE));
+            ensure!(ctx_pages <= max_pool_pages, "--ctx needs {ctx_pages} KV pages ({} MiB), exceeding the single-buffer host KV pool cap ({max_pool_pages} pages)", (ctx_pages * page_bytes) >> 20);
+            let floor_pages = (ctx_pages + 256).min(max_pool_pages);
+            pool_pages.unwrap_or(fit.max(floor_pages)).max(ctx_pages).min(max_pool_pages)
         } else {
-            pool_pages.unwrap_or(fit).min(fit).min(0xFFFF_0000 / page_bytes)
+            pool_pages.unwrap_or(fit).min(fit).min(max_pool_pages)
         };
         ensure!(npages >= 4, "no VRAM left for the KV pool ({} MiB ours, {} MiB kept, {} MiB total)", ours >> 20, non_engine >> 20, total >> 20);
         if draft.is_some() {
-            // the drafter needs the full pool floor: 1024 pages cover the 256k-context checkpoints
-            ensure!(npages >= 1024, "drafter loaded but only {npages} KV pages left (need 1024): shrink the reserve or the draft window");
+            let need_pages = target_ctx.map_or(1024, |c| c.div_ceil(PAGE));
+            ensure!(npages >= need_pages, "drafter loaded but only {npages} KV pages left (need {need_pages}): shrink the reserve, --ctx, or the draft window");
         }
         // L-017b: --ram-kv boots with the pool ALREADY host-resident (vs L-017's mid-run evict): the
         // same page count, pinned host arena instead of VRAM, so every kernel reads the pool through
@@ -1684,24 +1693,29 @@ pub struct SpecHand {
 }
 impl Engine {
     pub fn new(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>) -> Result<Engine> {
-        Self::new_ex(path, pci, nres, pool_pages, None, None)
+        Self::new_ex(path, pci, nres, pool_pages, None, None, None)
     }
 
     /// L-006: the engine with a speculative DSpark drafter loaded.
     pub fn new_draft(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: &std::path::Path) -> Result<Engine> {
-        Self::new_ex(path, pci, nres, pool_pages, Some(draft), None)
+        Self::new_ex(path, pci, nres, pool_pages, Some(draft), None, None)
     }
 
     /// L-010: the engine with a speculative drafter and a RAM-resident vision tower (mmproj).
     pub fn new_mm(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: Option<&std::path::Path>, mmproj: &std::path::Path) -> Result<Engine> {
-        Self::new_ex(path, pci, nres, pool_pages, draft, Some(mmproj))
+        Self::new_ex(path, pci, nres, pool_pages, draft, Some(mmproj), None)
     }
 
-    fn new_ex(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: Option<&std::path::Path>, mmproj: Option<&std::path::Path>) -> Result<Engine> {
+    /// Serve constructor: derives QSA cache depth, --ram-kv pool size, and drafter page floor from `--ctx`.
+    pub fn new_for_serve(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: Option<&std::path::Path>, mmproj: Option<&std::path::Path>, ctx: usize) -> Result<Engine> {
+        Self::new_ex(path, pci, nres, pool_pages, draft, mmproj, Some(ctx))
+    }
+
+    fn new_ex(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: Option<&std::path::Path>, mmproj: Option<&std::path::Path>, target_ctx: Option<usize>) -> Result<Engine> {
         let model = Model::open(path)?;
         let hp = model.hp.clone();
         let inst = Instance::new()?;
-        let card = Card::new(&inst, pci, &model, nres, pool_pages, draft, mmproj)?;
+        let card = Card::new(&inst, pci, &model, nres, pool_pages, draft, mmproj, target_ctx)?;
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
         let emu = std::env::var("AUX_EMU").is_ok_and(|v| v == "1");
         Ok(Engine { host_arena: std::rc::Rc::new(std::cell::RefCell::new(Arena::new(Place::Host, 0))), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None, dseq: None, ddlen: 0, dsnap_stage: Default::default(), dsnap_pending_stage: Default::default(), pending_seal: None, handoff_active: false })

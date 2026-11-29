@@ -660,12 +660,7 @@ fn main() -> Result<()> {
             };
             bespoke_serve::contract::run_with_defaults(&addr, info, defaults, move |jrx, progress, ready| {
                 progress("loading weights", 0.0);
-                let e = match (&spec, &mmproj) {
-                    (Some(d), Some(m)) => Engine::new_mm(&model, &device, slots, pool_pages, Some(d), m)?,
-                    (Some(d), None) => Engine::new_draft(&model, &device, slots, pool_pages, d)?,
-                    (None, Some(m)) => Engine::new_mm(&model, &device, slots, pool_pages, None, m)?,
-                    (None, None) => Engine::new(&model, &device, slots, pool_pages)?,
-                };
+                let e = Engine::new_for_serve(&model, &device, slots, pool_pages, spec.as_deref(), mmproj.as_deref(), ctx)?;
                 progress("host memory", 0.9);
                 eprintln!("[serve] KV recipe <{}>, qsa {}, ram-kv {}, speculation {}", kv, qsa_on, ram_kv, speculation);
                 // L-011 C1: host slot pools allocate their chunks lazily; the engine is shared with the kv
