@@ -254,7 +254,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
         }
         Ok(())
     };
-    let seqs: Vec<usize> = (0..2).map(|_| kv.new_seq()).collect();
+    let seqs: Vec<usize> = (0..kv.nres.min(2)).map(|_| kv.new_seq()).collect();
     for (i, &s) in seqs.iter().enumerate() {
         kv.attach(e, s, i)?;
         e.reset_res(i)?; // fresh slot: zero state (attach no longer resets)
@@ -464,7 +464,12 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                 // L-020a4b: the round must not straddle a KVarN seal tile (a verify row past the boundary
                 // reads the exact bf16 tail where the plain stream reads the quantized pool): the cap
                 // shrinks the draft width, and a cap of 1 row falls through to the plain tick below.
-                let w = sp.w.min(room.saturating_sub(1)).min(e.borrow().spec_rows_cap(pos0) - 1);
+                let kv_cap = (kv.npages * 256).min(bespoke_cherry_inkling2::engine::MAXPAGES * 256).min(o.n_ctx);
+                let w = sp
+                    .w
+                    .min(room.saturating_sub(1))
+                    .min(e.borrow().spec_rows_cap(pos0) - 1)
+                    .min(kv_cap.saturating_sub(pos0 + 2));
                 if w >= 1 && pos0 + w + 2 <= e.borrow().draft_ctx() && kv.seq(active[0].seq).res == Some(sp.res) {
                     let s = active[0].seq;
                     // the &e.borrow() temp of an `if let` lives to the end of the block: keep it out of the

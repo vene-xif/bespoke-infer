@@ -971,9 +971,11 @@ impl Kv {
         if self.states.free() == 0 && !self.prune_ckpt_for_state() {
             return Ok(false);
         }
-        // L-021: save the stream after preconditions pass and before the slot is handed out.
+        let Some(st) = self.states.take() else {
+            return Ok(false);
+        };
+        // L-021: save the stream after preconditions and state-slot acquisition pass.
         let qsa = match self.qsa_snapshot(e, i, self.seq(i).tokens.len()) { Ok(s) => s, Err(err) => { eprintln!("qsa: snapshot failed on park: {err:#}"); None } };
-        let st = self.states.take().unwrap();
         let pages: Vec<u32> = std::mem::take(&mut self.seq_mut(i).pages);
         let mut out: Vec<PPage> = vec![];
         let need = self.park_pages(&pages, &mut out)?;
