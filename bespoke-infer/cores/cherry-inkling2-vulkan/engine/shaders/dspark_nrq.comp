@@ -1,21 +1,22 @@
 #version 460
-// DSpark context injection write-out (LOG L-006): one workgroup per (row, head).
+// DSpark/DFlash-2 context injection write-out: one workgroup per (row, head).
 // mode K: per-head RMSNorm + NeoX RoPE, then q8_0 into the layer's K plane at the row's token position.
 // mode V: plain q8_0 into the V plane (no norm, no rope).
-// Position comes from the batch tick (row_pos); the KV slot is `pos` (linear) or `pos % rmask` (ring, rmask+1 = 1056).
+// Position comes from the batch tick (row_pos); the KV slot is `pos` (linear) or `pos % ring_cells` (ring).
 #include "common.glsl"
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint MODE = 0u;    // 0 = K (norm+rope+q8), 1 = V (q8)
 layout(push_constant, scalar) uniform P {
     uint64_t x;      // f32 [rows][1024]
-    uint64_t w;      // k_ctx_norm [128]
+    uint64_t w;      // k_norm [128]
     uint64_t kv;     // plane base (K or V), row-major [slot][8][136]
     uint64_t tick, spec;
     uint ring;       // 1: slot = pos % ring_cells; 0: slot = pos
-    uint ring_cells; // 1056
+    uint ring_cells; // 1056 stock / 2112 DFlash-2
     uint stride;     // x row stride (floats)
-    uint cap;        // plane capacity: positions >= cap are not stored (speculation detaches there)
+    uint cap;        // plane capacity: positions >= cap are not stored
     float eps;
+    float rexp;      // -log2(rope_base)/64, uniform push
 } p;
 shared float XS[128];
 void main() {
@@ -33,7 +34,7 @@ void main() {
         XS[d] = xn;
         barrier();
         if (d < 64u) {
-            float theta = float(pos) * exp2(float(d) * -0.3114307588956865);
+            float theta = float(pos) * exp2(float(d) * p.rexp);
             float c = cos(theta), s = sin(theta);
             float a = XS[d], b = XS[d + 64u];
             XS[d] = a * c - b * s;

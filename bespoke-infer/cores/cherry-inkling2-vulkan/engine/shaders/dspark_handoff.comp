@@ -3,6 +3,7 @@
 //   MODE 0 (H0): anchor row = gain * rmsnorm(dequant(token_embd[ctl.anchor])) into d.cur[0].
 //   MODE 1 (H1): dequant the 1+w verify-row embeddings into mb.emb (raw; the pass norms them itself).
 //   MODE 2 (H2): greedy accept check against cands/dids, publishing the 16-word hand block.
+//   MODE 3 (H3): DFlash-2 block prep: H0 into d.cur[0], rows 1..7 = the constant mask embedding (p.emb_rows).
 // Q4_K dequant mirrors sdk/weights/gguf_dequant.rs's Q4_K | Q5_K arm exactly (q5=false), with
 // `precise` on every mul and mul+sub so ACO cannot contract (x*s)*q - mn into an FMA.
 #include "common.glsl"
@@ -13,9 +14,9 @@ layout(push_constant, scalar) uniform P {
     uint64_t emb_tab;    // pinned host token_embd table (BDA)
     uint64_t cur;        // d.cur (H0)
     uint64_t gain;       // token_embd_norm.weight (H0)
-    uint64_t emb_rows;   // mb[m].emb (H1)
+    uint64_t emb_rows;   // mb[m].emb (H1) / mask_embd f32[D] (H3)
     uint64_t dids;       // d.dids_dev (H1/H2)
-    uint64_t ctl;        // d.ctl (H0/H1/H2)
+    uint64_t ctl;        // d.ctl (H0/H1/H2/H3)
     uint64_t hand;       // mb[m].hand (H2)
     uint64_t cands;      // mb[m].cands ids plane (H2)
     uint64_t tick;       // per-microbatch tick (H1/H2 row counts)
@@ -138,5 +139,13 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     if (MODE == 0u) h0(t);
     else if (MODE == 1u) h1(t, gl_WorkGroupID.x);
+    else if (MODE == 3u) {
+        h0(t); // writes cur[0]; h0's own barriers cover the anchor reduction
+        for (uint r = 1u; r < 8u; ++r) {
+            for (uint i = t; i < 2304u; i += 256u) {
+                F32(p.cur + (uint64_t(r) * 2304u + i) * 4u).v[0] = F32(p.emb_rows + uint64_t(i) * 4u).v[0];
+            }
+        }
+    }
     else if (t == 0u) h2();
 }

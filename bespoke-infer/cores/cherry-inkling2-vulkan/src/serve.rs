@@ -865,9 +865,19 @@ fn sample_next(a: &mut Active, logits: &mut [f32]) -> Result<Option<u32>> {
 /// the anchor plus the accepted drafts as sequence tokens; the pending token becomes the round's last output.
 fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u32, pos0: usize, w: usize) -> Result<()> {
     let greedy = a.job.params.temperature <= 0.0;
+    let dflash2 = e.draft_kind() == Some(bespoke_cherry_inkling2::dspark::DraftKind::Dflash2);
+    if dflash2 {
+        // §5.7: the selector's sampled walk reads temperature + 7 uniforms from sel_ctl; the recorded CB
+        // replays the BAR words written here. Greedy rounds still fill them (uniforms unused).
+        let gp = (a.job.prompt.len() + a.generated.len()) as u64;
+        let mut draws = [0f32; 7];
+        for (i, u) in draws.iter_mut().enumerate() {
+            *u = bespoke_serve::sampler::uniform(a.job.params.seed, gp + i as u64) as f32;
+        }
+        e.set_draft_sampling(a.job.params.temperature, greedy, draws);
+    }
     let handoff = e.handoff_on(greedy);
     let (drafts, accepted, final_tok, cands): (Vec<u32>, usize, u32, Option<Vec<Vec<(u32, f32)>>>) = if handoff {
-        // L-027: one submission for [seal?] [draft+H0] [verify+H1+H2], one 64-B hand readback.
         let r = e.spec_round_begin(anchor, pos0, w)?;
         let h = e.spec_round_end(&r)?;
         (h.drafts, h.acc, h.final_tok, None)
@@ -885,12 +895,16 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
             }
             if accepted == w { final_tok = cands[w][0].0; }
         } else {
+            // DFlash-2: q is the selector's 16-candidate distribution; DSpark keeps its point-mass proposal.
+            let qs = if dflash2 { e.draft_sampled_q(w) } else { None };
             while accepted < w {
                 let gp = (a.job.prompt.len() + a.generated.len() + accepted) as u64;
                 let p = bespoke_serve::sampler::dist_cands(&cands[accepted], &a.job.params);
                 let u = bespoke_serve::sampler::uniform(a.job.params.seed, gp);
                 let ur = bespoke_serve::sampler::uniform(a.job.params.seed, gp + (1u64 << 32));
-                match bespoke_serve::sampler::spec_accept(&p, &[(drafts[accepted], 1.0)], drafts[accepted], u, ur) {
+                let point = [(drafts[accepted], 1.0f64)];
+                let q: &[(u32, f64)] = qs.as_ref().and_then(|v| v.get(accepted).map(|x| x.as_slice())).unwrap_or(&point);
+                match bespoke_serve::sampler::spec_accept(&p, q, drafts[accepted], u, ur) {
                     None => accepted += 1,
                     Some(t) => { final_tok = t; break; }
                 }

@@ -1,13 +1,15 @@
 #version 460
-// DSpark per-head RMSNorm + NeoX RoPE, f32 (LOG L-006): one workgroup per (row, head).
-//   x[h] = rmsnorm(x[h], w) then the half-split rotation (dim d with dim d+64, theta = pos * base^(-2d/128)).
-// Block q/k: mode 0, in place, position = GU32(spec)[2] + row (the block anchor plus the row).
+// DSpark/DFlash-2 per-head RMSNorm + NeoX RoPE, f32: one workgroup per (row, head).
+//   x[h] = rmsnorm(x[h], w) then the half-split rotation (dim d with dim d+64, theta = pos * 2^(d*rexp)).
+// rexp = -log2(rope_base)/64: stock 1e6 -> -0.3114307588956865, DFlash-2 1e4 -> -0.207620492187... .
+// Block q/k: in place, position = GU32(spec)[2] + row (the block anchor plus the row).
 #include "common.glsl"
 layout(local_size_x = 128) in;
 layout(push_constant, scalar) uniform P {
     uint64_t x, w, spec;
-    uint stride;   // row stride of x in floats
+    uint stride;   // row stride of x in floats (3072 stock, 4096 DFlash-2)
     float eps;
+    float rexp;    // rope exponent, pushed by the caller (uniform)
 } p;
 shared float XS[128];
 void main() {
@@ -21,7 +23,7 @@ void main() {
     barrier();
     uint pos = GU32(p.spec).v[2u] + r;
     if (d < 64u) {
-        float theta = float(pos) * exp2(float(d) * -0.3114307588956865); // 1e6^(-2d/128) = 2^(-d*log2(1e6)/64)
+        float theta = float(pos) * exp2(float(d) * p.rexp);
         float c = cos(theta), s = sin(theta);
         float a = XS[d], b = XS[d + 64u];
         F32(addr).v[d] = a * c - b * s;

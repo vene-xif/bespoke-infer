@@ -253,10 +253,11 @@ def read_gguf(path):
 
 def dequant_tensor(blob, dims, dt, off):
     n = int(np.prod(dims))
+    shape = tuple(reversed(dims))  # GGUF dims are fastest-first; C-order shape is reversed(dims)
     if dt == VF32:
-        return np.frombuffer(blob, dtype='<f4', count=n, offset=off).reshape(dims).transpose()
+        return np.frombuffer(blob, dtype='<f4', count=n, offset=off).reshape(shape).copy()
     if dt == VF16:
-        return np.frombuffer(blob, dtype='<f2', count=n, offset=off).astype(np.float32).reshape(dims).transpose()
+        return np.frombuffer(blob, dtype='<f2', count=n, offset=off).astype(np.float32).reshape(shape)
     if dt == VQ8_0:
         rows = int(np.prod(dims[1:]))
         cols = dims[0]
@@ -347,11 +348,10 @@ def main():
         if dt == VQ8_0:
             data = quant_q8_0(w)
         elif dt == VF16:
-            data = w.transpose().astype(np.float16).tobytes()
+            data = np.ascontiguousarray(w, dtype=np.float16).tobytes()
         else:
-            if len(dims) == 3:
-                w = w.transpose(2, 1, 0)
-            data = w.astype(np.float32).tobytes()
+            # C-order shape (2, 2, D) already has D fastest (GGUF dims (D, 2, 2)): do NOT transpose!
+            data = np.ascontiguousarray(w, dtype=np.float32).tobytes()
         out[name] = (dims, dt, data)
     st.close()
 

@@ -745,7 +745,9 @@ fn main() -> Result<()> {
             };
             eprintln!("loaded in {:.1}s, {} KV pages, draft ctx {} positions", t0.elapsed().as_secs_f64(), e.npages(), e.draft_ctx());
             if draft.to_str() != Some("NONE") {
-                anyhow::ensure!(prompt + steps + 16 <= e.draft_ctx(), "draft ctx {} too small for prompt {prompt} + {steps} steps", e.draft_ctx());
+                let dc = e.draft_ctx();
+                // DFlash-2's ring wraps forever (`usize::MAX` sentinel); stock/2DSD have a linear cap.
+                anyhow::ensure!(dc == usize::MAX || prompt + steps + 16 <= dc, "draft ctx {dc} too small for prompt {prompt} + {steps} steps");
             }
             // (bucket warmup for spec-check is done via CHERRY_SPEC_WARM on a dedicated `serve warmup` boot)
             let pages: Vec<u32> = (0..(prompt + steps + 8).div_ceil(256) as u32).collect();

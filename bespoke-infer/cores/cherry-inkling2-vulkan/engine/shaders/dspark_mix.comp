@@ -1,34 +1,32 @@
 #version 460
 #extension GL_EXT_control_flow_attributes : require
-// DSpark feature mixture (LOG L-006): one draft-layer context row = RMS-normed weighted sum of the 4 target taps.
-//   out[r] = rmsnorm(sum_t w[t] * taps[t][row_r], gw, eps)
-// The mixture weights w[t] are the softmaxed dspark_fuse row, computed on the host at load time.
-// mode 0: one workgroup per row r of [0, tick_n(tick)) (the injection batch, rows read the taps buffer rows of the
-//   same index); mode 1: a single workgroup processes the row GU32(spec)[1] (f_rnn = the last committed row's mix).
+// DSpark feature mixture (LOG L-006): one draft-layer context row = RMS-normed weighted sum of the target taps.
+// mode 0: one workgroup per row r of [0, tick_n(tick)); mode 1: a single workgroup processes GU32(spec)[1].
+// mode 2: raw concatenation of `ntaps` tap planes into one fc input row (5 for 2DSD, 4 for DFlash-2):
+//   out[row][p*D+d] = taps[p][row][d] (no weights, no norm). One workgroup per row.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint MODE = 0u;
 layout(push_constant, scalar) uniform P {
-    uint64_t taps;   // [4][taprows][D] f32, the target's captured tap rows of the last forward pass
+    uint64_t taps;   // [ntaps][taprows][D] f32, the target's captured tap rows of the last forward pass
     uint64_t gw, y;  // RMS-norm gain [D]; output [rows or 1][D]
     uint64_t tick, spec;
     uint taprows;    // rows of the tap planes (buffer row stride)
     uint D;
     float w0, w1, w2, w3, eps;
+    uint ntaps;      // MODE 2 only: 5 (2DSD) / 4 (DFlash-2)
 } p;
 void main() {
     if (MODE == 2u) {
-        // 2DSD (L-006 6B): raw concatenation of the 5 tap planes into one fc input row:
-        // out[row][p*D + d] = taps[p][row][d] (no weights, no norm). One workgroup per row.
         uint r = gl_WorkGroupID.x;
         if (r >= tick_n(p.tick)) return;
         uint t = gl_LocalInvocationID.x;
-        [[unroll]] for (uint q = 0u; q < 5u; ++q) {
+        [[unroll]] for (uint q = 0u; q < p.ntaps; ++q) {
             for (uint j = 0u; j < 9u; ++j) {
                 uint d = t + 256u * j;
                 if (d < p.D) {
                     uint64_t src = (uint64_t(q) * p.taprows + r) * p.D + d;
-                    F32(p.y + ((uint64_t(r) * 5u + q) * p.D + d) * 4u).v[0] = F32(p.taps + src * 4u).v[0];
+                    F32(p.y + ((uint64_t(r) * p.ntaps + q) * p.D + d) * 4u).v[0] = F32(p.taps + src * 4u).v[0];
                 }
             }
         }

@@ -1114,6 +1114,23 @@ impl Card {
             Some(p) => Some(crate::dspark::Draft::new(&g, &mut scratch, &mut bar, &mut rb, p, nres, non_engine, ours0, page_bytes)?),
             None => None,
         };
+        // DFlash-2 has no mask-embedding tensor: use the target's normalized token_embd row (SGLang's
+        // get_input_embeddings() on mask_token_id), uploaded once at load.
+        if let Some(d) = draft.as_ref() {
+            if d.hp.kind == crate::dspark::DraftKind::Dflash2 {
+                let mut row = vec![0.0f32; D];
+                model.embed_row(d.hp.mask_token as u32, &mut row)?;
+                let gain = model.gguf.bytes("token_embd_norm.weight")?;
+                ensure!(gain.len() == D * 4, "unexpected token_embd_norm size");
+                let s2: f32 = row.iter().map(|x| x * x).sum::<f32>() / D as f32;
+                let inv = 1.0 / (s2 + hp.eps).sqrt();
+                for (i, x) in row.iter_mut().enumerate() {
+                    *x = *x * inv * f32::from_le_bytes(gain[i * 4..i * 4 + 4].try_into().unwrap());
+                }
+                d.load_mask_emb(&row);
+                eprintln!("{}: DFlash-2 mask token {} embedding rms {:.4}", g.name, d.hp.mask_token, (row.iter().map(|x| x * x).sum::<f32>() / D as f32).sqrt());
+            }
+        }
         // L-017: the QSA indexer claims its share before the pool is sized. The caches are sized for the
         // no-QSA pool capacity (they are ~ctx-linear, so the shrunken pool is always covered); the mask's
         // per-slice stride is the attn3 constant 2048 words (262144 keys at 4-key granularity).
@@ -2976,7 +2993,7 @@ impl Engine {
                     if let Some(d) = &c.draft {
                         // drafter tap 48 = the final-norm output (inkling2_reference.py: `48` = `b.hn`); the
                         // 2DSD variant uses five raw taps only and has no f_rnn (plane 3 is a real tap there).
-                        if !d.hp.two_dsd {
+                        if d.hp.kind != crate::dspark::DraftKind::TwoDsd {
                             rec.copy(g, &b.hn, &d.taps.sub(3 * NMAX * D * 4, n * D * 4), n * D * 4);
                         }
                     }
@@ -3911,10 +3928,28 @@ impl Engine {
     }
 
     /// Committed positions the drafter's context KV can hold (its share of the VRAM above the pool floor).
+    /// DFlash-2 rings wrap forever: `usize::MAX` means "no cap" to serve / spec-check.
     pub fn draft_ctx(&self) -> usize {
         self.card.draft.as_ref().map_or(0, |d| d.dctx)
     }
 
+    /// DFlash-2 selector sampling controls (no-op for stock DSpark / 2DSD).
+    pub fn set_draft_sampling(&self, temp: f32, greedy: bool, draws: [f32; 7]) {
+        if let Some(d) = self.card.draft.as_ref() {
+            if d.hp.kind == crate::dspark::DraftKind::Dflash2 { d.set_sampling(temp, greedy, draws); }
+        }
+    }
+
+    pub fn draft_kind(&self) -> Option<crate::dspark::DraftKind> {
+        self.card.draft.as_ref().map(|d| d.hp.kind)
+    }
+
+    /// DFlash-2's 16-candidate q per slot (None for the point-mass DSpark / 2DSD heads).
+    pub fn draft_sampled_q(&self, w: usize) -> Option<Vec<Vec<(u32, f64)>>> {
+        self.card.draft.as_ref().and_then(|d| {
+            if d.hp.kind == crate::dspark::DraftKind::Dflash2 { Some(d.sampled_pairs(w)) } else { None }
+        })
+    }
     /// Apply a pending conv rewind now (L-014): a plain (spec=0) decode tick feeds a row of the attached
     /// sequence with whatever conv state the last **partial** verify batch left behind - its taps still hold
     /// the rejected draft rows. That row's K/V then stays in the KV pool un-recomputed: the next turn reusing
@@ -4281,16 +4316,28 @@ impl Engine {
     /// only the anchor embedding moves to H0.
     fn write_draft_ctl(&mut self, anchor: u32, pos0: usize, frow: usize, keep: usize, rewind: bool, _w: usize) -> Result<()> {
         let d = self.card.draft.as_ref().unwrap();
-        ensure!(pos0 < d.dctx, "draft context full at pos {pos0} (dctx {})", d.dctx);
+        let dflash2 = d.hp.kind == crate::dspark::DraftKind::Dflash2;
+        if !dflash2 {
+            ensure!(pos0 < d.dctx, "draft context full at pos {pos0} (dctx {})", d.dctx);
+        }
         let nch_full = (pos0 + 8 + 255) / 256;
-        let lo_swa = if pos0 > 1024 { pos0 - 1024 } else { 0 };
+        let lo_swa = if pos0 > d.hp.window { pos0 - d.hp.window } else { 0 };
         let nch_swa = (pos0 - lo_swa + 8 + 255) / 256;
         let res = self.spec.map_or(0, |sp| sp.res) as u32;
         d.ctl.write(0, &[anchor, frow as u32, pos0 as u32, rewind as u32, keep as u32, nch_full as u32, nch_swa as u32, res, 0, 0, 0, 0, 0, 0, 0, 0]);
         let mut dt = vec![0u32; crate::engine::TICK_WORDS];
         dt[0] = crate::dspark::DBLOCK as u32;
-        dt[8] = nch_full as u32; dt[9] = 8; dt[10] = 1;
-        dt[12] = nch_swa as u32; dt[13] = 8; dt[14] = 1;
+        if dflash2 {
+            // §5.4: no full-attention plane; topk's stage grid needs nout=8, attention grid from dtick[12..14].
+            dt[2] = crate::dspark::DBLOCK as u32;
+            dt[12] = nch_swa as u32; dt[13] = 8; dt[14] = 1;
+            let mut sc = d.sel.get();
+            sc[crate::dspark::SEL_ANCHOR] = anchor;
+            d.sel_ctl.write(0, &sc);
+        } else {
+            dt[8] = nch_full as u32; dt[9] = 8; dt[10] = 1;
+            dt[12] = nch_swa as u32; dt[13] = 8; dt[14] = 1;
+        }
         d.dtick.write(0, &dt);
         let mut ot = vec![0u32; crate::engine::TICK_WORDS];
         ot[0] = 1; ot[2] = 1;
@@ -4365,13 +4412,13 @@ impl Engine {
     /// spec=1 before the first draft round reads them, so they are re-injected fresh every resume.
     fn snap_regions(&self, pos: usize) -> Result<(Vec<(Slice, usize, usize)>, usize)> {
         let d = self.card.draft.as_ref().ok_or_else(|| anyhow::anyhow!("no drafter attached"))?;
-        ensure!(pos <= d.dctx, "drafter snapshot: pos {pos} > dctx {}", d.dctx);
+        if d.dctx != usize::MAX { ensure!(pos <= d.dctx, "drafter snapshot: pos {pos} > dctx {}", d.dctx); }
         let mut out = vec![];
         let mut hoff = 0usize;
         for il in 0..d.hp.n_layer {
             let kv = d.kv[il].as_ref().unwrap();
             if d.hp.swa[il] {
-                let len = 2 * RING * crate::dspark::KV_POS;
+                let len = 2 * d.hp.ring_cells * crate::dspark::KV_POS;
                 out.push((kv.sub(0, len), hoff, len));
                 hoff += len;
             } else {

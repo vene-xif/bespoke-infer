@@ -1,21 +1,22 @@
 #version 460
 // DSpark block attention, stage B (LOG L-006): merge the per-chunk attention partials of dspark_attn.
 // One workgroup per (row r, query head qh): threads own the 128 output dims and merge the nch chunk partials
-// (re-weighted by the running max and sum) into out[r][qh].
+// (re-weighted by the running max and sum) into out[r][qh]. QH = query heads per KV head: 3 stock, 4 DFlash-2.
 #include "common.glsl"
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint QH = 3u;
 layout(push_constant, scalar) uniform P {
     uint64_t part, y, spec;
     uint swa;   // 1: sliding window: chunk count at spec[6]; 0: full: spec[5]
 } p;
 void main() {
     uint r = gl_WorkGroupID.x, qh = gl_WorkGroupID.y;
-    uint g = qh / 3u, j = qh % 3u;
+    uint g = qh / QH, j = qh % QH;
     uint nch = GU32(p.spec).v[p.swa != 0u ? 6u : 5u];
     uint d = gl_LocalInvocationID.x;
     float M = -1e30, L = 0.0, acc = 0.0;
     for (uint c = 0u; c < nch; ++c) {
-        GF32 e = GF32(p.part + ((((uint64_t(c) * 8u + g) * 24u) + (3u * r + j)) * 130u) * 4u);
+        GF32 e = GF32(p.part + ((((uint64_t(c) * 8u + g) * (8u * QH)) + (QH * r + j)) * 130u) * 4u);
         float m = e.v[0u], l = e.v[1u];
         float a = e.v[2u + d];
         float Mn = max(M, m);
@@ -25,5 +26,5 @@ void main() {
         L = L * e1 + l * e2;
         M = Mn;
     }
-    F32(p.y + (uint64_t(r) * 3072u + qh * 128u + d) * 4u).v[0] = L > 0.0 ? acc / L : 0.0;
+    F32(p.y + (uint64_t(r) * (128u * 8u * QH) + qh * 128u + d) * 4u).v[0] = L > 0.0 ? acc / L : 0.0;
 }
