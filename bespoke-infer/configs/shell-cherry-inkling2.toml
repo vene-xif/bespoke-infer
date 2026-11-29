@@ -6,9 +6,10 @@
 # QSA (L-017/L-017b): the trained v3t indexer and pinned host-RAM KV pool free ~3.7 GiB of VRAM. Two-level KV
 # residency (L-011) detaches/parks idle state and pages into 32 host state slots +
 # 4096 lazily allocated host page slots (~12.6 GiB of the 31 GiB RAM).
-# Speculation (L-016): intuit/Inkling-2-Mini-dspark drafter (instruction/finance-tuned DSpark, converted by
-# engine/tools/todspark_gguf.py), width 3 - beats the stock drafter on live chat at every width (accept 61.7 % vs
-# 54.9 %, T1 69.5 vs 63.7 tok/s); stock stays selectable via --draft and remains the CLI/spec-gate default.
+# Speculation (DFlash-2 + Adaptive W): incoai/Inkling-2-Mini-DFlash2 5-layer Q8_0 block-diffusion drafter
+# (converted by engine/tools/todflash2_gguf.py, fixed 21.9 MiB SWA rings, no 131k ctx ceiling) with
+# exact m-row target verify and calibrated T=1 cumulative-confidence adaptive W (CHERRY_ADAPTIVE_W=0.45,
+# tuned on RX 6900 XT across code/math/json/chat: 114.8 MED / 111.7 GEO tok/s vs 87.3 / 88.1 for Intuit W=3).
 # Web UI and API on :8088 (the shell starts the core on 127.0.0.1:8098).
 
 [shell]
@@ -27,11 +28,12 @@ command = ["/mnt/dura/inkling/bin/cherry-inkling2-vulkan",
            "serve", "--addr", "127.0.0.1:{port}", "--name", "{name}", "--hf", "/mnt/dura/models/inkling2/hf",
            "--slots", "2", "--ctx", "262144", "--kv", "full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16",
            "--state-slots", "32", "--host-pages", "4096",
-           "--draft", "/mnt/dura/models/inkling2/dspark-Inkling-2-Mini-intuit-Q8_0.gguf", "--draft-max", "3"]
+           "--draft", "/mnt/dura/models/inkling2/dflash2-Inkling-2-Mini-Q8_0.gguf", "--draft-max", "7"]
 port = 8098
 load_timeout_s = 600
 [core.env]
 CHERRY_KV = "full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16"
+CHERRY_ADAPTIVE_W = "0.45"
 RUST_LIB_BACKTRACE = "1"
 # 384 MiB pool-sizing reserve: QSA (301 MiB) + Intuit drafter (276 MiB) + bf16 rings leave < 1024
 # pages at 768; with --ram-kv the pool lives in host RAM, so real VRAM free stays > 3 GiB.

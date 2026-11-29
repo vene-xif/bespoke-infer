@@ -613,16 +613,11 @@ fn main() -> Result<()> {
             if kv_tail != 0 {
                 std::env::set_var("CHERRY_KV_TAIL", kv_tail.to_string());
             }
-            // L-021: a KVarN recipe serves without the drafter on a host pool; don't advertise
-            // speculation the worker will never run (the same predicate serve::warmup uses).
-            let kvarn_recipe = bespoke_cherry_inkling2::engine::KvCfg::from_env()
-                .map(|c| c.kvarn())
-                .unwrap_or(false);
             let (qsa_on, ram_kv) = (cli.qsa.is_some(), cli.ram_kv);
             // L-006: speculation off = no drafter load (also forced by CHERRY_NO_SPEC=1)
             let spec = if no_draft || draft_max == 0 || std::env::var("CHERRY_NO_SPEC").is_ok() { None } else { Some(draft) };
             let spec_w = spec.as_ref().map_or(0, |_| draft_max);
-            let speculation = spec_w > 0 && !kvarn_recipe;
+            let speculation = spec_w > 0;
             // L-010: vision tower unless --no-mmproj; default mmproj sits next to the model
             let mmproj = if no_mmproj {
                 None
