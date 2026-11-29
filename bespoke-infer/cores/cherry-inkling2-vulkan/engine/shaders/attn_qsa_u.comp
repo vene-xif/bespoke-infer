@@ -36,7 +36,7 @@ void main() {
     uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y;
     uint t = gl_LocalInvocationID.x;
     uint nrow = min(min(p.nrow, tick_n(p.tick)), 4u);
-    uint nu = U32(p.uhead).v[1];
+    uint nu = GU32(p.uhead).v[1];
     if (c >= nu || c >= p.nch || nrow < 2u) {
         for (uint r = 0u; r < nrow; ++r) {
             uint64_t dst = p.part + (((uint64_t(r) * 8u + g) * p.nch + c) * 392u) * 4u;
@@ -62,7 +62,7 @@ void main() {
     // Phase 1: one thread per union key decodes K once, then dots all active rows.
     if (t < NK) {
         const uint j = t;
-        const uint ent = U32(p.uhead).v[8u + c * UC + (j >> 2u)];
+        const uint ent = GU32(p.uhead).v[8u + c * UC + (j >> 2u)];
         const uint b = ent & 0xFFFFu;
         const uint rmask = (ent >> 16u) & 0xFu;
         const uint key = 4u * b + (j & 3u);
@@ -81,7 +81,7 @@ void main() {
             uint64_t pt = row_pt(p.tick, ra);
             uint rs = row_ring(p.tick, ra);
             Cache cc = Cache(p.base, p.page_bytes, p.slot_off, 0u, p.slot, p.nsw, p.ring);
-            uint sealed = kvn_fmt(KQ) ? U32(p.sealed).v[row_seq(p.tick, ra) * 8u + p.slot] : base_a;
+            uint sealed = kvn_fmt(KQ) ? GU32(p.sealed).v[row_seq(p.tick, ra) * 8u + p.slot] : base_a;
             float d[4][3];
             for (uint r = 0u; r < 4u; ++r)
                 for (uint h = 0u; h < 3u; ++h) d[r][h] = 0.0;
@@ -268,7 +268,7 @@ void main() {
             if (mode == 0u) kv_row8(VQ, vd, vd + (VSC[jj] & 0x3FFFFFFFu), l, vf);
             else if (mode == 1u) tail_row8(vd, l, vf);
             else if (mode == 2u) {
-                uint b2 = U32(p.uhead).v[8u + c * UC + (jj >> 2u)] & 0xFFFFu;
+                uint b2 = GU32(p.uhead).v[8u + c * UC + (jj >> 2u)] & 0xFFFFu;
                 uint crow = (4u * b2 + (jj & 3u)) & 127u;
                 kvn_row8(VQ, vd, crow, l, false, vf);
             } else kv_row8(kv_fmt_bb(1u), vd, vd + (VSC[jj] & 0x3FFFFFFFu), l, vf);

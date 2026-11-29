@@ -39,7 +39,7 @@ void main() {
     const uint total = p.nrow * p.k;
     for (uint i = tid; i < total; i += 256u) {
         const uint r = i / p.k, j = i - r * p.k;
-        const int b = I32(p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(p.k) * 4ul).v[j];
+        const int b = GI32(p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(p.k) * 4ul).v[j];
         if (b < 0 || uint(b) >= p.nblk) continue;
         atomicOr(bm[r][uint(b) >> 5u], 1u << (uint(b) & 31u));
         atomicMax(wmax, uint(b));

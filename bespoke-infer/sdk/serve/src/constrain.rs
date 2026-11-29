@@ -170,6 +170,23 @@ impl Constraint {
         self.lazy.is_some_and(|l| l.think_end.is_none() && tok == l.trigger)
     }
 
+    /// Whether committing a draft sequence could enter the grammar mid-round (including crossing `think_end`
+    /// followed by `trigger` inside the same speculative verify round).
+    pub fn may_enter_on(&self, drafts: &[u32]) -> bool {
+        let Some(l) = self.lazy else { return false };
+        let mut seen_think_end = l.think_end.is_none();
+        for &tok in drafts {
+            if !seen_think_end {
+                if Some(tok) == l.think_end {
+                    seen_think_end = true;
+                }
+            } else if tok == l.trigger {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Set every token the grammar doesn't allow next to -inf.
     pub fn mask(&mut self, logits: &mut [f32]) -> Result<()> {
         if self.lazy.is_some() {

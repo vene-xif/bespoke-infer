@@ -64,7 +64,12 @@ fn dbg_kv() -> bool {
 fn finish_dsnap(e: &Engine, kv: &mut Kv, pending: &mut Option<(usize, PendingSnap)>) -> Result<()> {
     if let Some((seq, p)) = pending.take() {
         match e.drafter_snap_finish(p) {
-            Ok(sn) => kv.set_dsnap_end(seq, sn),
+            Ok(sn) => {
+                // Sequence may have been evicted while the async snapshot was in flight.
+                if kv.has_seq(seq) {
+                    kv.set_dsnap_end(seq, sn);
+                }
+            }
             Err(err) => eprintln!("[serve] drafter snapshot finish failed: {err:#}"),
         }
     }

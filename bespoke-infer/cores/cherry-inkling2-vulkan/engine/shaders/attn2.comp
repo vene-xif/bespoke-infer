@@ -31,7 +31,7 @@ void main() {
     uint pos = row_pos(p.tick, r), base = row_base(p.tick, r), r0 = row_r0(p.tick, r);
     uint64_t pt = row_pt(p.tick, r);
     uint rs = row_ring(p.tick, r);
-    uint sealed = p.kind == 0u && kvn_fmt(KQ) ? U32(p.sealed).v[row_seq(p.tick, r) * 8u + p.slot] : base;
+    uint sealed = p.kind == 0u && kvn_fmt(KQ) ? GU32(p.sealed).v[row_seq(p.tick, r) * 8u + p.slot] : base;
     Cache cc = Cache(p.base, p.page_bytes, p.slot_off, p.kind, p.slot, p.nsw, p.ring);
     uint lo = (p.window != 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
     uint k0 = lo + c * ck;

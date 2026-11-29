@@ -84,7 +84,7 @@ void main() {
         uint r = r_lo + ri;
         bool live = qlive && r >= start && r < send;
         uint base = row_base(p.tick, start), r0 = row_r0(p.tick, start);
-        uint sealed = p.kind == 0u && kvn_fmt(KQ) ? U32(p.sealed).v[row_seq(p.tick, start) * 8u + p.slot] : base;
+        uint sealed = p.kind == 0u && kvn_fmt(KQ) ? GU32(p.sealed).v[row_seq(p.tick, start) * 8u + p.slot] : base;
         uint64_t pt = row_pt(p.tick, start);
         uint rs = row_ring(p.tick, start);
         uint pos_first = row_pos(p.tick, start), pos_last = row_pos(p.tick, send - 1u);

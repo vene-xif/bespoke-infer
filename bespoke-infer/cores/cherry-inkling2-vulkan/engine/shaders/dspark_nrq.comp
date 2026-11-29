@@ -43,10 +43,11 @@ void main() {
     } else {
         XS[d] = xv;
     }
-    // q8_0: 4 blocks of 32 dims; one 32-lane group per block
+    // q8_0: 4 blocks of 32 dims; exact 32-lane butterfly max (safe on both wave64 and wave32)
     uint g = d >> 5u, l = d & 31u;
     float v = XS[g * 32u + l];
-    float amax = subgroupMax(abs(v));
+    float amax = abs(v);
+    for (uint sh = 1u; sh <= 16u; sh <<= 1u) amax = max(amax, subgroupShuffleXor(amax, sh));
     float sc = amax > 0.0 ? amax / 127.0 : 0.0;
     int qv = 0;
     if (sc > 0.0) {

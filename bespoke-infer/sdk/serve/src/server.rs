@@ -553,7 +553,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 // 32 (token, logit) pairs per row instead of the whole vocabulary.
                 // A dormant lazy grammar (tool_choice auto) masks nothing, unless a draft enters it this round.
                 let use_c = cands_ok
-                    && cons.as_ref().is_none_or(|c| !c.active() && !drafts.iter().any(|&d| c.enters_on(d)));
+                    && cons.as_ref().is_none_or(|c| !c.active() && !c.may_enter_on(&drafts));
                 let tv0 = std::time::Instant::now();
                 let (mut ls, cs) = match if use_c { backend.verify_cands(&rows)? } else { None } {
                     Some(c) => (vec![vec![]; rows.len()], Some(c)),

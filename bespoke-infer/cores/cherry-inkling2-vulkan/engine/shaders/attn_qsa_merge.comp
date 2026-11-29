@@ -17,7 +17,7 @@ void main() {
     uint64_t b = (uint64_t(r) * 8u + g) * p.nch;
     uint nc = p.nch;
     if (p.uhead != 0u) {
-        nc = U32(p.uhead).v[1] + 3u;
+        nc = GU32(p.uhead).v[1] + 3u;
         if (nc > p.nch) nc = p.nch;
     }
     float M = 0.0, L, A = 0.0;   // M starts at the sink logit 0

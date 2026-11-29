@@ -20,6 +20,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32 { uint v
 // weights, work items): coherent, so ACO emits vector glc loads instead of scalar loads, which can hit stale
 // scalar-cache lines across dispatches (pipelined decode read old routing: wrong logits, intermittently).
 layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer GU32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer GI32 { int v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer GF32 { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer I32 { int v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16 { uint16_t v[]; };

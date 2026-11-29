@@ -49,7 +49,7 @@ uint64_t tail_row(uint res, uint kv, uint kvh, uint key) {
 // slot -> key, one source of truth for all three phases: slots [0, 4*n_sel) walk the sel block list
 // (4 contiguous keys per block), slots past it walk the exact window
 uint qsa_key(uint gs, uint n_sel, uint kme, uint64_t selb) {
-    return gs < 4u * n_sel ? 4u * uint(I32(selb + uint64_t(gs >> 2u) * 4ul).v[0]) + (gs & 3u)
+    return gs < 4u * n_sel ? 4u * uint(GI32(selb + uint64_t(gs >> 2u) * 4ul).v[0]) + (gs & 3u)
                            : kme + (gs - 4u * n_sel);
 }
 
@@ -66,7 +66,7 @@ void main() {
     Cache cc = Cache(p.base, p.page_bytes, p.slot_off, 0u, p.slot, p.nsw, p.ring);
     // the KVarN seal boundary of this row's sequence (identical to attn3.comp:115): for a block-format
     // slot kvn_fmt(KQ) is false and sealed == base, so the tail / tile branches are inert
-    uint sealed = kvn_fmt(KQ) ? U32(p.sealed).v[row_seq(p.tick, r) * 8u + p.slot] : base;
+    uint sealed = kvn_fmt(KQ) ? GU32(p.sealed).v[row_seq(p.tick, r) * 8u + p.slot] : base;
     // the read list, EXACTLY the set attn3's spm path reads (KL/top-1 parity with L-017):
     //   - every selected block's keys BELOW kme (blocks at/past the window boundary contribute nothing
     //     here - their keys come from the window, each key exactly once), and
@@ -78,7 +78,7 @@ void main() {
     uint total = 4u * n_sel + (pos + 1u - kme);
     uint s0 = c * KMAX;
     // L-024c window-only mode: kstride == 0 and uhead != 0 means partial chunks nu .. nu+2.
-    uint wbase = (p.kstride == 0u && p.uhead != 0u) ? U32(p.uhead).v[1] : 0u;
+    uint wbase = (p.kstride == 0u && p.uhead != 0u) ? GU32(p.uhead).v[1] : 0u;
     if (c + wbase >= p.nch) {
         if (t < 6u) F32(p.part + (((uint64_t(r) * 8u + g) * p.nch + c) * 392u) * 4u).v[t] = t < 3u ? -1e30 : 0.0;
         return;

@@ -308,6 +308,9 @@ impl Kv {
         Ok(())
     }
 
+    pub fn has_seq(&self, i: usize) -> bool {
+        self.seqs.get(i).is_some_and(Option::is_some)
+    }
     pub fn seq(&self, i: usize) -> &Seq {
         self.seqs[i].as_ref().unwrap()
     }
@@ -816,6 +819,7 @@ impl Kv {
                     let h = self.hpages.take().ok_or_else(|| anyhow::anyhow!("host page slots exhausted"))?;
                     self.hpage_of[p as usize] = Some(h);
                     self.pin(h); // dedup pin, released when the pool id dies (see release)
+                    self.pin(h); // parked sequence pin, released by unpark / drop_seq
                     need_dma.push((p, h));
                     out.push(PPage::Host(h));
                 }
