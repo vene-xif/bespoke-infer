@@ -74,7 +74,8 @@ void main() {
     if (QKB == 0u) {
         // KT: copies of the run's last 16 rows -> tail slots (pos & 15) - only those can ever be
         // straddled by a later dispatch; earlier in-batch positions are read from x directly by KB.
-        for (uint r = max(i0, i0 + nseq - 16u); r < i0 + nseq; ++r) {
+        const uint r0 = nseq > 16u ? (i0 + nseq - 16u) : i0;
+        for (uint r = r0; r < i0 + nseq; ++r) {
             const uint pos = row_pos(p.tick, r);
             const uint64_t tw = kt + uint64_t(pos & 15u) * (NE * 4ul);
             const uint64_t xr = p.x + uint64_t(r) * (NE * 4ul);

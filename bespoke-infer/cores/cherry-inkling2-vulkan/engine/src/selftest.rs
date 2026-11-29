@@ -362,6 +362,11 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter.is_empty() || filter == "kv" {
         fails += kv_check(&g, &mut arena)?;
     }
+
+    // QSA indexer q-projection / block-key regressions (also run from kv_check in the full sweep).
+    if filter == "qsa_qk" {
+        fails += qsa_qk_check(&g, &mut arena)?;
+    }
     // RAM-resident vision tower end-to-end parity vs mtmd goldens + preprocessor bit-exactness (L-010).
     // The goldens come from the llama.cpp fork's mtmd inkling2v path (FA-f16 attention), so the gate is
     // per-size cosine floors measured at the oracle's own noise ceiling (see engine LOG.md L-010).
@@ -871,7 +876,7 @@ fn f16_val(h: u16) -> f32 {
         if m == 0 {
             return f32::from_bits(sign);
         }
-        let mut ee = 126i32;
+        let mut ee = 113i32; // m * 2^-24 normalized to [1,2): f32 exponent = 113 - shifts
         let mut mm = m;
         while mm & 0x400 == 0 {
             mm <<= 1;
@@ -2458,10 +2463,359 @@ fn deq_hoist_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     Ok(fails)
 }
 
+/// L-017: the QSA query GEMV at a non-zero indexer layer (QLAYER = 3 exercises the 2950160 B layer
+/// stride). `qi` is poisoned first: a slot the shader leaves unwritten, or a row past `ncap`, fails.
+fn qsa_q_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    const QLAYER: u32 = 3;
+    const NE: usize = 2304;
+    const NQ: usize = 512;
+    const NROW: usize = 4;
+    const LSTRIDE: usize = 2950160;
+    let mut seed = 4141u64;
+    let x: Vec<f32> = (0..NROW * NE).map(|_| lcg(&mut seed) * 2.0).collect();
+    let wq: Vec<u16> = (0..NQ * NE).map(|_| f16_bits(lcg(&mut seed) * 1.5)).collect();
+    let xs = arena.alloc(g, x.len() * 4)?;
+    xs.write(0, &x);
+    let wo = QLAYER as usize * LSTRIDE;
+    let mut wbuf = vec![0u16; (wo + NQ * NE * 2) / 2];
+    wbuf[wo / 2..].copy_from_slice(&wq);
+    let ws = arena.alloc(g, wbuf.len() * 2)?;
+    ws.write(0, &wbuf);
+    let qi = arena.alloc(g, 8 * NQ * 4)?;
+    qi.write(0, &vec![-999.0f32; 8 * NQ]);
+    let mut tickw = vec![0u32; 16 + 12 * NROW];
+    tickw[0] = NROW as u32;
+    tickw[1] = 1;
+    tickw[2] = NROW as u32;
+    for r in 0..NROW {
+        let o = 16 + 12 * r;
+        tickw[o + 1] = r as u32;
+        tickw[o + 4] = NROW as u32;
+    }
+    let tick = arena.alloc(g, tickw.len() * 4)?;
+    tick.write(0, &tickw);
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let p = g.pipe("qsa_q", &[QLAYER])?;
+    let push = Push::new().p(xs.addr).p(qi.addr).p(ws.addr).p(tick.addr).u(NROW as u32);
+    assert_eq!(push.0.len(), 36, "qsa_q push layout");
+    rec.dispatch(g, &p, &push, (16, 2, 1));
+    rec.end(g)?;
+    let f = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, f)?;
+    gpu::wait(g, f, 0)?;
+    let got = qi.read::<f32>(0, 8 * NQ);
+    unsafe { g.device.destroy_fence(f, None) };
+    let mut bad = 0usize;
+    let mut maxabs = 0f64;
+    for r in 0..NROW {
+        for s in 0..NQ {
+            let mut sum = 0f64;
+            for e in 0..NE {
+                sum += x[r * NE + e] as f64 * f16_val(wq[s * NE + e]) as f64;
+            }
+            let v = got[r * NQ + s];
+            if v.is_nan() {
+                if bad < 4 { eprintln!("  qsa_q r{r} s{s}: gpu NaN, cpu {sum:.4}"); }
+                bad += 1;
+                continue;
+            }
+            let d = (v as f64 - sum).abs();
+            maxabs = maxabs.max(d);
+            if d > 2e-2 {
+                if bad < 4 { eprintln!("  qsa_q r{r} s{s}: gpu {v:.5} cpu {sum:.5} diff {d:.2e}"); }
+                bad += 1;
+            }
+        }
+    }
+    // ncap = 4: rows 4..7 must keep the poison sentinel.
+    for v in &got[NROW * NQ..] {
+        if *v != -999.0 {
+            if bad < 4 { eprintln!("  qsa_q row >= ncap written: {v}"); }
+            bad += 1;
+        }
+    }
+    let ok = bad == 0;
+    eprintln!("{:9} layer {QLAYER} n {NROW} maxabs {maxabs:.2e} mismatches {bad} {}", "qsa_q", if ok { "ok" } else { "FAIL" });
+    Ok((!ok) as usize)
+}
+
+/// L-017b: QSA block-key append with two concurrent runs in one tick. Step A writes the raw tails;
+/// step B completes blocks that straddle kt and x and compares KB (prefill) against KBs/KBf (decode)
+/// and a CPU reference; step C moves the runs to pos = 4*nblk so the only thing keeping block 8 out of
+/// kc is the `b < nblk` guard, checked through canary words right past block nblk-1.
+fn qsa_k_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    const QLAYER: u32 = 2;
+    const NE: usize = 2304;
+    const D: usize = 128;
+    const NBLK: u32 = 8;
+    const NRES: usize = 8;
+    const NLAYER: usize = 8;
+    const LSTRIDE: usize = 2950160;
+    const WKOFF: usize = 2359296;
+    const KNOFF: usize = 2949632;
+    const KTSLOT: usize = 16 * NE * 4;
+    const KCREG: usize = NBLK as usize * D * 2; // bytes of kc per (res, layer)
+    const KPSBLK: usize = 64 * 8 * D * 4;      // bytes of kps per (res, layer, b & 63)
+    const POISON: u32 = 0xDEAD_BEEF;
+    let mut seed = 9917u64;
+
+    // wk f16[2304][128] in-dim-major and the k_norm_w f32[128] live at fixed offsets in the layer.
+    let wb = vec![0u32; ((QLAYER as usize + 1) * LSTRIDE) / 4];
+    let mut wb = wb;
+    let mut wkval = vec![0f32; NE * D];
+    let wstart = (QLAYER as usize * LSTRIDE + WKOFF) / 4;
+    for e in 0..NE {
+        for d in 0..D {
+            let bits = f16_bits(lcg(&mut seed));
+            wkval[e * D + d] = f16_val(bits);
+            if d & 1 == 0 {
+                wb[wstart + (e * D + d) / 2] = bits as u32;
+            } else {
+                wb[wstart + (e * D + d) / 2] |= (bits as u32) << 16;
+            }
+        }
+    }
+    let knorm: Vec<f32> = (0..D).map(|_| 0.75 + lcg(&mut seed).abs() * 0.75).collect();
+    let kstart = (QLAYER as usize * LSTRIDE + KNOFF) / 4;
+    for d in 0..D {
+        wb[kstart + d] = knorm[d].to_bits();
+    }
+    let ws = arena.alloc(g, wb.len() * 4)?;
+    ws.write(0, &wb);
+
+    let kt = arena.alloc(g, NRES * NLAYER * KTSLOT)?;
+    kt.write(0, &vec![-12345.0f32; NRES * NLAYER * 16 * NE]);
+    let kc_bytes = NRES * NLAYER * KCREG + 2 * 256 + 64; // room for the b == nblk canary
+    let poison: Vec<u32> = vec![POISON; kc_bytes / 4];
+    let kc_pf = arena.alloc(g, kc_bytes)?;
+    kc_pf.write(0, &poison);
+    let kc_dec = arena.alloc(g, kc_bytes)?;
+    kc_dec.write(0, &poison);
+    let kc_guard = arena.alloc(g, kc_bytes)?;
+    kc_guard.write(0, &poison);
+    let kps_bytes = NRES * 8 * 64 * KPSBLK;
+    let kps = arena.alloc(g, kps_bytes)?;
+    kps.write(0, &vec![POISON; kps_bytes / 4]);
+
+    let tick_for = |runs: &[(usize, u32, usize)]| -> Vec<u32> {
+        let nrow: usize = runs.iter().map(|r| r.2).sum();
+        let mut w = vec![0u32; 16 + 12 * nrow];
+        w[0] = nrow as u32;
+        w[1] = runs.len() as u32;
+        w[2] = nrow as u32;
+        let mut i = 0usize;
+        for &(res, pos, nseq) in runs {
+            for r in 0..nseq {
+                let o = 16 + 12 * (i + r);
+                w[o] = res as u32;
+                w[o + 1] = pos + r as u32;
+                w[o + 2] = pos;
+                w[o + 3] = i as u32;
+                w[o + 4] = nseq as u32;
+            }
+            i += nseq;
+        }
+        w
+    };
+    let mk_x = |n: usize, s: u64| -> Vec<f32> {
+        let mut s = s;
+        (0..n * NE).map(|_| lcg(&mut s)).collect()
+    };
+    let push_for = |x: u64, kc: u64, tick: u64| -> Push {
+        let p = Push::new().p(x).p(kt.addr).p(kc).p(ws.addr).p(tick).u(NBLK).p(kps.addr);
+        assert_eq!(p.0.len(), 56, "qsa_k push layout");
+        p
+    };
+    let submit = |rec: Rec, g: &Gpu| -> Result<()> {
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        unsafe { g.device.destroy_fence(f, None) };
+        Ok(())
+    };
+    let kc_off = |res: usize, b: usize| -> usize {
+        ((res * NLAYER + QLAYER as usize) * NBLK as usize + b) * D
+    };
+    let mut bad = 0usize;
+
+    // Step A: run 0 (res 0) rows at pos 0,1,2 and run 1 (res 1) rows at pos 4,5 -> kt tails.
+    let x_a = mk_x(5, 2027);
+    let xs_a = arena.alloc(g, x_a.len() * 4)?;
+    xs_a.write(0, &x_a);
+    let tw_a = tick_for(&[(0, 0, 3), (1, 4, 2)]);
+    let tick_a = arena.alloc(g, tw_a.len() * 4)?;
+    tick_a.write(0, &tw_a);
+    {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("qsa_k", &[QLAYER, 0])?;
+        rec.dispatch(g, &p, &push_for(xs_a.addr, kc_pf.addr, tick_a.addr), (8, 1, 1));
+        rec.end(g)?;
+        submit(rec, g)?;
+    }
+    for &(res, pos, row) in &[(0usize, 0usize, 0usize), (0, 1, 1), (0, 2, 2), (1, 4, 3), (1, 5, 4)] {
+        let got = kt.read::<f32>(((res * NLAYER + QLAYER as usize) * 16 + pos) * NE, NE);
+        let want = &x_a[row * NE..(row + 1) * NE];
+        for e in 0..NE {
+            if got[e].to_bits() != want[e].to_bits() {
+                if bad < 4 { eprintln!("  qsa_k kt res{res} pos{pos} e{e}: {:x} vs {:x}", got[e].to_bits(), want[e].to_bits()); }
+                bad += 1;
+            }
+        }
+    }
+
+    // Step B: run 0 pos 3..7 completes block 0 (kt + x) and block 1 (x); run 1 pos 6..11 completes
+    // block 1 (kt + x) and block 2 (x). Both shapes run from the same kt and tick.
+    let x_b = mk_x(11, 3037);
+    let xs_b = arena.alloc(g, x_b.len() * 4)?;
+    xs_b.write(0, &x_b);
+    let tw_b = tick_for(&[(0, 3, 5), (1, 6, 6)]);
+    let tick_b = arena.alloc(g, tw_b.len() * 4)?;
+    tick_b.write(0, &tw_b);
+    let ny = (11 / 4 + 3) as u32;
+    {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("qsa_k", &[QLAYER, 1])?;
+        rec.dispatch(g, &p, &push_for(xs_b.addr, kc_pf.addr, tick_b.addr), (8, ny, 1));
+        rec.end(g)?;
+        submit(rec, g)?;
+    }
+    {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = push_for(xs_b.addr, kc_dec.addr, tick_b.addr);
+        let p = g.pipe("qsa_k", &[QLAYER, 2])?;
+        rec.dispatch(g, &p, &push, (8, ny * 2, 8));
+        let p = g.pipe("qsa_k", &[QLAYER, 3])?;
+        rec.dispatch(g, &p, &push, (8, ny, 1));
+        rec.end(g)?;
+        submit(rec, g)?;
+    }
+    let kt0 = kt.read::<f32>(((0 * NLAYER + QLAYER as usize) * 16) * NE, 3 * NE);
+    let kt1 = kt.read::<f32>(((1 * NLAYER + QLAYER as usize) * 16 + 4) * NE, 2 * NE);
+    let kref = |srcs: &[&[f32]]| -> Vec<f32> {
+        let mut mean = vec![0f64; NE];
+        for s in srcs {
+            for e in 0..NE {
+                mean[e] += s[e] as f64 * 0.25;
+            }
+        }
+        let mut acc = vec![0f64; D];
+        for e in 0..NE {
+            for d in 0..D {
+                acc[d] += mean[e] * wkval[e * D + d] as f64;
+            }
+        }
+        let ss = acc.iter().map(|v| v * v).sum::<f64>() / D as f64;
+        let scale = 1.0 / (ss + 1e-6).sqrt();
+        acc.iter().zip(knorm.iter()).map(|(a, &k)| (a * scale * k as f64) as f32).collect()
+    };
+    let cases: Vec<(usize, usize, Vec<&[f32]>)> = vec![
+        (0, 0, vec![&kt0[0..NE], &kt0[NE..2 * NE], &kt0[2 * NE..3 * NE], &x_b[0..NE]]),
+        (0, 1, vec![&x_b[NE..2 * NE], &x_b[2 * NE..3 * NE], &x_b[3 * NE..4 * NE], &x_b[4 * NE..5 * NE]]),
+        (1, 1, vec![&kt1[0..NE], &kt1[NE..2 * NE], &x_b[5 * NE..6 * NE], &x_b[6 * NE..7 * NE]]),
+        (1, 2, vec![&x_b[7 * NE..8 * NE], &x_b[8 * NE..9 * NE], &x_b[9 * NE..10 * NE], &x_b[10 * NE..11 * NE]]),
+    ];
+    let wants: Vec<Vec<f32>> = cases.iter().map(|c| kref(&c.2)).collect();
+    let mut maxabs = 0f64;
+    let mut maxshape = 0f64;
+    for (ci, c) in cases.iter().enumerate() {
+        let (res, b) = (c.0, c.1);
+        let want = &wants[ci];
+        let pf = kc_pf.read::<u16>(kc_off(res, b), D);
+        let dc = kc_dec.read::<u16>(kc_off(res, b), D);
+        for d in 0..D {
+            let (p, v, w) = (f16_val(pf[d]), f16_val(dc[d]), want[d]);
+            if p.is_nan() || v.is_nan() || w.is_nan() {
+                if bad < 6 { eprintln!("  qsa_k res{res} b{b} d{d}: NaN pf {p} dec {v} cpu {w}"); }
+                bad += 1;
+                continue;
+            }
+            let dp = (p - w).abs() as f64;
+            let dv = (v - w).abs() as f64;
+            let shape = (p - v).abs() as f64;
+            maxabs = maxabs.max(dp).max(dv);
+            maxshape = maxshape.max(shape);
+            if dp > 1e-2 || dv > 1e-2 || shape > 1e-2 {
+                if bad < 6 { eprintln!("  qsa_k res{res} b{b} d{d}: pf {p:.5} dec {v:.5} cpu {w:.5}"); }
+                bad += 1;
+            }
+        }
+    }
+    let expected = [(0usize, 0usize), (0, 1), (1, 1), (1, 2)];
+    let check_poison = |buf: &crate::gpu::Slice, label: &str| -> usize {
+        let mut n = 0usize;
+        for res in 0..2usize {
+            for b in 0..=NBLK as usize {
+                if expected.contains(&(res, b)) {
+                    continue;
+                }
+                let off = ((res * NLAYER + QLAYER as usize) * KCREG + b * 256) / 4;
+                for (w, &word) in buf.read::<u32>(off, 64).iter().enumerate() {
+                    if word != POISON {
+                        if n < 4 { eprintln!("  qsa_k {label} res{res} b{b} word{w}: {word:#x}"); }
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    };
+    bad += check_poison(&kc_pf, "kc_pf unwritten");
+    bad += check_poison(&kc_dec, "kc_dec unwritten");
+    eprintln!("{:9} 2 runs maxabs {maxabs:.2e} pf-vs-dec {maxshape:.2e} mismatches {bad} {}",
+              "qsa_k", if bad == 0 { "ok" } else { "FAIL" });
+
+    // Step C: pos = 4*nblk .. 4*nblk+3 makes 4*b+3 <= pos_end hold at b == nblk, so only `b < nblk`
+    // blocks the store. The canary for that store sits immediately after block nblk-1 of res 0/1.
+    let x_c = mk_x(8, 4049);
+    let xs_c = arena.alloc(g, x_c.len() * 4)?;
+    xs_c.write(0, &x_c);
+    let tw_c = tick_for(&[(0, 4 * NBLK, 4), (1, 4 * NBLK, 4)]);
+    let tick_c = arena.alloc(g, tw_c.len() * 4)?;
+    tick_c.write(0, &tw_c);
+    let nyc = (8 / 4 + 3) as u32;
+    {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = push_for(xs_c.addr, kc_guard.addr, tick_c.addr);
+        let p = g.pipe("qsa_k", &[QLAYER, 1])?;
+        rec.dispatch(g, &p, &push, (8, nyc, 1));
+        let p = g.pipe("qsa_k", &[QLAYER, 2])?;
+        rec.dispatch(g, &p, &push, (8, nyc * 2, 8));
+        let p = g.pipe("qsa_k", &[QLAYER, 3])?;
+        rec.dispatch(g, &p, &push, (8, nyc, 1));
+        rec.end(g)?;
+        submit(rec, g)?;
+    }
+    let mut guard_bad = 0usize;
+    for res in 0..2usize {
+        let off = ((res * NLAYER + QLAYER as usize) * KCREG + NBLK as usize * 256) / 4;
+        for (w, &word) in kc_guard.read::<u32>(off, 64).iter().enumerate() {
+            if word != POISON {
+                if guard_bad < 4 { eprintln!("  qsa_k guard res{res} word{w}: {word:#x}"); }
+                guard_bad += 1;
+            }
+        }
+    }
+    let ok = bad == 0 && guard_bad == 0;
+    eprintln!("{:9} nblk guard words {} {}", "qsa_k_guard", guard_bad, if guard_bad == 0 { "ok" } else { "FAIL" });
+    Ok((!ok) as usize)
+}
+
+fn qsa_qk_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    Ok(qsa_q_case(g, arena)? + qsa_k_case(g, arena)?)
+}
+
 fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     use crate::engine::NMAX;
     let mut fails = 0usize;
     let mut seed = 787u64;
+
+    // L-017 indexer regressions: q-projection at layer 3 and block-key straddle/guard at layer 2.
+    fails += qsa_qk_check(g, arena)?;
 
     // 0a) L-020a4: the block-32 decode hoist is bit-identical to the per-8-dim loader
     fails += deq_hoist_check(g, arena)?;
