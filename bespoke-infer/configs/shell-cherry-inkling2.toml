@@ -1,8 +1,8 @@
 # Inkling 2 Mini bundle (cores/cherry-inkling2-vulkan, SPEC v1): bespoke-shell on cherry (RX 6900 XT) with the
 # cherry-inkling2-vulkan core and unsloth's UD-IQ3_XXS GGUF (Mainline_Support layout). Up to 2 concurrent sequences,
-# 262,144-token context; KV recipe `full=q6_0:q6_0,q6_0:q6_0,q6_0:q6_0,q5_0:q4_0,q5_0:q5_0,q5_0:q4_0,q5_0:q4_0,q4_1:q4_0;swa=bf16:bf16`
-# (L-020b p0: balanced pool + bf16 rings, 0.005179 deep tail KL / 0.9905 top-1, 17.49 ms at 131k). The 384 MiB
-# pool-sizing reserve (not the real VRAM headroom: the pool is in host RAM) leaves ≥1024 pages for the drafter.
+# 262,144-token context; KV recipe `full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16`
+# (kvarn_hi: KVarN v2 BeeLlama-parity + pinned tile-0 sink + default WHT + f16 SWA rings;
+# 0.001183 deep32768 KL vs f16 ref, 0.0256 max KL, 98.64% top-1, 17.10 ms/step at 131k, 0 mismatches spec-check).
 # QSA (L-017/L-017b): the trained v3t indexer and pinned host-RAM KV pool free ~3.7 GiB of VRAM. Two-level KV
 # residency (L-011) detaches/parks idle state and pages into 32 host state slots +
 # 4096 lazily allocated host page slots (~12.6 GiB of the 31 GiB RAM).
@@ -25,13 +25,13 @@ command = ["/mnt/dura/inkling/bin/cherry-inkling2-vulkan",
            "--qsa", "/mnt/dura/models/inkling2/qsa-indexer/inkling2-qsa-indexer-v3t.bin",
            "--ram-kv",
            "serve", "--addr", "127.0.0.1:{port}", "--name", "{name}", "--hf", "/mnt/dura/models/inkling2/hf",
-           "--slots", "2", "--ctx", "262144", "--kv", "full=q6_0:q6_0,q6_0:q6_0,q6_0:q6_0,q5_0:q4_0,q5_0:q5_0,q5_0:q4_0,q5_0:q4_0,q4_1:q4_0;swa=bf16:bf16",
+           "--slots", "2", "--ctx", "262144", "--kv", "full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16",
            "--state-slots", "32", "--host-pages", "4096",
            "--draft", "/mnt/dura/models/inkling2/dspark-Inkling-2-Mini-intuit-Q8_0.gguf", "--draft-max", "3"]
 port = 8098
 load_timeout_s = 600
 [core.env]
-CHERRY_KV = "full=q6_0:q6_0,q6_0:q6_0,q6_0:q6_0,q5_0:q4_0,q5_0:q5_0,q5_0:q4_0,q5_0:q4_0,q4_1:q4_0;swa=bf16:bf16"
+CHERRY_KV = "full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16"
 RUST_LIB_BACKTRACE = "1"
 # 384 MiB pool-sizing reserve: QSA (301 MiB) + Intuit drafter (276 MiB) + bf16 rings leave < 1024
 # pages at 768; with --ram-kv the pool lives in host RAM, so real VRAM free stays > 3 GiB.
