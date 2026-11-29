@@ -1219,19 +1219,26 @@ fn evict_one(e: &Engine, kv: &mut Kv, want: Want, ex: &[usize]) -> Option<usize>
                     return Some(v);
                 }
             }
-            // an already-parked sequence holds no pool pages: freeing RAM means dropping it
-            if kv.free_pages.is_empty() {
-                if let Some(v) = lru_idle(kv, |s| s.parked.is_some(), ex) {
-                    kv.drop_seq(v);
-                    eprintln!("[serve] dropped parked sequence {v} (host page slots needed)");
+            // Try parking a resident/detached page holder first before dropping parked conversations
+            // (parked sequences hold 0 GPU pool pages; only drop them if host page slots are exhausted).
+            if let Some(v) = lru_idle(kv, |s| !s.pages.is_empty(), ex) {
+                if kv.park(&*e, v).unwrap_or(false) {
                     return Some(v);
                 }
-            }
-            let v = lru_idle(kv, |s| !s.pages.is_empty(), ex)?;
-            if !kv.park(&*e, v).ok()? {
+                if let Some(pv) = lru_idle(kv, |s| s.parked.is_some(), ex) {
+                    kv.drop_seq(pv);
+                    eprintln!("[serve] dropped parked sequence {pv} (host page slots needed)");
+                    return Some(pv);
+                }
                 kv.drop_seq(v);
+                return Some(v);
             }
-            Some(v)
+            if let Some(pv) = lru_idle(kv, |s| s.parked.is_some(), ex) {
+                kv.drop_seq(pv);
+                eprintln!("[serve] dropped parked sequence {pv} (host page slots needed)");
+                return Some(pv);
+            }
+            None
         }
     }
 }

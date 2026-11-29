@@ -2737,13 +2737,15 @@ impl Engine {
         let nb = n.next_power_of_two().min(NMAX);
         let ob = if nout == 0 { 0 } else { nout.next_power_of_two().min(NOUT) };
         // L-022: attn_pf's grid.z (= the full-attention chunk count) is baked into every recorded
-        // command buffer now, for all KV formats, so its actual recorded gz joins the replay key
-        // (matching record_into's ATTN_PF_SPLIT_FROM gate so a gz=1 CB is never replayed past 49152).
-        let pfz = if maxkeys.0 as usize > ATTN_PF_SPLIT_FROM || self.card.kvf.kvarn() {
+        // command buffer now, for all KV formats. Encode BOTH the chunk count and the 49152 split-regime
+        // bit into pfz so mixed KVarN+block recipes (e.g. compact) never collide across ATTN_PF_SPLIT_FROM.
+        let pf_split = maxkeys.0 as usize > ATTN_PF_SPLIT_FROM;
+        let pf_chunks = if pf_split || self.card.kvf.kvarn() {
             attn_chunk(nb, maxkeys.0 as usize, ckf_min()).1
         } else {
             1
         };
+        let pfz = (pf_chunks << 1) | (pf_split as usize);
         let key = ((m, nb, ob, multi, cands, spec, shallow, sparse, qsa, qsa_chain), (pfz, qsa_union, dev, arms, runs1));
         if let Some(r) = c.cache.borrow().get(&key) {
             return Ok(r.cb);

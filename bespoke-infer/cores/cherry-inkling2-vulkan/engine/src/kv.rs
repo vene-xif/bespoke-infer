@@ -412,6 +412,24 @@ impl Kv {
             eprintln!("kv: truncate seq {i} -> {len} (was {}, res {:?})", self.seqs[i].as_ref().unwrap().tokens.len(), self.seqs[i].as_ref().unwrap().res);
         }
         let mut freed_dsnap = 0usize;
+        let keep = len.div_ceil(PAGE);
+        // Pre-allocate and copy any COW partial page BEFORE mutating tokens/ckpts/pages,
+        // so a failed COW allocation can never leave a shortened sequence writing into a shared page.
+        let cow_page = if len % PAGE != 0 {
+            let last = self.seq(i).pages[keep - 1];
+            if self.refs[last as usize] > 1 {
+                let np = self.alloc_page().ok_or_else(|| anyhow::anyhow!("KV pool exhausted (copy on write)"))?;
+                if let Err(err) = e.copy_page(last, np) {
+                    self.free_pages.push(np);
+                    return Err(err);
+                }
+                Some((last, np))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let s = self.seqs[i].as_mut().unwrap();
         s.tokens.truncate(len);
         s.spans.retain(|&(st, n, _)| st as usize + n as usize <= len);
@@ -430,7 +448,6 @@ impl Kv {
                 }
             }
         }
-        let keep = len.div_ceil(PAGE);
         let extra: Vec<u32> = s.pages.drain(keep.min(s.pages.len())..).collect();
         // L-014: checkpoints past the new length (and their drafter snapshots + host state slots) die with the positions
         let mut freed_slots = vec![];
@@ -464,16 +481,11 @@ impl Kv {
         for p in extra.into_iter().rev() {
             self.release(p);
         }
-        if len % PAGE != 0 {
-            let last = *self.seq(i).pages.last().unwrap();
-            if self.refs[last as usize] > 1 {
-                let np = self.alloc_page().ok_or_else(|| anyhow::anyhow!("KV pool exhausted (copy on write)"))?;
-                e.copy_page(last, np)?;
-                self.release(last);
-                *self.seq_mut(i).pages.last_mut().unwrap() = np;
-                if let Some(r) = self.seq(i).res {
-                    e.set_pages(r, &self.seq(i).pages);
-                }
+        if let Some((last, np)) = cow_page {
+            self.release(last);
+            *self.seq_mut(i).pages.last_mut().unwrap() = np;
+            if let Some(r) = self.seq(i).res {
+                e.set_pages(r, &self.seq(i).pages);
             }
         }
         Ok(())

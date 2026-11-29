@@ -412,7 +412,7 @@ pub fn grammar(spec: &Spec) -> Result<Option<Built>> {
             for (i, t) in chosen {
                 let f = t.get("function").unwrap_or(t);
                 let name = f.get("name").and_then(|x| x.as_str()).ok_or_else(|| anyhow!("tool {i} has no name"))?;
-                let env = json!({"type": "object", "properties": {"name": {"enum": [name]}, "args": f.get("parameters").cloned().unwrap_or_else(|| json!({}))}, "required": ["name", "args"]});
+                let env = json!({"type": "object", "properties": {"name": {"enum": [name]}, "args": f.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object"}))}, "required": ["name", "args"]});
                 let rule = format!("call_{i}");
                 rules.push(format!(
                     "{rule}: {} %json {} {}",
