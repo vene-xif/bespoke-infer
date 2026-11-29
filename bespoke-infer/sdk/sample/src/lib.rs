@@ -151,7 +151,7 @@ pub fn dist(logits: &[f32], p: &SamplerParams, history: &[u32]) -> Vec<(u32, f64
 pub fn cands_exact(p: &SamplerParams) -> bool {
     p.temperature > 0.0
         && p.top_k >= 1
-        && p.top_k + p.logit_bias.len() <= 32
+        && p.top_k.saturating_add(p.logit_bias.len()) <= 32
         && p.logit_bias.iter().all(|&(_, b)| b <= 0.0)
         && p.presence_penalty == 0.0
         && p.frequency_penalty == 0.0
@@ -347,6 +347,16 @@ mod cands_tests {
             let cands: Vec<(u32, f32)> = order[..32].iter().map(|&t| (t, logits[t as usize])).collect();
             assert_eq!(dist(&logits, &p, &[]), dist_cands(&cands, &p), "case {case}");
         }
+    }
+
+    #[test]
+    fn cands_exact_does_not_overflow_on_bias_count() {
+        let mut p = SamplerParams { top_k: usize::MAX, ..Default::default() };
+        p.logit_bias = vec![(0, -1.0); 4];
+        assert!(!cands_exact(&p)); // usize::MAX + 4 would panic in debug
+        let mut p = SamplerParams { top_k: 30, ..Default::default() };
+        p.logit_bias = vec![(0, 0.0); 2];
+        assert!(cands_exact(&p));
     }
 }
 

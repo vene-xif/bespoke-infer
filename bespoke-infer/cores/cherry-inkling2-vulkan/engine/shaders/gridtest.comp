@@ -1,0 +1,18 @@
+#version 460
+// Grid barrier test: nwg persistent workgroups run `phases` phases; in phase k every element i becomes
+// a[i] = b[(i * 7919 + k) % n] + 1 (b = the previous phase's array, written by other workgroups), ping-ponging a / b.
+// After all phases every element equals `phases` (all start at 0).
+#include "common.glsl"
+#include "gridsync.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t a, b, gbar; uint n, phases, nwg, k0; } p;   // k0: first phase (dispatch-per-phase mode)
+void main() {
+    uint t = gl_LocalInvocationID.x, wg = gl_WorkGroupID.x;
+    for (uint k = p.k0; k < p.k0 + p.phases; ++k) {
+        uint64_t src = (k & 1u) == 0u ? p.a : p.b, dst = (k & 1u) == 0u ? p.b : p.a;
+        for (uint i = wg * 256u + t; i < p.n; i += p.nwg * 256u) {
+            F32(dst).v[i] = CF32(src).v[(i * 7919u + k) % p.n] + 1.0;
+        }
+        if (p.phases > 1u) grid_sync(p.gbar, p.nwg);
+    }
+}

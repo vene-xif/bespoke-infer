@@ -132,6 +132,7 @@ Long context:
 
 | Item | Result | LOG |
 |---|---|---|
+| Default deploy L-021: QSA + host-RAM KV + Intuit DSpark W3 + L-020b p0 recipe; QSA re-arm on state moves | 64/64 live checks (54 + S11), 0 FAIL; selftest 0 FAIL, vision 6/6, spec-mt 6/6, state 8/8, park 12/12; 17.45 ms 131k host, 3.4 GiB VRAM free; live 131k single-shot prefill still hits the pre-existing ~95 s wedge | L-021 |
 | Decode: Strata's MoE pipeline + miss split in the bundle | in-run −1..−2 % (per-row window time) | L-218 |
 | Decode: draft confidence cut 0.7 → 0.85 | in-run −3..−5 % ms/token, 8k-256k | L-217 |
 | Decode: n-gram rows ready before the verify | ple_wait 2.46 → 1.51 ms per round (traced) | L-216 |
@@ -207,6 +208,24 @@ Long context:
 
 ## 8. Later and parked
 
+- **CHERRY (`cherry-inkling2-vulkan`) — Inkling-2-Mini DFlash 2 block-diffusion drafter** *(parked — do NOT auto-start after `L-021`; wait for explicit owner go-ahead)*:
+  - Source: [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (5-layer Qwen3 non-causal block-diffusion drafter, `block_size=8` / 7 parallel draft tokens, `sliding_window=2048` on all 5 layers → fixed `40 MiB` SWA KV per seq vs DSpark's `272 MiB` @ 131k, `944 MiB` BF16 / `~500 MiB` Q8_0 weights, same visit-capture hook points `target_layer_ids=[5, 23, 41, 48]`, 2-tap dynamic conv + rank-256 `top_k=16` path selector).
+  - Expected RX 6900 XT profile: effortless VRAM fit post-`--qsa --ram-kv`; single parallel `batch=8` draft pass (~3–3.5 ms); main bottleneck is `n=8` MoE verify fan-out (~38–42 ms vs ~28 ms for `n=4`, so ~+10–20% over Intuit DSpark `W=3` on code/math and ~even on chat unless paired with `block_size=6` or a faster batched `n=8` MoE verify kernel).
+  - Scope when started: (1) `safetensors` → Q8_0/Q6_K GGUF converter, (2) non-causal SWA + target-feature KV injection + 2-tap dynamic conv, (3) rank-256 `top_k=16` selector + `n=8` verify loop.
+- **CHERRY (`cherry-inkling2-vulkan`) — Selective Wave32 A/B on VGPR-heavy RDNA2 kernels** *(parked — cheap experiment for future scope)*:
+  - Currently [gpu.rs](bespoke-infer/cores/cherry-inkling2-vulkan/engine/src/gpu.rs) forces `required_subgroup_size(64)` on all compute pipelines. On native Wave32 RDNA2 (`gfx1030`), A/B testing `required_subgroup_size(32)` on VGPR-heavy / occupancy-limited kernels (`gemm2`, `attn3`, `mmv6`/`mmv7` — noting `mmv6`/`mmv7` currently assume 64-lane `WGS = 64 * WAVES` while `attn3` already branches on `gl_SubgroupSize`) is cheap to try and may improve occupancy / reduce VGPR pressure.
+- **CHERRY (`cherry-inkling2-vulkan`) — Prefill `gemm2` / `mm_moe` workgroup tile swizzling (Infinity Cache)** *(parked — cheap prefill/TTFT experiment)*:
+  - Remap `(gl_WorkGroupID.x, gl_WorkGroupID.y)` into small `M×N` super-tiles (e.g. `4×4` / `8×4` tile groups) in `gemm2` / `mm_moe` to keep weight and activation tiles resident in the RX 6900 XT's 128 MB Infinity Cache across all 80 CUs. ~10 lines of GLSL, bit-identical output; potential ~5–10% long-context prefill / TTFT speedup if not purely IQ3 dequant/ALU-bound.
+- **CHERRY (`cherry-inkling2-vulkan`) — MoE cost-aware adaptive draft length `W` + AdaSD confidence-gated stopping** *(parked — low-effort, lossless spec-decode win; EVICT `2605.00342`, Cascade `2506.20675`, AdaSD `2512.11280`)*:
+  - Dynamically choose per-round draft length `W` (stopping early on low-confidence / high-entropy draft tokens) against our profiled MoE verify cost curve (`n=1` 14 ms → `n=4` 28 ms → `n=8` 40 ms). Target verification stays 100% lossless; expected +3–8% spec tok/s (stacks with DSpark and future DFlash 2).
+- **CHERRY (`cherry-inkling2-vulkan`) — Pass-1 self-speculation for `inkling2_loop`** *(parked — research/future; Wake/Late Entry `2611.24576`, LoopSkim `2611.19896`, LoopFill `2611.19649`)*:
+  - Use Pass 1 (first 24 visits) of the 2-pass loop as a zero-extra-weight drafter verified by Pass 2. Ceiling ~1.1–1.3× at `T=2`; requires an exact-verify gate before any engine work.
+- **Secondary Workplan — Transferable Gems Mined from `Chromadera/nib`** *(parked — next optimization wave; all 5 also applicable to the future **Qwen Flash Next / VENE** core)*:
+  1. **Exact `m`-row speculative verify** *(CHERRY + future QFN/VENE core)*: generalize `L-024a`'s bit-exact single-weight-read multi-row verify to arbitrary exact `m = 2..8` (no power-of-two bucket padding, no per-row fallback).
+  2. **DSpark shortlist head (`32,834` rows vs `201,024`) + head folding** *(CHERRY + future QFN/VENE core drafter)*: ~6× smaller drafter `lm_head` VRAM read per draft step + fold final RMSNorm/scale into head weights at load time (100% lossless under main-model verify).
+  3. **Confidence-gated adaptive drafting (`m = 2..8`)** *(CHERRY + future QFN/VENE core)*: dynamically draft 1–7 tokens/round based on drafter confidence, stopping early on uncertain tokens and bursting up to 7 on JSON/code. Prerequisite on CHERRY: resolve the pre-existing QSA `W=0↔W=3` depth tie drift (`22/27` mismatches at 2040/32k) before widening `W`.
+  4. **MoE epilogue fusion** *(CHERRY + future QFN/VENE core)*: fuse `SwiGLU` into `gate_up` and router-weighted scatter-add into `down` in registers across all 48 visits, cutting kernel launches, barriers, and intermediate memory round-trips.
+  5. **16-byte-aligned IQ/quant SoA weight repacking at load time** *(CHERRY + future QFN/VENE core for unaligned GGUF IQ/K-quant blocks)*: repack 98-byte `IQ3_XXS` (or unaligned K-quant) blocks on GPU at startup into coalesced 16-byte-aligned Structure-of-Arrays layouts (scales / indices / signs) to eliminate unaligned `u32h` funnel loads and push MoE decode closer to the 507 GB/s DRAM ceiling.
 - **Quantization track** (owner: after enough inference work). Lead idea: unsloth UD's per-tensor bit allocation with a
   better coder (EXL3-style trellis or entropy-coded uniform). `docs/quant-study/08`, `09`. Also look at Basalt's /
   adamant's own quant format.

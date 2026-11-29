@@ -1,0 +1,67 @@
+#version 460
+// Depth mix (block attention residuals), phase 2. States = blocks + cur, each RMS-normed (eps 1e-6, no gain); for each
+// of nq queries: softmax over states of <state, query> / sqrt(D), output = sum p * normed state. eps > 0: each output
+// is RMS-normed with eps and gain nw[qi] (the following input norm), its square norm taken from the Gram matrix:
+// |o|^2 = sum p_s p_s' rms_s rms_s' G[s][s']. Up to 6 states and 4 queries (3 with the norm). Grid: rows x slices of
+// 256; every workgroup sums the phase-1 partials itself.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t st[6];
+    uint64_t q;
+    uint64_t dst;     // outputs: out + qi * ostride floats
+    uint64_t tick;
+    uint64_t part;    // [rows][slices][60] from mix_a
+    uint64_t nw[3];
+    uint ns, nq, D, ostride;   // states, queries and outputs are [rows][D]
+    float eps;
+} p;
+shared float tot[60];
+shared float coef[4][6];   // p_qs * rms_s
+shared float osc[4];
+void main() {
+    uint r = gl_WorkGroupID.x, sl = gl_WorkGroupID.y;
+    if (r >= tick_n(p.tick)) return;
+    uint t = gl_LocalInvocationID.x;
+    uint nsl = gl_NumWorkGroups.y;
+    if (t < 60u) {
+        float s = 0.0;
+        for (uint k = 0u; k < nsl; ++k) s += ldf(p.part, uint64_t((uint64_t(r) * nsl + k) * 60u + t));
+        tot[t] = s;
+    }
+    barrier();
+    if (t < p.nq) {
+        uint qi = t;
+        float isd = 1.0 / sqrt(float(p.D));
+        float rr[6], sc[6], m = -1e30;
+        for (uint s = 0u; s < p.ns; ++s) {
+            rr[s] = 1.0 / sqrt(tot[s * 7u] / float(p.D) + 1e-6);
+            sc[s] = tot[36u + s * 4u + qi] * rr[s] * isd;
+            m = max(m, sc[s]);
+        }
+        float l = 0.0;
+        for (uint s = 0u; s < p.ns; ++s) { sc[s] = exp(sc[s] - m); l += sc[s]; }
+        float c[6];
+        for (uint s = 0u; s < 6u; ++s) c[s] = s < p.ns ? sc[s] / l * rr[s] : 0.0;
+        for (uint s = 0u; s < 6u; ++s) coef[qi][s] = c[s];
+        if (p.eps > 0.0) {
+            float o2 = 0.0;
+            for (uint s = 0u; s < p.ns; ++s)
+                for (uint s2 = 0u; s2 < p.ns; ++s2) o2 += c[s] * c[s2] * tot[min(s, s2) * 6u + max(s, s2)];
+            osc[qi] = 1.0 / sqrt(max(o2, 0.0) / float(p.D) + p.eps);
+        }
+    }
+    barrier();
+    uint i = sl * 256u + t;
+    if (i >= p.D) return;
+    float v[6];
+    for (uint s = 0u; s < 6u; ++s) v[s] = s < p.ns ? ldf(p.st[s], uint64_t(uint64_t(r) * p.D + i)) : 0.0;
+    for (uint qi = 0u; qi < 4u; ++qi) {
+        if (qi < p.nq) {
+            float a = 0.0;
+            for (uint s = 0u; s < 6u; ++s) a += coef[qi][s] * v[s];
+            if (p.eps > 0.0) a = (a * osc[qi]) * F32(p.nw[min(qi, 2u)]).v[i];
+            stf(p.dst, uint64_t(qi * p.ostride + uint64_t(r) * p.D + i), a);
+        }
+    }
+}

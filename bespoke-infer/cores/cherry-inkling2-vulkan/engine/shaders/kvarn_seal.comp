@@ -1,0 +1,285 @@
+#version 460
+// Seal one 128-token x 128-channel KVarN tile with the exact BeeLlama dual-axis variance balancer
+// (kvarn.cu::kvarn_quantize_tile). The source tile is loaded ONCE from the f16 tail (lossless, pinned tile 0),
+// lives immutable in LDS for all 16 alternating Gauss-Seidel iterations and the final affine quantization;
+// only the per-axis scales are refined. Recorded axes: col_s / row_s (geometric-mean gauge), best_col / best_row.
+// Workgroup (tile t0 + x, kv head y, plane z): 256 threads; z = 0 is the K tile (per-channel axes), z = 1 the V
+// tile (per-token axes). Dispatched by the engine after a committed pass for every newly complete tile >= 1.
+#include "kv.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t tail, pool, page_bytes, slot_off, pt;   // pt: page table row of the sequence
+    uint tail_cap, t0, slot, res, tslot, tres;
+    uint gauge;           // bit 0: gauge renormalization; bit 1: MSE-optimal affine clipping of each axis
+                          // (CHERRY_KV_GAUGE / CHERRY_KV_MSE_CLIP, pushed into this one word)
+} p;
+shared uint16_t M[128][129];    // immutable f16 source tile; odd stride avoids LDS bank conflicts (33024 B)
+shared float AUX[4][128];       // std min / max reduction, then the quantized axis min / step
+shared float log_col[128], log_row[128], col_s[128], row_s[128];
+shared float best_col[128], best_row[128], col_std[128], row_std[128];
+shared float best_imb, better;
+
+uint16_t hpack16(float x) { return uint16_t(packHalf2x16(vec2(clamp(x, -65504.0, 65504.0), 0.0)) & 0xFFFFu); }
+float hunpack(uint16_t h) { return unpackHalf2x16(uint(h)).x; }
+
+// kvarn.cu::kvarn_std_col / kvarn_std_row: mean-centered unbiased std of value / (col_s * row_s).
+float col_std_at(uint c) {
+    float sum = 0.0, sum_sq = 0.0;
+    for (uint r = 0u; r < 128u; ++r) {
+        float x = hunpack(M[r][c]) / (col_s[c] * row_s[r]);
+        sum += x;
+        sum_sq += x * x;
+    }
+    float mean = sum / 128.0;
+    return sqrt(max((sum_sq - 128.0 * mean * mean) / 127.0, 0.0));
+}
+float row_std_at(uint r) {
+    float sum = 0.0, sum_sq = 0.0;
+    for (uint c = 0u; c < 128u; ++c) {
+        float x = hunpack(M[r][c]) / (col_s[c] * row_s[r]);
+        sum += x;
+        sum_sq += x * x;
+    }
+    float mean = sum / 128.0;
+    return sqrt(max((sum_sq - 128.0 * mean * mean) / 127.0, 0.0));
+}
+
+// kvarn.cu::kvarn_reduce_std_ranges + kvarn_update_best_from_std. The min / max reduction is associative,
+// so a fixed LDS tree gives the same extrema as the CUDA warp shuffles (no subgroup-size dependency).
+void update_best(uint t) {
+    if (t < 128u) {
+        AUX[0][t] = col_std[t]; AUX[1][t] = col_std[t];
+        AUX[2][t] = row_std[t]; AUX[3][t] = row_std[t];
+    }
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (t < stride) {
+            AUX[0][t] = min(AUX[0][t], AUX[0][t + stride]);
+            AUX[1][t] = max(AUX[1][t], AUX[1][t + stride]);
+            AUX[2][t] = min(AUX[2][t], AUX[2][t + stride]);
+            AUX[3][t] = max(AUX[3][t], AUX[3][t + stride]);
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        float imbalance = AUX[1][0] / max(AUX[0][0], 1e-8f) + AUX[3][0] / max(AUX[2][0], 1e-8f);
+        better = imbalance <= best_imb ? 1.0 : 0.0;
+        if (better != 0.0) best_imb = imbalance;
+    }
+    barrier();
+    if (better != 0.0 && t < 128u) {
+        best_col[t] = col_s[t];
+        best_row[t] = row_s[t];
+    }
+    barrier();
+}
+
+// quantize one code of the immutable matrix with the selected (row, column) affine
+uint qcode(uint r, uint cj, uint kv, uint mask) {
+    float x = hunpack(M[r][cj]) / (best_col[cj] * best_row[r]);
+    float mn = kv == 0u ? AUX[0][cj] : AUX[0][r];
+    float step = kv == 0u ? AUX[1][cj] : AUX[1][r];
+    uint q = 0u;
+    if (step != 0.0) {
+        q = uint(clamp(int(roundEven((x - mn) / step)), 0, int(mask)));
+    }
+    return q;
+}
+// Optional seal-time MSE-optimal affine shrink (bit 1 of p.gauge): try a few symmetric shrinks about the
+// axis midpoint and keep the one minimizing the exact 128-element L2 error. One axis per invocation,
+// no barriers; qcode reads the resulting AUX[0]/AUX[1] affine.
+void clip_affine(uint t, uint kv, uint mask, inout float mn, inout float mx) {
+    if ((p.gauge & 2u) == 0u || mx <= mn) return;
+    float mid = 0.5 * (mn + mx), half_r = 0.5 * (mx - mn);
+    float alpha[9] = float[9](1.0, 0.98, 0.96, 0.94, 0.92, 0.90, 0.88, 0.85, 0.82);
+    float best_err = 3.402823466e+38, best_alpha = 1.0;
+    for (uint a = 0u; a < 9u; ++a) {
+        float mna = mid - alpha[a] * half_r, mxa = mid + alpha[a] * half_r;
+        float sta = max((mxa - mna) / float(mask), 1e-10);
+        float err = 0.0;
+        for (uint i = 0u; i < 128u; ++i) {
+            float x = kv == 0u ? hunpack(M[i][t]) / (best_col[t] * best_row[i])
+                               : hunpack(M[t][i]) / (best_col[i] * best_row[t]);
+            float q = clamp(roundEven((x - mna) / sta), 0.0, float(mask));
+            float e = x - (mna + q * sta);
+            err += e * e;
+        }
+        if (err < best_err) { best_err = err; best_alpha = alpha[a]; }
+    }
+    mn = mid - best_alpha * half_r;
+    mx = mid + best_alpha * half_r;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint tile_no = p.t0 + gl_WorkGroupID.x, kvh = gl_WorkGroupID.y, kv = gl_WorkGroupID.z;
+    uint f = kv == 0u ? KQ : VQ;
+    if (!kvn_fmt(f)) return;   // the engine only dispatches KVarN slots; a plain-format plane of a mixed slot idles
+    uint N = kv_nbits(f), mask = (1u << N) - 1u;
+    uint pos0 = tile_no * 128u;
+    Cache c = Cache(p.pool, p.page_bytes, p.slot_off, 0u, p.slot, 0u, 0u);
+    uint64_t tile = kvn_tile(c, p.pt, kv, pos0 + 64u, kvh);
+    uint64_t tail_res = uint64_t(p.res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 1024u) + kv * (p.tail_cap * 1024u);
+    // thread (row r = t >> 1, half cols h = t & 1) takes 64 columns: direct f16 bits, no bf16 -> f32 -> f16 round trip
+    {
+        uint r = t >> 1u, h = t & 1u;
+        uint c0 = h * 64u;
+        uint idx = tail_idx(pos0 + r, p.tail_cap);
+        uint64_t rowb = tail_res + uint64_t(idx) * 1024u + kvh * 128u;
+        for (uint i = 0u; i < 32u; ++i) {
+            uint cj = c0 + 2u * i;
+            M[r][cj] = U16(p.tail + (rowb + uint64_t(cj)) * 2u).v[0];
+            M[r][cj + 1u] = U16(p.tail + (rowb + uint64_t(cj) + 1u) * 2u).v[0];
+        }
+        if (t < 128u) {
+            log_col[t] = 0.0; log_row[t] = 0.0;
+            col_s[t] = 1.0; row_s[t] = 1.0;
+            best_col[t] = 1.0; best_row[t] = 1.0;
+        }
+        if (t == 0u) { best_imb = 3.402823466e+38; better = 0.0; }
+    }
+    barrier();
+    if (t < 128u) {
+        col_std[t] = col_std_at(t);
+        row_std[t] = row_std_at(t);
+    }
+    barrier();
+    update_best(t);   // identity candidate wins at least once (imbalance <= FLT_MAX)
+    // 16 alternating Sinkhorn / RMS iterations, exactly as kvarn.cu (no early exit there)
+    for (uint it = 0u; it < 16u; ++it) {
+        // kvarn.cu transposes the K tile to [channel][token] before relaxing; our [token][channel]
+        // layout relaxes the K plane's row axis first, while V keeps the column axis first. kv is
+        // workgroup-uniform (gl_WorkGroupID.z), so both branches and their barriers are legal.
+        if (kv == 0u) {
+            if (t < 128u) {
+                float r = clamp(row_std[t], 1e-3, 1e3);
+                log_row[t] = clamp(log_row[t] + log(r), -0.3, 10.0);
+                row_s[t] = exp(log_row[t]);
+            }
+            barrier();
+            if (t < 128u) col_std[t] = col_std_at(t);
+            barrier();
+            if (t < 128u) {
+                float c = clamp(col_std[t], 1e-3, 1e3);
+                log_col[t] = clamp(log_col[t] + log(c), -0.3, 10.0);
+                col_s[t] = exp(log_col[t]);
+            }
+        } else {
+            if (t < 128u) {
+                float c = clamp(col_std[t], 1e-3, 1e3);
+                log_col[t] = clamp(log_col[t] + log(c), -0.3, 10.0);
+                col_s[t] = exp(log_col[t]);
+            }
+            barrier();
+            if (t < 128u) row_std[t] = row_std_at(t);
+            barrier();
+            if (t < 128u) {
+                float r = clamp(row_std[t], 1e-3, 1e3);
+                log_row[t] = clamp(log_row[t] + log(r), -0.3, 10.0);
+                row_s[t] = exp(log_row[t]);
+            }
+        }
+        barrier();
+        if (t < 128u) {
+            row_std[t] = row_std_at(t);
+            col_std[t] = col_std_at(t);
+        }
+        barrier();
+        update_best(t);
+    }
+    if ((p.gauge & 1u) != 0u) {
+        // center the two gauge means: best_col[t] /= G and best_row[t] *= G leaves the product (hence every
+        // reconstructed value) unchanged while the f16 axis casts stay in one magnitude band.
+        if (t < 128u) {
+            AUX[0][t] = log2(best_col[t]);
+            AUX[1][t] = log2(best_row[t]);
+        }
+        barrier();
+        if (t == 0u) {
+            float lc = 0.0, lr = 0.0;
+            for (uint i = 0u; i < 128u; ++i) { lc += AUX[0][i]; lr += AUX[1][i]; }
+            AUX[0][0] = exp2(0.5 * (lc - lr) * (1.0 / 128.0));
+        }
+        barrier();
+        if (t < 128u) {
+            float G = AUX[0][0];
+            best_col[t] /= G;
+            best_row[t] *= G;
+        }
+        barrier();
+    }
+    // per-column (K) / per-row (V) affine quantization of the immutable tile
+    if (kv == 0u) {
+        if (t < 128u) {
+            float mn = 1e30, mx = -1e30;
+            for (uint r = 0u; r < 128u; ++r) {
+                float x = hunpack(M[r][t]) / (best_col[t] * best_row[r]);
+                mn = min(mn, x); mx = max(mx, x);
+            }
+            clip_affine(t, 0u, mask, mn, mx);
+            float step = mx > mn ? max((mx - mn) / float(mask), 1e-10) : 0.0;
+            AUX[0][t] = mn;
+            AUX[1][t] = step;
+            // axis block (1024 B exactly): Ak[c] f32 [0,512), Bk[c] f16 [512,768), Ck[t] f16 [768,1024)
+            F32(tile + uint64_t(2048u * N) + t * 4u).v[0] = best_col[t] * step;
+            U16(tile + uint64_t(2048u * N + 512u) + t * 2u).v[0] = hpack16(best_col[t] * mn);
+            U16(tile + uint64_t(2048u * N + 768u) + t * 2u).v[0] = hpack16(best_row[t]);
+        }
+    } else {
+        if (t < 128u) {
+            float mn = 1e30, mx = -1e30;
+            for (uint cj = 0u; cj < 128u; ++cj) {
+                float x = hunpack(M[t][cj]) / (best_col[cj] * best_row[t]);
+                mn = min(mn, x); mx = max(mx, x);
+            }
+            clip_affine(t, 1u, mask, mn, mx);
+            float step = mx > mn ? max((mx - mn) / float(mask), 1e-10) : 0.0;
+            AUX[0][t] = mn;
+            AUX[1][t] = step;
+            F32(tile + uint64_t(2048u * N) + t * 4u).v[0] = best_col[t];      // Cv[c] f32
+            U16(tile + uint64_t(2048u * N + 512u) + t * 2u).v[0] = hpack16(best_row[t] * step);
+            U16(tile + uint64_t(2048u * N + 768u) + t * 2u).v[0] = hpack16(best_row[t] * mn);
+        }
+    }
+    barrier();   // AUX (per-axis min / step) must be visible to every packing thread
+    // N == 5, 6: split bitplanes - low nibble plane [0, 64), high bits [64, 64 + 16*(N-4))
+    if (N == 5u || N == 6u) {
+        uint r = t & 127u, h = t >> 7u;
+        uint64_t rb = tile + uint64_t(r) * (N * 16u);
+        uint lo[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        uint hi[4] = uint[4](0u, 0u, 0u, 0u);
+        for (uint e = 0u; e < 64u; ++e) {
+            uint q = qcode(r, h * 64u + e, kv, mask);
+            lo[e >> 3u] |= (q & 15u) << (4u * (e & 7u));
+            uint hb = e * (N - 4u);
+            hi[hb >> 5u] |= (q >> 4u) << (hb & 31u);
+        }
+        U4(rb + 32u * h).v[0] = uvec4(lo[0], lo[1], lo[2], lo[3]);
+        U4(rb + 32u * h + 16u).v[0] = uvec4(lo[4], lo[5], lo[6], lo[7]);
+        if (N == 5u) {
+            U2(rb + 64u + 8u * h).v[0] = uvec2(hi[0], hi[1]);
+        } else {
+            U4(rb + 64u + 16u * h).v[0] = uvec4(hi[0], hi[1], hi[2], hi[3]);
+        }
+    }
+    // contiguous bit packer (N = 2, 3, 4, 7, 8)
+    else {
+        uint r = t & 127u, h = t >> 7u;
+        uint64_t wb = tile + uint64_t(r) * (N * 16u) + uint64_t(h) * (8u * N);
+        uint acc = 0u, sh = 0u, w = 0u;
+        for (uint e = 0u; e < 64u; ++e) {
+            uint q = qcode(r, h * 64u + e, kv, mask);
+            if (sh + N <= 32u) {
+                acc |= q << sh;
+                sh += N;
+                if (sh == 32u) { U32(wb + w * 4u).v[0] = acc; w += 1u; acc = 0u; sh = 0u; }
+            } else {
+                acc |= q << sh;
+                U32(wb + w * 4u).v[0] = acc;
+                w += 1u;
+                acc = q >> (32u - sh);
+                sh = sh + N - 32u;
+            }
+        }
+    }
+}

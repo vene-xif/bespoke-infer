@@ -1,0 +1,47 @@
+#version 460
+// y[r] = x[r] * rsqrt(mean(x[r]^2) + eps) * w (w optional). One workgroup per row, D <= 3072. The row is loaded once
+// into registers with constant-bound loops, so all loads are in flight together (a runtime-bound loop waits on each).
+// L-005: up to 3 independent (x, y, w) triples share one dispatch (grid.y = count): gl_WorkGroupID.y selects the
+// triple (the loop-control input norms and the post-ctrl_post norms are three rows-shaped norms side by side).
+// Toggle CHERRY_NO_BATCH_NORM=1 restores one dispatch per triple.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t x, y, w, tick, x1, y1, w1, x2, y2, w2;
+    uint n, D, ldx, ldy, count;
+    float eps;
+} p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint n = p.n;
+    if (n == 0u) n = tick_n(p.tick);
+    if (r >= n) return;
+    uint s = gl_WorkGroupID.y;
+    uint64_t xa = p.x, ya = p.y, wa = p.w;
+    if (s == 1u) {
+        xa = p.x1;
+        ya = p.y1;
+        wa = p.w1;
+    } else if (s == 2u) {
+        xa = p.x2;
+        ya = p.y2;
+        wa = p.w2;
+    }
+    uint t = gl_LocalInvocationID.x;
+    F32 x = F32(xa + uint64_t(r) * p.ldx * 4u);
+    F32 y = F32(ya + uint64_t(r) * p.ldy * 4u);
+    float v[12];
+    float s2 = 0.0;
+    for (uint j = 0u; j < 12u; ++j) {
+        uint i = t + 256u * j;
+        v[j] = i < p.D ? x.v[i] : 0.0;
+        s2 += v[j] * v[j];
+    }
+    float tot = wg_sum(s2);
+    float sc = 1.0 / sqrt(tot / float(p.D) + p.eps);
+    F32 wv = F32(wa);
+    for (uint j = 0u; j < 12u; ++j) {
+        uint i = t + 256u * j;
+        if (i < p.D) y.v[i] = (v[j] * sc) * wv.v[i];
+    }
+}

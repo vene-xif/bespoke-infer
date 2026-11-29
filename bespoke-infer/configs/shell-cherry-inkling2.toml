@@ -1,0 +1,42 @@
+# Inkling 2 Mini bundle (cores/cherry-inkling2-vulkan, SPEC v1): bespoke-shell on cherry (RX 6900 XT) with the
+# cherry-inkling2-vulkan core and unsloth's UD-IQ3_XXS GGUF (Mainline_Support layout). Up to 2 concurrent sequences,
+# 262,144-token context; KV recipe `full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16`
+# (kvarn_hi: KVarN v2 BeeLlama-parity + pinned tile-0 sink + default WHT + f16 SWA rings;
+# 0.001183 deep32768 KL vs f16 ref, 0.0256 max KL, 98.64% top-1, 17.10 ms/step at 131k, 0 mismatches spec-check).
+# QSA (L-017/L-017b): the trained v3t indexer and pinned host-RAM KV pool free ~3.7 GiB of VRAM. Two-level KV
+# residency (L-011) detaches/parks idle state and pages into 32 host state slots +
+# 4096 lazily allocated host page slots (~12.6 GiB of the 31 GiB RAM).
+# Speculation (DFlash-2 IQ4_NL-dyn-lite + Adaptive W): incoai/Inkling-2-Mini-DFlash2 5-layer block-diffusion
+# drafter quantized to Dynamic IQ4_NL + on-policy/VENE imatrix (346 MiB vs 502 MiB Q8_0; keeps fc.weight,
+# selector.hidden, blk.0.attn_{q,k,v}, blk.4.ffn_down in Q8_0; fixed 21.9 MiB SWA rings, no 131k ctx ceiling),
+# top_k=32 single-row selector, exact m-row verify, and CHERRY_ADAPTIVE_W=0.45.
+# Verified over 10,240 T=1.0 tokens (16x256 + 12x512): exact parity with Q8_0 (101.8 vs 101.4 MEAN, 99.9 vs 100.2
+# GEO, 6/12 wins, 95% CI [-3.58, +4.79]) while saving 156 MiB VRAM.
+# Web UI and API on :8088 (the shell starts the core on 127.0.0.1:8098).
+
+[shell]
+host = "0.0.0.0"
+port = 8088
+log_dir = "/mnt/dura/inkling/shell-logs"
+default_effort = "high"
+
+[[core]]
+name = "inkling-2-mini"
+command = ["/mnt/dura/inkling/bin/cherry-inkling2-vulkan",
+           "--model", "/mnt/dura/models/inkling2/Inkling-2-Mini-UD-IQ3_XXS.mainline.gguf",
+           "--device", "03:00.0",
+           "--qsa", "/mnt/dura/models/inkling2/qsa-indexer/inkling2-qsa-indexer-v3t.bin",
+           "--ram-kv",
+           "serve", "--addr", "127.0.0.1:{port}", "--name", "{name}", "--hf", "/mnt/dura/models/inkling2/hf",
+           "--slots", "2", "--ctx", "262144", "--kv", "full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16",
+           "--state-slots", "32", "--host-pages", "4096",
+           "--draft", "/mnt/dura/models/inkling2/dflash2-Inkling-2-Mini-IQ4_NL-dyn-lite.gguf", "--draft-max", "7"]
+port = 8098
+load_timeout_s = 600
+[core.env]
+CHERRY_KV = "full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16"
+CHERRY_ADAPTIVE_W = "0.45"
+RUST_LIB_BACKTRACE = "1"
+# 384 MiB pool-sizing reserve: QSA (301 MiB) + Intuit drafter (276 MiB) + bf16 rings leave < 1024
+# pages at 768; with --ram-kv the pool lives in host RAM, so real VRAM free stays > 3 GiB.
+CHERRY_RESERVE_MIB = "384"

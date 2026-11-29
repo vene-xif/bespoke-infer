@@ -553,7 +553,7 @@ pub fn run_job_cached(backend: &mut dyn Backend, job: &Job, cache: &mut crate::p
                 // 32 (token, logit) pairs per row instead of the whole vocabulary.
                 // A dormant lazy grammar (tool_choice auto) masks nothing, unless a draft enters it this round.
                 let use_c = cands_ok
-                    && cons.as_ref().is_none_or(|c| !c.active() && !drafts.iter().any(|&d| c.enters_on(d)));
+                    && cons.as_ref().is_none_or(|c| !c.active() && !c.may_enter_on(&drafts));
                 let tv0 = std::time::Instant::now();
                 let (mut ls, cs) = match if use_c { backend.verify_cands(&rows)? } else { None } {
                     Some(c) => (vec![vec![]; rows.len()], Some(c)),
@@ -917,6 +917,11 @@ pub(crate) fn stop_strings(req: &Value) -> Vec<String> {
     }
 }
 
+/// Byte offset of the first stop string in generated text, or None.
+fn earliest_stop(text: &str, stops: &[String]) -> Option<usize> {
+    stops.iter().filter_map(|s| text.find(s.as_str())).min()
+}
+
 pub(crate) fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -930,18 +935,10 @@ pub(crate) fn submit_ext(st: &AppState, prompt: Vec<u32>, params: SamplerParams,
                          constraint: Option<crate::constrain::Constraint>, n_probs: usize, images: Vec<Vec<u8>>)
           -> Result<(tmpsc::UnboundedReceiver<Result<u32, String>>, StatsSlot, ProbsSlot), Response> {
     let (tx, rx) = tmpsc::unbounded_channel();
-    // turn markers: ChatML's <|im_start|>, Ling's <role>, Inkling's non-assistant message starts
-    // (an Inkling reply is several model messages; use the last non-assistant start as the turn boundary)
+    // turn markers: Qwen's <|im_start|>; Inkling's non-assistant message starts (a reply is several model messages)
     let marks: Vec<u32> = match st.tok.token_id("<|im_start|>") {
         Some(im) => vec![im],
-        None => {
-            let mut m: Vec<u32> = ["<|message_user|>", "<|message_tool|>", "<|message_system|>"]
-                .iter().filter_map(|t| st.tok.token_id(t)).collect();
-            if crate::parse::dialect() == crate::parse::Dialect::Ling {
-                m.extend(st.tok.token_id("<role>"));
-            }
-            m
-        }
+        None => ["<|message_user|>", "<|message_tool|>", "<|message_system|>"].iter().filter_map(|t| st.tok.token_id(t)).collect(),
     };
     let is_mark = |t: &u32| marks.contains(t);
     let turn_start = if marks.is_empty() { None } else { prompt.iter().rposition(is_mark) };
@@ -980,6 +977,17 @@ impl Detok {
         let text = tok.decode(&self.ids).unwrap_or_default();
         // Hold back an incomplete UTF-8 sequence (decoded as U+FFFD at the end).
         if text.ends_with('\u{FFFD}') || text.len() < self.emitted {
+            return String::new();
+        }
+        let new = text[self.emitted..].to_owned();
+        self.emitted = text.len();
+        new
+    }
+
+    /// Emit the held-back tail at stream/response end, including a trailing partial UTF-8 sequence (U+FFFD).
+    fn flush(&mut self, tok: &Tokenizer) -> String {
+        let text = tok.decode(&self.ids).unwrap_or_default();
+        if text.len() <= self.emitted {
             return String::new();
         }
         let new = text[self.emitted..].to_owned();
@@ -1048,6 +1056,9 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
         if let Some(t) = toks.hy4.as_ref().and_then(|h| h.one_start) {
             params.logit_bias.push((t, f32::NEG_INFINITY));
         }
+        if let Some(t) = toks.inkling.as_ref().and_then(|i| i.invoke_tool) {
+            params.logit_bias.push((t, f32::NEG_INFINITY));
+        }
     }
     let max_tokens = req.get("max_completion_tokens").or_else(|| req.get("max_tokens")).and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(st.default_max_tokens);
     let max_tokens = crate::request::clamp_max_tokens(max_tokens, n_prompt, st.n_ctx);
@@ -1056,8 +1067,28 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
     let (want_lp, n_top) = logprobs_request(&req);
     if max_tokens == 0 {
         // a zero-token generation never reaches the engine (no prefill, no sampling)
+        let id = format!("chatcmpl-{:x}", rand_id());
+        let created = now();
+        if stream {
+            let want_usage = req.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false);
+            let (etx, erx) = tmpsc::unbounded_channel::<Result<SseEvent, std::convert::Infallible>>();
+            let fin = json!({
+                "id": id, "object": "chat.completion.chunk", "created": created, "model": st.model_name,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]
+            });
+            let _ = etx.send(Ok(SseEvent::default().data(fin.to_string())));
+            if want_usage {
+                let u = json!({
+                    "id": id, "object": "chat.completion.chunk", "created": created, "model": st.model_name,
+                    "choices": [], "usage": usage_json(n_prompt, 0, &None)
+                });
+                let _ = etx.send(Ok(SseEvent::default().data(u.to_string())));
+            }
+            let _ = etx.send(Ok(SseEvent::default().data("[DONE]")));
+            return Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(erx)).keep_alive(KeepAlive::default()).into_response();
+        }
         return Json(json!({
-            "id": format!("chatcmpl-{:x}", rand_id()), "object": "chat.completion", "created": now(), "model": st.model_name,
+            "id": id, "object": "chat.completion", "created": created, "model": st.model_name,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "length"}],
             "usage": usage_json(n_prompt, 0, &None)
         }))
@@ -1100,26 +1131,42 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
             let _ = etx.send(Ok(chunk(json!({"role": "assistant", "content": ""}), None)));
             let mut finish = "stop";
             let mut stopped = false;
-            let emit = |evs: Vec<Event>, n_tool: &mut usize, content_so_far: &mut String, stopped: &mut bool| {
+            let mut emitted_len = 0usize;
+            let max_stop_hold = stops.iter().map(|s| s.len().saturating_sub(1)).max().unwrap_or(0);
+            let emit = |evs: Vec<Event>, n_tool: &mut usize, content_so_far: &mut String, emitted_len: &mut usize, stopped: &mut bool| {
                 for ev in evs {
                     match ev {
                         Event::Reasoning(r) => {
+                            if *emitted_len < content_so_far.len() {
+                                let _ = etx.send(Ok(chunk(json!({"content": &content_so_far[*emitted_len..]}), None)));
+                                *emitted_len = content_so_far.len();
+                            }
                             let _ = etx.send(Ok(chunk(json!({"reasoning_content": r}), None)));
                         }
                         Event::Content(c) => {
                             content_so_far.push_str(&c);
-                            if let Some(s) = stops.iter().find(|s| content_so_far.contains(s.as_str())) {
-                                let cut = content_so_far.find(s.as_str()).unwrap();
-                                let keep = c.len().saturating_sub(content_so_far.len() - cut);
-                                if keep > 0 {
-                                    let _ = etx.send(Ok(chunk(json!({"content": &c[..keep]}), None)));
+                            if let Some(cut) = stops.iter().filter_map(|s| content_so_far.find(s.as_str())).min() {
+                                if cut > *emitted_len {
+                                    let _ = etx.send(Ok(chunk(json!({"content": &content_so_far[*emitted_len..cut]}), None)));
+                                    *emitted_len = cut;
                                 }
                                 *stopped = true;
                                 return;
                             }
-                            let _ = etx.send(Ok(chunk(json!({"content": c}), None)));
+                            let mut safe = content_so_far.len().saturating_sub(max_stop_hold);
+                            while safe > *emitted_len && !content_so_far.is_char_boundary(safe) {
+                                safe -= 1;
+                            }
+                            if safe > *emitted_len {
+                                let _ = etx.send(Ok(chunk(json!({"content": &content_so_far[*emitted_len..safe]}), None)));
+                                *emitted_len = safe;
+                            }
                         }
                         Event::ToolCall { name, arguments } => {
+                            if *emitted_len < content_so_far.len() {
+                                let _ = etx.send(Ok(chunk(json!({"content": &content_so_far[*emitted_len..]}), None)));
+                                *emitted_len = content_so_far.len();
+                            }
                             let call = openai_tool_call(*n_tool, &format!("call_{:x}", rand_id()), &name, &arguments);
                             *n_tool += 1;
                             let _ = etx.send(Ok(chunk(json!({"tool_calls": [call]}), None)));
@@ -1143,7 +1190,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
                             }
                         }
                         let txt = detok.push(&st2.tok, t);
-                        emit(parser.feed(&txt), &mut n_tool, &mut content_so_far, &mut stopped);
+                        emit(parser.feed(&txt), &mut n_tool, &mut content_so_far, &mut emitted_len, &mut stopped);
                         if stopped {
                             break;
                         }
@@ -1155,7 +1202,16 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
                 }
             }
             if !stopped {
-                emit(parser.finish(), &mut n_tool, &mut content_so_far, &mut stopped);
+                let tail = detok.flush(&st2.tok);
+                if !tail.is_empty() {
+                    emit(parser.feed(&tail), &mut n_tool, &mut content_so_far, &mut emitted_len, &mut stopped);
+                }
+            }
+            if !stopped {
+                emit(parser.finish(), &mut n_tool, &mut content_so_far, &mut emitted_len, &mut stopped);
+                if !stopped && emitted_len < content_so_far.len() {
+                    let _ = etx.send(Ok(chunk(json!({"content": &content_so_far[emitted_len..]}), None)));
+                }
             }
             if n_tool > 0 {
                 finish = "tool_calls";
@@ -1171,41 +1227,64 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
             )));
             let _ = etx.send(Ok(SseEvent::default().data("[DONE]")));
         });
-        // keep-alive comments every 3 s: a long prefill sends nothing else, and agent clients with short idle timeouts
-        // (Hermes) gave up mid-prefill with the 15 s default
-        return Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(erx))
-            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(3)))
-            .into_response();
+        return Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(erx)).keep_alive(KeepAlive::default()).into_response();
     }
 
-    // Non-streaming.
+    // Non-streaming. Feed the parser incrementally so stop strings match assistant content (not reasoning),
+    // cancel the worker immediately on a hit, and never parse post-stop tool calls.
     let mut ids = vec![];
+    let mut detok = Detok { ids: vec![], emitted: 0 };
+    let mut parser = Parser::new(in_reasoning, tools_owned.as_ref());
+    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), vec![]);
+    let mut stopped_by_str = false;
+    let apply = |evs: Vec<Event>, reasoning: &mut String, content: &mut String, calls: &mut Vec<Value>, stopped: &mut bool| {
+        for ev in evs {
+            if *stopped {
+                break;
+            }
+            match ev {
+                Event::Reasoning(r) => reasoning.push_str(&r),
+                Event::Content(c) => {
+                    content.push_str(&c);
+                    if let Some(cut) = earliest_stop(content, &stops) {
+                        content.truncate(cut);
+                        *stopped = true;
+                        break;
+                    }
+                }
+                Event::ToolCall { name, arguments } => {
+                    let n = calls.len();
+                    calls.push(openai_tool_call(n, &format!("call_{:x}", rand_id()), &name, &arguments));
+                }
+            }
+        }
+    };
     while let Some(msg) = rx.recv().await {
         match msg {
-            Ok(t) => ids.push(t),
+            Ok(t) => {
+                ids.push(t);
+                let chunk = detok.push(&st.tok, t);
+                if !chunk.is_empty() {
+                    apply(parser.feed(&chunk), &mut reasoning, &mut content, &mut calls, &mut stopped_by_str);
+                    if stopped_by_str {
+                        break; // drop rx: the worker ends at its next send
+                    }
+                }
+            }
             Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
         }
     }
-    let text = st.tok.decode(&ids).unwrap_or_default();
-    let mut parser = Parser::new(in_reasoning, tools_owned.as_ref());
-    let mut evs = parser.feed(&text);
-    evs.extend(parser.finish());
-    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), vec![]);
-    for ev in evs {
-        match ev {
-            Event::Reasoning(r) => reasoning.push_str(&r),
-            Event::Content(c) => content.push_str(&c),
-            Event::ToolCall { name, arguments } => {
-                let n = calls.len();
-                calls.push(openai_tool_call(n, &format!("call_{:x}", rand_id()), &name, &arguments));
-            }
+    drop(rx);
+    if !stopped_by_str {
+        let tail = detok.flush(&st.tok);
+        if !tail.is_empty() {
+            apply(parser.feed(&tail), &mut reasoning, &mut content, &mut calls, &mut stopped_by_str);
         }
     }
-    let mut finish = if ids.len() >= max_tokens { "length" } else { "stop" };
-    if let Some(cut) = stops.iter().filter_map(|s| content.find(s.as_str())).min() {
-        content.truncate(cut);
-        finish = "stop";
+    if !stopped_by_str {
+        apply(parser.finish(), &mut reasoning, &mut content, &mut calls, &mut stopped_by_str);
     }
+    let mut finish = if stopped_by_str { "stop" } else if ids.len() >= max_tokens { "length" } else { "stop" };
     let content = content.trim().to_owned();
     let mut msg = json!({"role": "assistant", "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { Value::String(content) }});
     if !reasoning.is_empty() {
@@ -1221,9 +1300,10 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
     let timings = timings_json(&stats.lock().unwrap());
     let mut choice = json!({"index": 0, "message": msg, "finish_reason": finish});
     if want_lp {
-        // one entry per emitted token, plus the EOS that ended generation (OpenAI includes it in content)
+        // one entry per emitted token, plus the EOS that ended generation (capped to ids.len() on stop-string break)
         let p = probs.lock().unwrap();
-        choice["logprobs"] = json!({"content": p.iter().map(|tp| lp_entry(&st.tok, tp, n_top)).collect::<Vec<Value>>(), "refusal": Value::Null});
+        let n_lp = if stopped_by_str { ids.len().min(p.len()) } else { p.len().min(ids.len() + 1) };
+        choice["logprobs"] = json!({"content": p.iter().take(n_lp).map(|tp| lp_entry(&st.tok, tp, n_top)).collect::<Vec<Value>>(), "refusal": Value::Null});
     }
     Json(json!({
         "id": id, "object": "chat.completion", "created": created, "model": model,
@@ -1269,32 +1349,46 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
         Err(r) => return r,
     };
     let mut ids = vec![];
+    let mut detok = Detok { ids: vec![], emitted: 0 };
+    let mut text = String::new();
     while let Some(msg) = rx.recv().await {
         match msg {
-            Ok(t) => ids.push(t),
+            Ok(t) => {
+                ids.push(t);
+                text.push_str(&detok.push(&st.tok, t));
+                if !stops.is_empty() && earliest_stop(&text, &stops).is_some() {
+                    break; // drop rx: the worker ends at its next send
+                }
+            }
             Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
         }
     }
-    let mut text = st.tok.decode(&ids).unwrap_or_default();
+    drop(rx);
+    text.push_str(&detok.flush(&st.tok));
+    let stopped_by_str = earliest_stop(&text, &stops).is_some();
     let mut finish = if ids.len() >= max_tokens { "length" } else { "stop" };
-    if let Some(cut) = stops.iter().filter_map(|s| text.find(s.as_str())).min() {
+    if let Some(cut) = earliest_stop(&text, &stops) {
         text.truncate(cut);
         finish = "stop";
     }
     let mut choice = json!({"index": 0, "text": text, "finish_reason": finish});
     if want_lp {
         // llama.cpp / OpenAI text-completion logprobs shape; the entry past the last emitted token is the
-        // EOS that ended generation (llama.cpp semantics: its distribution is recorded as well)
+        // EOS that ended generation (capped to ids.len() on stop-string break so arrays never diverge)
         let p = probs.lock().unwrap();
-        let mut offs: Vec<usize> = Vec::with_capacity(ids.len() + 1);
+        let n_lp = if stopped_by_str { ids.len().min(p.len()) } else { p.len().min(ids.len() + 1) };
+        let mut offs: Vec<usize> = Vec::with_capacity(n_lp);
         let mut cur = 0usize;
-        for i in 0..ids.len() {
+        for i in 0..ids.len().min(n_lp) {
             offs.push(cur);
             cur = st.tok.decode(&ids[..=i]).unwrap_or_default().len();
         }
-        offs.push(cur);
+        if n_lp > ids.len() {
+            offs.push(cur); // the final entry is the EOS recorded when generation ended on a stop token
+        }
         let top_maps: Vec<Value> = p
             .iter()
+            .take(n_lp)
             .map(|tp| {
                 let mut m = serde_json::Map::new();
                 let mut push = |id: u32, lp: f32| {
@@ -1310,8 +1404,8 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
             })
             .collect();
         choice["logprobs"] = json!({
-            "tokens": p.iter().map(|tp| st.tok.decode(&[tp.chosen]).unwrap_or_default()).collect::<Vec<String>>(),
-            "token_logprobs": p.iter().map(|tp| tp.logprob).collect::<Vec<f32>>(),
+            "tokens": p.iter().take(n_lp).map(|tp| st.tok.decode(&[tp.chosen]).unwrap_or_default()).collect::<Vec<String>>(),
+            "token_logprobs": p.iter().take(n_lp).map(|tp| tp.logprob).collect::<Vec<f32>>(),
             "top_logprobs": top_maps,
             "text_offset": offs,
         });
@@ -1383,6 +1477,149 @@ mod tests {
         let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, prev_turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default(), progress: None, images: vec![] };
         let s = run_job(&mut b, &job).unwrap();
         assert_eq!(s.reused_tokens, 6);
+    }
+    use axum::extract::State;
+    use axum::Json;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Byte-level BPE with no merges: token id == byte value, so tests can hand-pick byte sequences.
+    fn toy_tokenizer() -> crate::text::Tokenizer {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let byte_char = |b: u8| {
+            let printable = |x: u8| (33..=126).contains(&x) || (161..=172).contains(&x) || x >= 174;
+            if printable(b) { b as char } else { char::from_u32(256 + (0..b).filter(|&x| !printable(x)).count() as u32).unwrap() }
+        };
+        let mut vocab = serde_json::Map::new();
+        for b in 0..=255u8 {
+            vocab.insert(byte_char(b).to_string(), json!(b));
+        }
+        vocab.insert("<unk>".into(), json!(256));
+        let spec = json!({
+            "version": "1.0",
+            "model": {"type": "BPE", "vocab": vocab, "merges": [], "unk_token": "<unk>"},
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}
+        });
+        let dir = std::env::temp_dir().join(format!("bespoke-sdk-serve-tok-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tokenizer.json");
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let t = crate::text::Tokenizer::open(&dir).unwrap();
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_dir(dir);
+        t
+    }
+
+    /// State with a worker that emits `tokens` (ids are bytes), records their probs, and reports whether the client
+    /// dropped the receiver before it had sent everything.
+    fn served(bytes: Vec<u8>, eos_extra: bool) -> (Arc<AppState>, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let tokens: Vec<u32> = bytes.into_iter().map(u32::from).collect();
+        let (jtx, jrx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let st = Arc::new(AppState {
+            vision: false,
+            model_name: "test".into(),
+            tpl: crate::text::ChatTemplate::from_source("{{ messages[-1].content }}".into()).unwrap(),
+            tok: toy_tokenizer(),
+            jobs: Mutex::new(jtx),
+            eos_ids: vec![],
+            defaults: SamplerParams::default(),
+            default_max_tokens: 16,
+            default_thinking: false,
+            n_ctx: 1024,
+            grammar: None,
+            health: Arc::new(Mutex::new(crate::contract::Health::Ready)),
+            caps: json!({}),
+        });
+        let c = cancelled.clone();
+        let h = std::thread::spawn(move || {
+            let Ok(job) = jrx.recv() else { return };
+            if job.n_probs > 0 {
+                let mut p = job.probs.lock().unwrap();
+                for &t in &tokens {
+                    p.push(TokenProbs { chosen: t, logprob: -0.5, top: vec![(t, -0.5)] });
+                }
+                if eos_extra {
+                    p.push(TokenProbs { chosen: 999, logprob: -0.1, top: vec![(999, -0.1)] });
+                }
+            }
+            for &t in &tokens {
+                if job.out.send(Ok(t)).is_err() {
+                    break;
+                }
+            }
+            *job.stats.lock().unwrap() = Some(JobStats { prompt_tokens: 1, generated: tokens.len(), ..Default::default() });
+            let t0 = Instant::now();
+            while !job.out.is_closed() && t0.elapsed() < Duration::from_millis(500) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            c.store(job.out.is_closed(), Ordering::SeqCst);
+        });
+        (st, cancelled, h)
+    }
+
+    async fn body(r: Response) -> Value {
+        serde_json::from_slice(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn detok_flush_emits_held_back_utf8() {
+        let tok = toy_tokenizer();
+        let mut d = Detok { ids: vec![], emitted: 0 };
+        assert_eq!(d.push(&tok, 0xE2), "");
+        assert_eq!(d.push(&tok, 0x82), "");
+        assert_eq!(d.flush(&tok), "\u{FFFD}");
+        assert_eq!(d.flush(&tok), "");
+        let mut d = Detok { ids: vec![], emitted: 0 };
+        assert_eq!(d.push(&tok, 0xE2), "");
+        assert_eq!(d.push(&tok, 0x82), "");
+        assert_eq!(d.push(&tok, 0xAC), "€");
+        assert_eq!(d.flush(&tok), "");
+    }
+
+    #[tokio::test]
+    async fn chat_stops_before_post_stop_tool_call() {
+        let _d = crate::DialectGuard::set(crate::parse::Dialect::Qwen);
+        let (st, cancelled, h) = served(b"aSTOP<tool_call><function=f>x</function></tool_call>".to_vec(), false);
+        let v = body(chat(State(st), Json(json!({"messages": [{"role": "user", "content": "a"}], "stop": ["STOP"]}))).await).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        assert_eq!(v["choices"][0]["message"]["content"], "a");
+        assert!(v["choices"][0]["message"].get("tool_calls").is_none());
+        assert_eq!(v["usage"]["completion_tokens"], 5); // "aSTOP": no post-stop tokens counted
+        h.join().unwrap();
+        assert!(cancelled.load(Ordering::SeqCst), "worker kept generating after the stop matched");
+    }
+
+    #[tokio::test]
+    async fn completion_logprobs_offsets_follow_recorded_entries() {
+        let _d = crate::DialectGuard::set(crate::parse::Dialect::Qwen);
+        let (st, _, h) = served(b"abcd".to_vec(), false);
+        let v = body(completions(State(st), Json(json!({"prompt": "a", "max_tokens": 4, "logprobs": 1}))).await).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "length");
+        assert_eq!(v["choices"][0]["logprobs"]["tokens"].as_array().unwrap().len(), 4);
+        assert_eq!(v["choices"][0]["logprobs"]["text_offset"].as_array().unwrap().len(), 4);
+        h.join().unwrap();
+        let (st, _, h) = served(b"abc".to_vec(), true);
+        let v = body(completions(State(st), Json(json!({"prompt": "a", "max_tokens": 10, "logprobs": 1}))).await).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        assert_eq!(v["choices"][0]["logprobs"]["tokens"].as_array().unwrap().len(), 4); // 3 + EOS
+        assert_eq!(v["choices"][0]["logprobs"]["text_offset"].as_array().unwrap().len(), 4);
+        h.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_emits_held_back_suffix_before_finish() {
+        let _d = crate::DialectGuard::set(crate::parse::Dialect::Qwen);
+        let (st, _, h) = served(vec![0xE2, 0x82], false); // incomplete UTF-8: held back by Detok::push
+        let r = chat(State(st), Json(json!({"messages": [{"role": "user", "content": "a"}], "stream": true}))).await;
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let s = String::from_utf8_lossy(&bytes).to_string();
+        let tail = s.find("\"content\":\"\u{FFFD}\"").unwrap_or_else(|| panic!("no flushed tail: {s}"));
+        let fin = s.find("\"finish_reason\":\"stop\"").unwrap();
+        assert!(tail < fin, "{s}");
+        h.join().unwrap();
     }
 }
 

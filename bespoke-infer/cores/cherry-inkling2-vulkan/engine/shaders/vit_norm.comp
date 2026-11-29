@@ -1,0 +1,24 @@
+#version 460
+// Vision LayerNorm (NORM_TYPE_NORMAL, mtmd-graph build_norm): y = (x - mean) / sqrt(var + eps) * w + b per row.
+// One workgroup per row, D threads (D = 1024 for the ViT).
+#include "common.glsl"
+layout(local_size_x = 1024) in;
+layout(constant_id = 0) const uint D = 1024u;
+layout(push_constant, scalar) uniform P {
+    uint64_t x, w, b, y;
+    float eps;
+} p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint i = gl_LocalInvocationID.x;
+    float v = ldf(p.x, uint64_t(r) * D + i);
+    float s = wg_sum(v);
+    float sq = wg_sum(v * v);
+    float mean = s / float(D);
+    float var = sq / float(D) - mean * mean;
+    float inv = inversesqrt(var + p.eps);
+    float a = (v - mean) * inv;
+    if (p.w != 0ul) a *= ldf(p.w, i);
+    if (p.b != 0ul) a += ldf(p.b, i);
+    stf(p.y, uint64_t(r) * D + i, a);
+}

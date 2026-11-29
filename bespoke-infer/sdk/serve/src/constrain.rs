@@ -39,22 +39,11 @@ pub struct SpecialToks {
     /// Hy4 markup (`hy4` set): one call `<tool_call:opensource>` … `</tool_call:opensource>`, arguments as
     /// `<arg_key:opensource>`k`</arg_key:opensource><arg_value:opensource>`v`</arg_value:opensource>`
     pub hy4: Option<Hy4Toks>,
-    /// Ling markup (`ling` set): `<tool_call>NAME` (`\n<arg_key>`k`</arg_key>\n<arg_value>`v`</arg_value>`)* `\n</tool_call>`
-    /// (GLM-4.7 style, as Ling's chat template renders calls; the markers are single added tokens)
-    pub ling: Option<LingToks>,
     /// Inkling markup (`inkling` set): a reply is message bodies each opened by a content-kind marker
     /// (`<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`) and closed by
     /// `<|end_message|>`. `parse::feed_inkling` discards output outside those markers, so a grammar that
     /// doesn't emit the envelope produces an empty reply (LOG L-013: `response_format` JSON came back empty).
     pub inkling: Option<InklingToks>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct LingToks {
-    pub key_start: Option<u32>,
-    pub key_end: Option<u32>,
-    pub val_start: Option<u32>,
-    pub val_end: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -109,16 +98,6 @@ impl GrammarFactory {
                     val_start: added("<arg_value:opensource>"),
                     val_end: added("</arg_value:opensource>"),
                 }),
-                ling: None,
-                inkling: None,
-            }
-        } else if added("<arg_key>").is_some() && added("<|role_end|>").is_some() {
-            SpecialToks {
-                think_end: added("</think>"),
-                call_start: added("<tool_call>"),
-                call_end: added("</tool_call>"),
-                hy4: None,
-                ling: Some(LingToks { key_start: added("<arg_key>"), key_end: added("</arg_key>"), val_start: added("<arg_value>"), val_end: added("</arg_value>") }),
                 inkling: None,
             }
         } else if added("<|content_thinking|>").is_some() {
@@ -129,7 +108,6 @@ impl GrammarFactory {
                 call_start: None,
                 call_end: None,
                 hy4: None,
-                ling: None,
                 inkling: Some(InklingToks {
                     content_text: added("<|content_text|>"),
                     content_thinking: added("<|content_thinking|>"),
@@ -138,7 +116,7 @@ impl GrammarFactory {
                 }),
             }
         } else {
-            SpecialToks { think_end: added("</think>"), call_start: added("<tool_call>"), call_end: added("</tool_call>"), hy4: None, ling: None, inkling: None }
+            SpecialToks { think_end: added("</think>"), call_start: added("<tool_call>"), call_end: added("</tool_call>"), hy4: None, inkling: None }
         };
         Ok(GrammarFactory { factory, toks })
     }
@@ -190,6 +168,23 @@ impl Constraint {
     /// Whether committing `tok` would enter the grammar (so the following positions need masks).
     pub fn enters_on(&self, tok: u32) -> bool {
         self.lazy.is_some_and(|l| l.think_end.is_none() && tok == l.trigger)
+    }
+
+    /// Whether committing a draft sequence could enter the grammar mid-round (including crossing `think_end`
+    /// followed by `trigger` inside the same speculative verify round).
+    pub fn may_enter_on(&self, drafts: &[u32]) -> bool {
+        let Some(l) = self.lazy else { return false };
+        let mut seen_think_end = l.think_end.is_none();
+        for &tok in drafts {
+            if !seen_think_end {
+                if Some(tok) == l.think_end {
+                    seen_think_end = true;
+                }
+            } else if tok == l.trigger {
+                return true;
+            }
+        }
+        false
     }
 
     /// Set every token the grammar doesn't allow next to -inf.
@@ -296,6 +291,7 @@ fn tool_rules_hy4(i: usize, tool: &Value, h: &Hy4Toks, rules: &mut Vec<String>) 
                 body.push(if required.contains(&p.as_str()) { rule } else { format!("{rule}?") });
             }
         }
+        _ if params.and_then(|x| x.get("additionalProperties")).and_then(|v| v.as_bool()) == Some(false) => {}
         _ => {
             rules.push(format!("pa_{i}: {ks} /[A-Za-z0-9_.\\-]+/ {ke} {vs} va_{i} {ve}"));
             rules.push(format!("va_{i}: /(.|\\n)*/"));
@@ -313,70 +309,10 @@ fn tool_rules_hy4(i: usize, tool: &Value, h: &Hy4Toks, rules: &mut Vec<String>) 
     Ok(rule)
 }
 
-/// Ling's call for one tool: `<tool_call>NAME` (ws `<arg_key>`k`</arg_key>` ws `<arg_value>`v`</arg_value>`)* ws
-/// `</tool_call>` — the template writes "\n" where `ws` is (any whitespace allowed, so the grammar does not force it).
-fn tool_rules_ling(i: usize, tool: &Value, toks: &SpecialToks, l: &LingToks, rules: &mut Vec<String>) -> Result<String> {
-    let f = tool.get("function").unwrap_or(tool);
-    let name = f.get("name").and_then(|n| n.as_str()).ok_or_else(|| anyhow!("tool without a name"))?;
-    let params = f.get("parameters");
-    let props = params.and_then(|p| p.get("properties")).and_then(|p| p.as_object());
-    let required: Vec<&str> = params
-        .and_then(|p| p.get("required"))
-        .and_then(|r| r.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-        .unwrap_or_default();
-    let (ks, ke, vs, ve) = (
-        SpecialToks::piece(l.key_start, "<arg_key>"),
-        SpecialToks::piece(l.key_end, "</arg_key>"),
-        SpecialToks::piece(l.val_start, "<arg_value>"),
-        SpecialToks::piece(l.val_end, "</arg_value>"),
-    );
-    if !rules.iter().any(|r| r.starts_with("lws:")) {
-        rules.push("lws: /[ \\t\\r\\n]*/".into());
-    }
-    let mut body = vec![];
-    match props {
-        Some(props) if !props.is_empty() => {
-            for (j, (p, schema)) in props.iter().enumerate() {
-                let head = format!("lws {ks} {} {ke} lws {vs}", lit(p));
-                let rule = format!("p_{i}_{j}");
-                if let Some(e) = schema.get("enum").and_then(|e| e.as_array()).filter(|_| is_string_schema(schema)) {
-                    let alts: Vec<String> = e.iter().filter_map(|v| v.as_str()).map(lit).collect();
-                    rules.push(format!("{rule}: {head} ({}) {ve}", alts.join(" | ")));
-                } else if is_string_schema(schema) {
-                    rules.push(format!("{rule}: {head} v_{i}_{j} {ve}"));
-                    rules.push(format!("v_{i}_{j}: /(.|\\n)*/"));
-                } else {
-                    rules.push(format!("{rule}: {head} j_{i}_{j} {ve}"));
-                    rules.push(format!("j_{i}_{j}: %json {}", serde_json::to_string(schema)?));
-                }
-                body.push(if required.contains(&p.as_str()) { rule } else { format!("{rule}?") });
-            }
-        }
-        _ => {
-            rules.push(format!("pa_{i}: lws {ks} /[A-Za-z0-9_.\\-]+/ {ke} lws {vs} va_{i} {ve}"));
-            rules.push(format!("va_{i}: /(.|\\n)*/"));
-            body.push(format!("pa_{i}*"));
-        }
-    }
-    let rule = format!("call_{i}");
-    rules.push(format!(
-        "{rule}: {} {} {} lws {}",
-        SpecialToks::piece(toks.call_start, "<tool_call>"),
-        lit(name),
-        body.join(" "),
-        SpecialToks::piece(toks.call_end, "</tool_call>")
-    ));
-    Ok(rule)
-}
-
 /// Lark rules for one tool's call; returns the call rule's name.
 fn tool_rules(i: usize, tool: &Value, toks: &SpecialToks, rules: &mut Vec<String>) -> Result<String> {
     if let Some(h) = &toks.hy4 {
         return tool_rules_hy4(i, tool, h, rules);
-    }
-    if let Some(l) = &toks.ling {
-        return tool_rules_ling(i, tool, toks, l, rules);
     }
     let f = tool.get("function").unwrap_or(tool);
     let name = f.get("name").and_then(|n| n.as_str()).ok_or_else(|| anyhow!("tool without a name"))?;
@@ -406,6 +342,7 @@ fn tool_rules(i: usize, tool: &Value, toks: &SpecialToks, rules: &mut Vec<String
                 body.push(if required.contains(&p.as_str()) { rule } else { format!("{rule}?") });
             }
         }
+        _ if params.and_then(|x| x.get("additionalProperties")).and_then(|v| v.as_bool()) == Some(false) => {}
         _ => {
             // No schema: any parameters, raw values.
             rules.push(format!("pa_{i}: \"<parameter=\" /[A-Za-z0-9_.\\-]+/ \">\\n\" va_{i}"));
@@ -477,7 +414,7 @@ pub fn grammar(spec: &Spec) -> Result<Option<Built>> {
             for (i, t) in chosen {
                 let f = t.get("function").unwrap_or(t);
                 let name = f.get("name").and_then(|x| x.as_str()).ok_or_else(|| anyhow!("tool {i} has no name"))?;
-                let env = json!({"type": "object", "properties": {"name": {"enum": [name]}, "args": f.get("parameters").cloned().unwrap_or_else(|| json!({}))}, "required": ["name", "args"]});
+                let env = json!({"type": "object", "properties": {"name": {"enum": [name]}, "args": f.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object"}))}, "required": ["name", "args"]});
                 let rule = format!("call_{i}");
                 rules.push(format!(
                     "{rule}: {} %json {} {}",
@@ -505,13 +442,6 @@ pub fn grammar(spec: &Spec) -> Result<Option<Built>> {
                     rules.push(format!("calls: {s0} call+ {s1}"));
                 } else {
                     rules.push(format!("calls: {s0} call {s1}"));
-                }
-            } else if spec.toks.ling.is_some() {
-                // Ling: calls one after another, newline-separated (the template); whitespace not forced
-                if spec.parallel_tool_calls && only.is_none() {
-                    rules.push("calls: call (lws call)*".into());
-                } else {
-                    rules.push("calls: call".into());
                 }
             } else if spec.parallel_tool_calls && only.is_none() {
                 rules.push("calls: call (\"\\n\" call)*".into());
@@ -566,21 +496,6 @@ mod tests {
     }
 
     #[test]
-    fn ling_tool_grammar() {
-        let tools = json!([{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object",
-            "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}}]);
-        let mut sp = spec(None, Some(&tools), None, true);
-        sp.toks = SpecialToks { think_end: Some(156904), call_start: Some(156896), call_end: Some(156897), hy4: None,
-                                ling: Some(LingToks { key_start: Some(156905), key_end: Some(156906), val_start: Some(156907), val_end: Some(156908) }), inkling: None };
-        let b = grammar(&sp).unwrap().unwrap();
-        assert!(b.lazy.is_some(), "auto with tools is lazy");
-        assert!(!b.lark.contains("<function="), "no Qwen3-Coder markup for Ling:\n{}", b.lark);
-        assert!(b.lark.contains("<[156896]> \"get_weather\""), "{}", b.lark);
-        assert!(b.lark.contains("lws <[156905]> \"city\" <[156906]> lws <[156907]>"), "{}", b.lark);
-        assert!(b.lark.contains("calls: call (lws call)*"), "{}", b.lark);
-    }
-
-    #[test]
     fn grammar_shapes() {
         assert!(grammar(&spec(None, None, None, true)).unwrap().is_none());
         let rf = json!({"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object", "properties": {"a": {"type": "integer"}}}}});
@@ -596,13 +511,35 @@ mod tests {
         // auto: lazy, only with a <tool_call> token; "none" stays unconstrained.
         assert!(grammar(&spec(None, Some(&tools), None, true)).unwrap().is_none());
         let mut sp = spec(None, Some(&tools), None, true);
-        sp.toks = SpecialToks { think_end: Some(7), call_start: Some(8), call_end: Some(9), hy4: None, ling: None, inkling: None };
+        sp.toks = SpecialToks { think_end: Some(7), call_start: Some(8), call_end: Some(9), hy4: None, inkling: None };
         let b = grammar(&sp).unwrap().unwrap();
         assert_eq!(b.lazy, Some(Lazy { trigger: 8, think_end: Some(7) }));
         assert!(b.lark.starts_with("start: calls\n"), "{}", b.lark);
         let none = json!("none");
         sp.tool_choice = Some(&none);
         assert!(grammar(&sp).unwrap().is_none());
+    }
+
+    #[test]
+    fn closed_zero_parameter_tools_have_no_wildcard() {
+        let closed = json!({"type": "object", "properties": {}, "additionalProperties": false});
+        let tool = json!({"type": "function", "function": {"name": "noop", "parameters": closed}});
+        for hy4 in [false, true] {
+            let mut rules = vec![];
+            let call = if hy4 {
+                tool_rules_hy4(0, &tool, &Hy4Toks::default(), &mut rules)
+            } else {
+                tool_rules(0, &tool, &SpecialToks::default(), &mut rules)
+            }
+            .unwrap();
+            assert_eq!(call, "call_0");
+            assert!(!rules.iter().any(|r| r.contains("pa_0") || r.contains("va_0")), "hy4 {hy4}: {rules:?}");
+        }
+        // An open empty schema still permits arbitrary parameters (the previous behaviour).
+        let open = json!({"type": "object", "properties": {}});
+        let mut rules = vec![];
+        tool_rules(0, &json!({"function": {"name": "any", "parameters": open}}), &SpecialToks::default(), &mut rules).unwrap();
+        assert!(rules.iter().any(|r| r.contains("pa_0")));
     }
 
     // Inkling: `parse::feed_inkling` discards output outside the content-marker envelope, so every grammar

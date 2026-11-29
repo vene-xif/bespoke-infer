@@ -1,0 +1,61 @@
+#version 460
+// DSpark/DFlash-2 context injection write-out: one workgroup per (row, head).
+// mode K: per-head RMSNorm + NeoX RoPE, then q8_0 into the layer's K plane at the row's token position.
+// mode V: plain q8_0 into the V plane (no norm, no rope).
+// Position comes from the batch tick (row_pos); the KV slot is `pos` (linear) or `pos % ring_cells` (ring).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint MODE = 0u;    // 0 = K (norm+rope+q8), 1 = V (q8)
+layout(push_constant, scalar) uniform P {
+    uint64_t x;      // f32 [rows][1024]
+    uint64_t w;      // k_norm [128]
+    uint64_t kv;     // plane base (K or V), row-major [slot][8][136]
+    uint64_t tick, spec;
+    uint ring;       // 1: slot = pos % ring_cells; 0: slot = pos
+    uint ring_cells; // 1056 stock / 2112 DFlash-2
+    uint stride;     // x row stride (floats)
+    uint cap;        // plane capacity: positions >= cap are not stored
+    float eps;
+    float rexp;      // -log2(rope_base)/64, uniform push
+} p;
+shared float XS[128];
+void main() {
+    uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y;
+    if (r >= tick_n(p.tick)) return;
+    uint d = gl_LocalInvocationID.x;
+    uint pos = row_pos(p.tick, r);
+    uint slot = p.ring != 0u ? pos % p.ring_cells : pos;
+    if (slot >= p.cap) return;
+    uint64_t addr = p.x + (uint64_t(r) * p.stride + h * 128u) * 4u;
+    float xv = F32(addr).v[d];
+    if (MODE == 0u) {
+        float inv = inversesqrt(wg_sum(xv * xv) / 128.0 + p.eps);
+        float xn = xv * inv * F32(p.w + d * 4u).v[0];
+        XS[d] = xn;
+        barrier();
+        if (d < 64u) {
+            float theta = float(pos) * exp2(float(d) * p.rexp);
+            float c = cos(theta), s = sin(theta);
+            float a = XS[d], b = XS[d + 64u];
+            XS[d] = a * c - b * s;
+            XS[d + 64u] = a * s + b * c;
+        }
+        barrier();
+    } else {
+        XS[d] = xv;
+    }
+    // q8_0: 4 blocks of 32 dims; exact 32-lane butterfly max (safe on both wave64 and wave32)
+    uint g = d >> 5u, l = d & 31u;
+    float v = XS[g * 32u + l];
+    float amax = abs(v);
+    for (uint sh = 1u; sh <= 16u; sh <<= 1u) amax = max(amax, subgroupShuffleXor(amax, sh));
+    float sc = amax > 0.0 ? amax / 127.0 : 0.0;
+    int qv = 0;
+    if (sc > 0.0) {
+        float av = abs(v / sc);
+        qv = int(clamp(floor(av + 0.5), 0.0, 127.0)) * (v < 0.0 ? -1 : 1);
+    }
+    uint64_t row = p.kv + (uint64_t(slot) * 8u + h) * 136u;
+    I8(row + 2u + g * 34u + l).v[0] = int8_t(qv);
+    if (l == 0u) U16(row + g * 34u).v[0] = uint16_t(packHalf2x16(vec2(sc, 0.0)).x);
+}

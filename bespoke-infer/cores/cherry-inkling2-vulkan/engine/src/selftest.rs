@@ -1,0 +1,3846 @@
+//! Kernel self-tests against CPU references (oracle G1 at kernel level): every weight format through `mmv`,
+//! dense and expert mode, on real tensors of the model.
+
+use crate::gpu::{self, Arena, Gpu, Instance, Place, Push, Rec};
+use crate::model::{fmt_of, Model};
+use anyhow::{ensure, Result};
+use bespoke_sdk_weights::gguf_dequant;
+
+fn lcg(s: &mut u64) -> f32 {
+    *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    ((*s >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+}
+
+/// mmv6 dense (batch 1) usability: whole 32-weight groups; the superblock-oriented formats need their superblock
+/// multiple (F32 / BF16 / Q8_0 / IQ4_NL work at any K % 32, NVFP4 at K % 64; engine LOG L-003)
+fn mmv6_dense_ok(fmt: u32, k: usize) -> bool {
+    gpu::mmv6_fmt(fmt)
+        && k <= 8192
+        && (k % 256 == 0 || (matches!(fmt, 0..=2 | 10) && k % 32 == 0) || (fmt == 11 && k % 64 == 0))
+}
+
+/// mmv6 F32 / BF16 on synthetic tensors (the model has no BF16 weights): rows of K = 64 (the G = 2 / RPW = 32 fast
+/// path, like the loop ctrl_gain / ctrl_forget projections) and K = 96 (groups of 32, no superblock alignment),
+/// against a CPU dot on the dequantized values.
+fn mmv6_plain(g: &Gpu, arena: &mut Arena, tabs: &crate::gpu::Slice, seed: u64) -> Result<usize> {
+    let mut seed = seed;
+    let mut fails = 0;
+    for (fmt, fname) in [(0u32, "F32"), (1u32, "BF16")] {
+        for k in [64usize, 96] {
+            let m = 97usize; // not a multiple of the 32 rows per wave: exercises the row guard
+            let wb = if fmt == 0 { 4 } else { 2 };
+            let mut vals: Vec<f32> = Vec::with_capacity(m * k);
+            let mut wu: Vec<u8> = Vec::with_capacity(m * k * wb);
+            for _ in 0..m * k {
+                let v = lcg(&mut seed);
+                vals.push(v);
+                if fmt == 0 {
+                    wu.extend_from_slice(&v.to_le_bytes());
+                } else {
+                    // round-to-nearest-even f32 -> bf16 (the ggml conversion); the reference uses the rounded value
+                    let bits = v.to_bits();
+                    let b16 = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16;
+                    wu.extend_from_slice(&(b16 as u16).to_le_bytes());
+                    *vals.last_mut().unwrap() = f32::from_bits(b16 << 16);
+                }
+            }
+            let w = arena.alloc(g, m * k * wb + 64)?;
+            w.write(0, &wu);
+            let nb = 2usize;
+            let x: Vec<f32> = (0..nb * k).map(|_| lcg(&mut seed)).collect();
+            let xs = arena.alloc(g, x.len() * 4)?;
+            xs.write(0, &x);
+            let ys = arena.alloc(g, nb * m * 4)?;
+            let idb = arena.alloc(g, 64)?;
+            let tick = arena.alloc(g, 256)?;
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let p = g.pipe("mmv6", &gpu::mmv6_spec(fmt, false, k, 4))?;
+            let wgs = m.div_ceil(gpu::mmv6_rpw(fmt, k) * 4);
+            for b0 in 0..nb as u32 {
+                let push = Push::new()
+                    .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(idb.addr)
+                    .u((k * wb) as u32).u(k as u32).u(m as u32).u(nb as u32).u(k as u32).u(m as u32).u(1).u(0).u(b0).u(0).f(1.0).u(0).p(tabs.addr);
+                rec.dispatch(g, &p, &push, (wgs as u32, 1, 1));
+            }
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            let y: Vec<f32> = ys.read(0, nb * m);
+            let mut maxrel = 0f64;
+            for b in 0..nb {
+                for r in 0..m {
+                    let mut s = 0f64;
+                    let mut mag = 0f64;
+                    for i in 0..k {
+                        let pr = vals[r * k + i] as f64 * x[b * k + i] as f64;
+                        s += pr;
+                        mag += pr.abs();
+                    }
+                    let rel = (y[b * m + r] as f64 - s).abs() / (mag + 1e-6);
+                    maxrel = maxrel.max(rel);
+                }
+            }
+            let ok = maxrel < 1e-5;
+            fails += !ok as usize;
+            eprintln!("{:5} {:6} mmv6-plain {:5}x{:3} max rel err {:.2e} {}", "mmv6", fname, m, k, maxrel, if ok { "ok" } else { "FAIL" });
+            unsafe { g.device.destroy_fence(f, None) };
+        }
+    }
+    Ok(fails)
+}
+
+/// SiTU epilogue fusion (L-030): unfused mmv6 + situ vs fused mmv6 (SITU=1) on real MoE gate_up weights,
+/// k=2304, ff=1152, 8 routed pairs. Both paths must agree bit-for-bit on b.act.
+fn situ_fuse_check(g: &Gpu, arena: &mut Arena, tabs: &crate::gpu::Slice, model: &Model) -> Result<usize> {
+    const TOP_K: usize = 8;
+    const WAVES: u32 = 4;
+    let name = "blk.0.ffn_gate_up_exps.weight";
+    let info = model.gguf.info(name)?.clone();
+    let fmt = fmt_of(info.ty)?;
+    let k = info.dims[0];
+    let rows = info.dims[1];
+    ensure!(k == 2304 && rows == 2304, "situ_fuse: expected gate_up k=2304 rows=2304, got {k}x{rows}");
+    ensure!(gpu::mmv6_fmt(fmt) && g.wave64, "situ_fuse: needs an mmv6 format and wave64 subgroups");
+    let ff = rows / 2;
+    let rb = info.row_bytes();
+    let eb = rb * rows;
+    let nexp = 4;
+    let all = model.gguf.bytes(name)?;
+    let w = arena.alloc(g, eb * nexp + 64)?;
+    w.write(0, &all[..eb * nexp]);
+    let mut seed = 907u64;
+    let x: Vec<f32> = (0..k).map(|_| lcg(&mut seed)).collect();
+    let xs = arena.alloc(g, k * 4)?;
+    xs.write(0, &x);
+    let ids: Vec<u32> = (0..TOP_K as u32).map(|i| i % nexp as u32).collect();
+    let idb = arena.alloc(g, 64)?;
+    idb.write(0, &ids);
+    let sc: Vec<f32> = (0..128).map(|i| 1.0 + i as f32 * 0.01).collect();
+    let scale = arena.alloc(g, 512)?;
+    scale.write(0, &sc);
+    let tick = arena.alloc(g, 256)?;
+    tick.write(0, &[1u32, 0, 1, 0]);
+    let gu = arena.alloc(g, TOP_K * rows * 4)?;
+    let wantb = arena.alloc(g, TOP_K * ff * 4)?;
+    let gotb = arena.alloc(g, TOP_K * ff * 4)?;
+    let mut spec = gpu::mmv6_spec(fmt, true, k, WAVES);
+    let grid = (rows.div_ceil(gpu::mmv6_rpw(fmt, k) * WAVES as usize) as u32, 1, TOP_K as u32);
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let p = g.pipe("mmv6", &spec)?;
+    let push = Push::new()
+        .p(w.addr).p(xs.addr).p(gu.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+        .u(rb as u32).u(k as u32).u(rows as u32).u(TOP_K as u32).u(k as u32).u(rows as u32)
+        .u(TOP_K as u32).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr);
+    rec.dispatch(g, &p, &push, grid);
+    let ps = g.pipe("situ", &[])?;
+    let push = Push::new().p(gu.addr).p(wantb.addr).p(tick.addr).u(ff as u32).u(TOP_K as u32).f(model.hp.situ_beta).f(model.hp.situ_lb);
+    rec.dispatch(g, &ps, &push, (ff.div_ceil(256) as u32, TOP_K as u32, 1));
+    spec[gpu::MMV6_SITU_IDX] = 1;
+    let pf = g.pipe("mmv6", &spec)?;
+    let push = Push::new()
+        .p(w.addr).p(xs.addr).p(gotb.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+        .u(rb as u32).u(k as u32).u(ff as u32).u(TOP_K as u32).u(k as u32).u(ff as u32)
+        .u(TOP_K as u32).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr)
+        .f(model.hp.situ_beta).f(model.hp.situ_lb);
+    rec.dispatch(g, &pf, &push, grid);
+    rec.end(g)?;
+    let f = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, f)?;
+    gpu::wait(g, f, 0)?;
+    let want: Vec<f32> = wantb.read(0, TOP_K * ff);
+    let got: Vec<f32> = gotb.read(0, TOP_K * ff);
+    let bad = want.iter().zip(&got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let nonzero = want.iter().filter(|v| v.is_finite() && **v != 0.0).count();
+    let ok = bad == 0 && nonzero >= TOP_K * ff / 2 && got.iter().all(|v| v.is_finite());
+    eprintln!("situ-fuse gate_up {k}x{rows} ff {ff} pairs {TOP_K}: {bad} bit-different, {nonzero} finite nonzero {}", if ok { "ok" } else { "FAIL" });
+    unsafe { g.device.destroy_fence(f, None) };
+    Ok(!ok as usize)
+}
+
+/// topk.comp (L-005): the two-stage exact top-32 per output row against a CPU reference (value desc, ties by lower
+/// id, NaN last), on synthetic vocab-shaped rows: a tie-dense row (all top-32 places are equal-valued ties, two
+/// clusters landing in different stage-1 slices) and a row whose highest values are NaN.
+fn topk_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    use crate::engine::{NOUT, TOPK, TOPK_WGS};
+    const SENT: f32 = -3.402e38;
+    let vocab = 200058usize;
+    let nout = 2usize;
+    let mut seed = 1234u64;
+    let mut lg: Vec<f32> = (0..nout * vocab).map(|_| lcg(&mut seed) * 2.0).collect();
+    // row 0: 100 ties at 5.0 (slice 0), 80 ties at 4.98 (slice 22) — the top-32 is entirely boundary ties,
+    // resolved by lower id
+    for x in 1500..1600 {
+        lg[x] = 5.0;
+    }
+    for x in 70000..70080 {
+        lg[x] = 4.98;
+    }
+    // row 1: NaN where the largest values would be
+    for &x in &[500usize, 40000, 199900] {
+        lg[x] = f32::NAN;
+    }
+    let lgs = arena.alloc(g, lg.len() * 4)?;
+    lgs.write(0, &lg);
+    // the same buffer layout the engine uses (offsets assume NOUT rows)
+    let part = arena.alloc(g, NOUT * TOPK_WGS as usize * TOPK * 8)?;
+    let cands = arena.alloc(g, NOUT * TOPK * 2 * 4)?;
+    let tick = arena.alloc(g, 256)?;
+    tick.write(0, &[1u32, 0, nout as u32, 0]);
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let pv = part.addr;
+    let pi = pv + (NOUT * TOPK_WGS as usize * TOPK * 4) as u64;
+    let p0 = g.pipe("topk", &[0])?;
+    let push0 = Push::new().p(lgs.addr).p(pv).p(pi).p(0).p(0).p(tick.addr).u(vocab as u32).u(TOPK_WGS).u(vocab as u32);
+    rec.dispatch(g, &p0, &push0, (TOPK_WGS, nout as u32, 1));
+    let p1 = g.pipe("topk", &[1])?;
+    let push1 = Push::new().p(0).p(pv).p(pi).p(cands.addr + (NOUT * TOPK * 4) as u64).p(cands.addr).p(tick.addr).u(0).u(TOPK_WGS);
+    rec.dispatch(g, &p1, &push1, (1, nout as u32, 1));
+    rec.end(g)?;
+    let f = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, f)?;
+    gpu::wait(g, f, 0)?;
+    let mut fails = 0usize;
+    for r in 0..nout {
+        let got_id: Vec<u32> = cands.read(r * TOPK, TOPK);
+        let got_v: Vec<f32> = cands.read(NOUT * TOPK + r * TOPK, TOPK);
+        let row = &lg[r * vocab..(r + 1) * vocab];
+        let key = |i: usize| -> f32 {
+            let v = row[i];
+            if v.is_nan() {
+                SENT
+            } else {
+                v
+            }
+        };
+        let mut idx: Vec<u32> = (0..vocab as u32).collect();
+        idx.sort_unstable_by(|&a, &b| key(b as usize).partial_cmp(&key(a as usize)).unwrap().then(a.cmp(&b)));
+        let mut bad = 0usize;
+        for (k, &id) in got_id.iter().enumerate() {
+            if id != idx[k] || got_v[k] != key(id as usize) {
+                if bad < 4 {
+                    eprintln!("topk row {r} pos {k}: gpu ({}, {:#x}) vs cpu ({}, {})", id, got_v[k].to_bits(), idx[k], key(idx[k] as usize));
+                }
+                bad += 1;
+            }
+        }
+        fails += (bad > 0) as usize;
+        eprintln!("topk   row {r} vocab {vocab}: top-{TOPK} {}", if bad == 0 { "ok" } else { "FAIL" });
+    }
+    unsafe { g.device.destroy_fence(f, None) };
+    Ok(fails)
+}
+
+pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Option<&std::path::Path>, filter: &str) -> Result<()> {
+    let inst = Instance::new()?;
+    let g = Gpu::open(&inst, device, 0)?;
+    eprintln!("selftest on {}", g.name);
+    let cases: &[(&str, usize)] = &[
+        ("output.weight", 201024),
+        ("output.weight", 300),
+        ("blk.0.attn_k.weight", 0),
+        ("blk.0.attn_q.weight", 0),
+        ("blk.19.attn_q.weight", 0),
+        ("blk.0.attn_sink_proj.weight", 0),
+        ("blk.0.ffn_gate_inp.weight", 0),
+        ("blk.5.attn_k_conv_proj.weight", 0),
+        ("blk.8.loop_q_ctrl_gain.weight", 0),
+        ("blk.8.loop_q_ctrl_down.weight", 0),
+        ("blk.0.ffn_gate_up_exps.weight", 0),
+        ("blk.1.ffn_gate_up_exps.weight", 0),
+        ("blk.4.ffn_gate_up_exps.weight", 0),
+        ("blk.9.ffn_gate_up_exps.weight", 0),
+        ("blk.0.ffn_down_exps.weight", 0),
+        ("blk.20.ffn_down_exps.weight", 0),
+    ];
+    let mut arena = Arena::new(Place::Device, 512 << 20);
+    let tw = crate::tables::words();
+    let tabs = arena.alloc(&g, tw.len() * 4)?;
+    tabs.write(0, &tw);
+    let mut seed = 7u64;
+    let mut fails = 0;
+    for &(name, rows_limit) in cases {
+      for kern in ["mmv", "mmv3", "mmv4", "mmv6", "mmv7", "mmv7moe"] {
+        if !name.contains(filter) {
+            continue;
+        }
+        let info = model.gguf.info(name)?.clone();
+        let fmt = fmt_of(info.ty)?;
+        let k = info.dims[0];
+        let total_rows = info.dims[1];
+        let expert = info.dims.len() == 3;
+        // dense: rows_limit rows (0: up to 512); expert: expert 0..3, first 64 rows of each, via MOE mode
+        let rows = if rows_limit > 0 { rows_limit.min(total_rows) } else { total_rows.min(512) };
+        let rb = info.row_bytes();
+        let all = model.gguf.bytes(name)?;
+        let nexp = if expert { 4 } else { 1 };
+        let eb = if expert { rb * total_rows } else { 0 };
+        let wbytes = if expert { eb * nexp } else { rb * rows };
+        let w = arena.alloc(&g, wbytes + 64)?;
+        w.write(0, &all[..wbytes]);
+        let nb = if expert { 8 } else { 3 };
+        let x: Vec<f32> = (0..nb * k).map(|_| lcg(&mut seed)).collect();
+        let xs = arena.alloc(&g, x.len() * 4)?;
+        xs.write(0, &x);
+        let out_rows = if expert { rows.min(64) } else { rows };
+        let ys = arena.alloc(&g, nb * total_rows.max(out_rows) * 4)?;
+        let ids: Vec<u32> = (0..nb as u32).map(|i| i % nexp as u32).collect();
+        let idb = arena.alloc(&g, 64)?;
+        idb.write(0, &ids);
+        let scale = arena.alloc(&g, 512)?;
+        let sc: Vec<f32> = (0..128).map(|i| 1.0 + i as f32 * 0.01).collect();
+        scale.write(0, &sc);
+        let tick = arena.alloc(&g, 256)?;
+        tick.write(0, &[nb as u32 / 8; 4]);
+        let mut rec = Rec::new(&g, false)?;
+        rec.begin(&g, false)?;
+        let ldy = out_rows;
+        if expert {
+            let sp = gpu::mmv3_spec(rb, k, 1);
+            let s4 = gpu::mmv4_spec(rb, k, 8);
+            if kern == "mmv6" && !gpu::mmv6_fmt(fmt) || kern == "mmv7" || kern == "mmv7moe" && fmt < 6 {
+                continue;
+            }
+            if kern == "mmv7moe" {
+                // items grouped by expert: pairs with the same expert in one item (list sorted by expert)
+                let mut order: Vec<u32> = (0..nb as u32).collect();
+                order.sort_by_key(|&i| ids[i as usize]);
+                let mut items: Vec<u32> = vec![0; 4];
+                let mut i = 0;
+                while i < order.len() {
+                    let e = ids[order[i] as usize];
+                    let mut j = i;
+                    while j < order.len() && ids[order[j] as usize] == e {
+                        j += 1;
+                    }
+                    items.extend([e, i as u32, (j - i) as u32]);
+                    i = j;
+                }
+                let ni = (items.len() - 4) / 3;
+                items[0] = ni as u32;
+                let lb = arena.alloc(&g, 64 * 4)?;
+                lb.write(0, &order);
+                let ib = arena.alloc(&g, items.len() * 4)?;
+                ib.write(0, &items);
+                let p = g.pipe("mmv7", &[fmt, 8, (k / 32) as u32, 4, 256, 1])?;
+                let push = Push::new()
+                    .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+                    .u(rb as u32).u(k as u32).u(out_rows as u32).u(0).u(k as u32).u(ldy as u32).u(1).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr).p(lb.addr).p(ib.addr);
+                rec.dispatch(&g, &p, &push, (out_rows.div_ceil(32) as u32, ni as u32, 1));
+            } else {
+            let (p, wgs) = match kern {
+                "mmv6" => (g.pipe("mmv6", &gpu::mmv6_spec(fmt, true, k, 4))?, out_rows.div_ceil(gpu::mmv6_rpw(fmt, k) * 4)),
+                "mmv" => (g.pipe("mmv", &[fmt, 1, 1, 0])?, out_rows),
+                "mmv3" => (g.pipe("mmv3", &[fmt, 1, 1, sp[0], sp[1], 1, sp[2]])?, out_rows.div_ceil(sp[0] as usize)),
+                _ => (g.pipe("mmv4", &[fmt, 1, s4[0], s4[1], s4[2], 0])?, out_rows.div_ceil(8)),
+            };
+            let push = Push::new()
+                .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+                .u(rb as u32).u(k as u32).u(out_rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr);
+            rec.dispatch(&g, &p, &push, (wgs as u32, 1, nb as u32));
+            }
+        } else {
+            let sp = gpu::mmv3_spec(rb, k, 4);
+            if kern == "mmv4" || kern == "mmv6" && !mmv6_dense_ok(fmt, k) || kern == "mmv7" && !(gpu::mmv7_fmt(fmt) && k % 256 == 0) {
+                continue; // mmv4: covered by the expert cases and the bench
+            }
+            if kern == "mmv7" {
+                let p = g.pipe("mmv7", &gpu::mmv7_spec(fmt, 4, k, 4))?;
+                let wgs = rows.div_ceil(32);
+                let push = Push::new()
+                    .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+                    .u(rb as u32).u(k as u32).u(rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(0).u(0).u(0).f(1.0).u(0).p(tabs.addr);
+                rec.dispatch(&g, &p, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, 1));
+            } else if kern == "mmv6" {
+                // batch-1 kernel: one dispatch per input row (b0)
+                let p = g.pipe("mmv6", &gpu::mmv6_spec(fmt, false, k, 4))?;
+                let wgs = rows.div_ceil(gpu::mmv6_rpw(fmt, k) * 4);
+                for b0 in 0..nb as u32 {
+                    let push = Push::new()
+                        .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+                        .u(rb as u32).u(k as u32).u(rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(0).u(b0).u(0).f(1.0).u(0).p(tabs.addr);
+                    rec.dispatch(&g, &p, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, 1));
+                }
+            } else {
+            let p = if kern == "mmv" { g.pipe("mmv", &[fmt, 4, 0, 0])? } else { g.pipe("mmv3", &[fmt, 4, 0, sp[0], sp[1], 1, sp[2]])? };
+            let wgs = if kern == "mmv" { rows } else { rows.div_ceil(sp[0] as usize) };
+            let push = Push::new()
+                .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+                .u(rb as u32).u(k as u32).u(rows as u32).u(nb as u32).u(k as u32).u(ldy as u32).u(1).u(0).u(0).u(0).f(1.0).u(0).p(tabs.addr);
+            rec.dispatch(&g, &p, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, 1));
+            }
+        }
+        rec.end(&g)?;
+        let f = g.fence()?;
+        gpu::submit(&g, g.cq, rec.cb, f)?;
+        gpu::wait(&g, f, 0)?;
+        let y: Vec<f32> = ys.read(0, nb * ldy);
+        // CPU reference
+        let mut row = vec![0f32; k];
+        let mut maxrel = 0f64;
+        let check_rows: Vec<usize> = if out_rows > 64 { (0..32).chain(out_rows - 32..out_rows).collect() } else { (0..out_rows).collect() };
+        for b in 0..nb {
+            let e = if expert { ids[b] as usize } else { 0 };
+            for &r in &check_rows {
+                let off = e * eb + r * rb;
+                gguf_dequant::dequant(info.ty, &all[off..off + rb], &mut row)?;
+                let xr = &x[b * k..(b + 1) * k];
+                let mut s = 0f64;
+                let mut mag = 0f64;
+                for i in 0..k {
+                    s += row[i] as f64 * xr[i] as f64;
+                    mag += (row[i] as f64 * xr[i] as f64).abs();
+                }
+                if expert {
+                    s *= sc[e] as f64;
+                    mag *= sc[e] as f64;
+                }
+                let got = y[b * ldy + r] as f64;
+                let rel = (got - s).abs() / (mag + 1e-6);
+                maxrel = maxrel.max(rel);
+            }
+        }
+        let ok = maxrel < 1e-5;
+        if !ok {
+            fails += 1;
+        }
+        eprintln!("{kern:5} {:6} {name:34} {:?} rows {rows:6} k {k:5} max rel err {maxrel:.2e} {}", if ok { "ok" } else { "FAIL" }, info.ty, if expert { "(experts)" } else { "" });
+        unsafe { g.device.destroy_fence(f, None) };
+      }
+    }
+    // mmv6 F32 / BF16 synthetic cases (the GGUF has no BF16 tensors; L-003)
+    if filter.is_empty() || filter == "mmv6" {
+        fails += mmv6_plain(&g, &mut arena, &tabs, 13)?;
+    }
+    // SiTU epilogue fusion: unfused mmv6 + situ vs fused mmv6 SITU=1 (filter: situ_fuse)
+    if filter.is_empty() || filter == "situ_fuse" {
+        fails += situ_fuse_check(&g, &mut arena, &tabs, model)?;
+    }
+    // top-32 candidate reduction (L-005)
+    if filter.is_empty() || filter == "topk" {
+        fails += topk_check(&g, &mut arena)?;
+    }
+    // DFlash-2 G3 kernels (new conv/selector + generalized attention/mix)
+    if filter.is_empty() || filter == "dflash2" {
+        fails += dflash2_check(&g, &mut arena)?;
+    }
+    // 2DSD drafter kernels (L-006 6B)
+    if filter.is_empty() || filter == "dsd" {
+        fails += dsd_check(&g, &mut arena)?;
+    }
+    // MoE pair permutation used by the L-025 locality toggle
+    if filter.is_empty() || filter == "moe" {
+        fails += moe_pair_order_check(&g, &mut arena)?;
+    }
+    // KV cache formats, tail ring and KVarN tiles (L-007)
+    if filter.is_empty() || filter == "kv" {
+        fails += kv_check(&g, &mut arena)?;
+    }
+
+    // QSA indexer q-projection / block-key regressions (also run from kv_check in the full sweep).
+    if filter == "qsa_qk" {
+        fails += qsa_qk_check(&g, &mut arena)?;
+    }
+    // RAM-resident vision tower end-to-end parity vs mtmd goldens + preprocessor bit-exactness (L-010).
+    // The goldens come from the llama.cpp fork's mtmd inkling2v path (FA-f16 attention), so the gate is
+    // per-size cosine floors measured at the oracle's own noise ceiling (see engine LOG.md L-010).
+    if filter.is_empty() || filter == "vision" {
+        fails += vision_check(model_path, mmproj, device)?;
+    }
+    if filter.is_empty() || filter == "l027" {
+        fails += l027_card_cases(model, &g, &mut arena)?;
+    }
+    ensure!(fails == 0, "{fails} kernel checks failed");
+    Ok(())
+}
+
+/// L-010 vision parity: encode each fixture through the real Engine (streaming path) and compare against the
+/// mtmd golden embeddings; also bit-compare the preprocessor output against mtmd's raw input vector for the
+/// aligned fixtures (those two sizes exercise pad-free preprocessing, so the comparison is bit-exact).
+fn vision_check(model_path: &std::path::Path, mmproj: Option<&std::path::Path>, device: &str) -> Result<usize> {
+    use crate::engine::Engine;
+    use crate::vision;
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vision"));
+    let mm = match mmproj {
+        Some(p) => p.to_path_buf(),
+        None => model_path.parent().unwrap().join("mmproj-Inkling-2-Mini-Q8_0.gguf"),
+    };
+    let mut e = Engine::new_mm(model_path, device, 2, None, None, &mm)?;
+    let f32s = |p: &std::path::Path| -> Result<Vec<f32>> {
+        let raw = std::fs::read(p)?;
+        ensure!(raw.len() % 4 == 0, "{p:?}: size not /4");
+        Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+    };
+    let mut fails = 0usize;
+    for (png, golden, floor) in [
+        ("vfix_40x40.png", "ref_40x40.f32", 0.9998f64),
+        ("vfix_320x240.png", "ref_320x240.f32", 0.9990),
+        ("vfix_640x640.png", "ref_640x640.f32", 0.9984),
+        ("vfix_1280x1280.png", "ref_1280x1280.f32", 0.9975),
+    ] {
+        let (rgb, w, h) = vision::decode_image(&std::fs::read(dir.join(png))?)?;
+        let emb = e.vision_encode(&rgb, w, h)?;
+        let g = f32s(&dir.join(golden))?;
+        let ok = emb.len() == g.len();
+        let cos = if ok {
+            let dot: f64 = emb.iter().zip(&g).map(|(a, b)| *a as f64 * *b as f64).sum();
+            let na: f64 = emb.iter().map(|a| (*a as f64) * (*a as f64)).sum::<f64>().sqrt();
+            let nb: f64 = g.iter().map(|b| (*b as f64) * (*b as f64)).sum::<f64>().sqrt();
+            dot / (na * nb)
+        } else {
+            0.0
+        };
+        let pass = ok && cos > floor;
+        fails += !pass as usize;
+        eprintln!("vision {:16} {w}x{h} -> {:5} tok  cos {cos:.6} floor {floor:.4} {}", png, emb.len() / 2304, if pass { "ok" } else { "FAIL" });
+    }
+    // preprocessor bit-exactness vs mtmd's raw pixel vectors (aligned canvases: no pad/resize ambiguity)
+    for (png, inp, w0, h0) in [("vfix_40x40.png", "inp_40x40.f32", 40usize, 40usize), ("vfix_320x240.png", "inp_320x240.f32", 320, 240)] {
+        let (rgb, w, h) = vision::decode_image(&std::fs::read(dir.join(png))?)?;
+        // token cap well above the fixture's patch count: preprocess() only pads, never rescales
+        let hp = vision::Vp { d: 1024, ffn: 4096, heads: 16, n_blk: 23, eps: 1e-5, merge: 2, lm_d: 2304, max_tokens: 4 * w0 * h0 / 400 };
+        let (px, aw, ah) = vision::preprocess(&rgb, w, h, &hp)?;
+        let want = f32s(&dir.join(inp))?;
+        // engine canvas is HWC-interleaved; mtmd's raw input vector is planar CHW (x + w*y + w*h*c)
+        let mut planar: Vec<f32> = Vec::with_capacity(px.len());
+        for c in 0..3usize {
+            for i in 0..aw * ah {
+                planar.push(px[i * 3 + c]);
+            }
+        }
+        let bad = want.iter().zip(&planar).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let pass = aw == w && ah == h && px.len() == want.len() && bad == 0;
+        fails += !pass as usize;
+        eprintln!("vision preproc {png:16} {aw}x{ah} {}/{}/{w}h3  bit-mismatch {bad} {}", want.len(), px.len(), if pass { "ok" } else { "FAIL" });
+    }
+    Ok(fails)
+}
+
+
+/// L-025: moe_pair_order writes ids[64 + rank] = original slot, sorted by (expert id, slot) so ties keep router
+/// order. Cases: distinct ids (identity) and duplicate ids (stable ranks).
+fn moe_pair_order_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    let mut fails = 0usize;
+    let distinct: Vec<u32> = (0..32u32).map(|i| (i * 17) % 128).collect();
+    let cases: [(u32, Vec<u32>); 2] = [
+        (8, vec![7, 3, 99, 1, 45, 45, 2, 100]),
+        (32, distinct),
+    ];
+    for (pairs, ids) in cases {
+        let mut buf = vec![0u32; 128];
+        buf[..pairs as usize].copy_from_slice(&ids);
+        let s = arena.alloc(g, buf.len() * 4)?;
+        s.write(0, &buf);
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("moe_pair_order", &[])?;
+        rec.dispatch(g, &p, &Push::new().p(s.addr).u(pairs), (1, 1, 1));
+        rec.end(g)?;
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        unsafe {
+            g.device.destroy_fence(f, None);
+            g.device.free_command_buffers(g.pool, &[rec.cb]);
+        }
+        let got = s.read::<u32>(0, 128);
+        let mut want: Vec<u32> = (0..pairs).collect();
+        want.sort_by_key(|&q| (ids[q as usize], q));
+        for k in 0..pairs as usize {
+            let ok = got[64 + k] == want[k];
+            fails += !ok as usize;
+            if !ok {
+                eprintln!("moe_pair_order: pairs {pairs} rank {k}: got {} want {}", got[64 + k], want[k]);
+            }
+        }
+    }
+    eprintln!("moe_pair_order 2 cases: {}", if fails == 0 { "ok" } else { "FAIL" });
+    Ok(fails)
+}
+/// 2DSD drafter kernels (L-006 6B): dspark_mix MODE 2 (5-tap raw concatenation into the fc input row) and
+/// dspark_bias (logits += markov_w2( q8_0 x 256 ) . emb). Synthetic, against a CPU reference on the same bytes.
+fn dsd_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    use crate::engine::{D, NMAX};
+    let mut fails = 0usize;
+    let mut seed = 4242u64;
+
+    // tapcat: rows 3, D full; taps planes p: value pattern p*1000 + r*100 + d
+    {
+        let rows = 3usize;
+        let planes = 5usize;
+        let mut taps: Vec<f32> = Vec::with_capacity(planes * NMAX * D);
+        taps.resize(planes * NMAX * D, 0.0);
+        for p in 0..planes {
+            for r in 0..rows {
+                for d in 0..D {
+                    taps[p * NMAX * D + r * D + d] = (p * 1000 + r * 100 + (d % 97)) as f32 * 0.25;
+                }
+            }
+        }
+        let ts = arena.alloc(g, taps.len() * 4)?;
+        ts.write(0, &taps);
+        let out = arena.alloc(g, rows * planes * D * 4)?;
+        let tick = arena.alloc(g, 256)?;
+        tick.write(0, &[rows as u32]);
+        let ctl = arena.alloc(g, 64)?;
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("dspark_mix", &[2])?;
+        let push = Push::new().p(ts.addr).p(0).p(out.addr).p(tick.addr).p(ctl.addr).u(NMAX as u32).u(D as u32).f(0.).f(0.).f(0.).f(0.).f(0.).u(5);
+        rec.dispatch(g, &p, &push, (rows as u32, 1, 1));
+        rec.end(g)?;
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        let got: Vec<f32> = out.read(0, rows * planes * D);
+        let mut bad = 0usize;
+        for r in 0..rows {
+            for p2 in 0..planes {
+                for d in 0..D {
+                    if got[(r * planes + p2) * D + d] != taps[p2 * NMAX * D + r * D + d] {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("mix2  tapcat rows {rows} D {D}: {bad} wrong");
+        fails += (bad > 0) as usize;
+    }
+
+    // dspark_bias: vocab 512 (non-power-of-2-safe grid), rank 256; reference = dequantized dot in f64
+    {
+        let vocab = 512usize;
+        let rank = 256usize;
+        let mut wq: Vec<u8> = Vec::new();
+        let mut dq: Vec<f32> = vec![0.0; vocab * rank];
+        for j in 0..vocab {
+            for blk in 0..rank / 32 {
+                let mut row = [0f32; 32];
+                for v in row.iter_mut() {
+                    *v = lcg(&mut seed) * 0.05;
+                }
+                let amax = row.iter().fold(0f32, |a, x| a.max(x.abs()));
+                let sc = half::f16::from_f32(amax / 127.0);
+                let scf = sc.to_f32();
+                let mut qs = [0i8; 32];
+                for i in 0..32 {
+                    qs[i] = (row[i] / scf).round().clamp(-127.0, 127.0) as i8;
+                    dq[j * rank + blk * 32 + i] = qs[i] as f32 * scf;
+                }
+                wq.extend_from_slice(&sc.to_le_bytes());
+                for q in qs {
+                    wq.push(q as u8);
+                }
+            }
+        }
+        let w2 = arena.alloc(g, wq.len() + 64)?;
+        w2.write(0, &wq);
+        let emb: Vec<f32> = (0..rank).map(|_| lcg(&mut seed)).collect();
+        let es = arena.alloc(g, rank * 4)?;
+        es.write(0, &emb);
+        let base: Vec<f32> = (0..vocab).map(|_| lcg(&mut seed) * 10.0).collect();
+        let lg = arena.alloc(g, vocab * 4)?;
+        lg.write(0, &base);
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("dspark_bias", &[])?;
+        let push = Push::new().p(lg.addr).p(w2.addr).p(es.addr).p(0).p(0).p(0).p(0).u(vocab as u32);
+        rec.dispatch(g, &p, &push, ((vocab / 256 + 1) as u32, 1, 1));
+        rec.end(g)?;
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        let got: Vec<f32> = lg.read(0, vocab);
+        let mut maxrel = 0f32;
+        for j in 0..vocab {
+            let mut s = 0f64;
+            for i in 0..rank {
+                s += dq[j * rank + i] as f64 * emb[i] as f64;
+            }
+            let want = base[j] as f64 + s;
+            let rel = ((got[j] as f64 - want).abs()) / (1.0 + want.abs());
+            maxrel = maxrel.max(rel as f32);
+        }
+        let ok = maxrel < 2e-4;
+        eprintln!("d_bias markov-bias vocab {vocab} rank {rank}: max rel err {maxrel:.2e} {}", if ok { "ok" } else { "FAIL" });
+        fails += (!ok) as usize;
+    }
+    Ok(fails)
+}
+
+/// G3: DFlash-2 kernels against CPU references on the same bytes: grouped conv (both sides), generalized
+/// 32-head attention (two context chunks + eight non-causal block keys), the rank-256 selector walk, and the
+/// generic 2DSD/DFlash-2 tap-concat shader with `ntaps=4`.
+fn dflash2_check(g: &Gpu, arena: &mut crate::gpu::Arena) -> Result<usize> {
+    use crate::engine::{D, NMAX};
+    let mut fails = 0usize;
+    let mut seed = 777u64;
+
+    // ---- grouped dynamic conv, MODE 0 and MODE 1 ----
+    {
+        let (rows, c, groups, gs) = (8usize, D, D / 16, 16usize);
+        let mut xv = vec![0f32; rows * c];
+        for v in &mut xv { *v = lcg(&mut seed) * 0.5; }
+        let mut dv = vec![0f32; 2 * rows * 576];
+        for v in &mut dv { *v = lcg(&mut seed) * 0.02; }
+        let mut bv = vec![0f32; 2 * 2 * c];
+        for v in &mut bv { *v = lcg(&mut seed) * 0.1; }
+        let xs = arena.alloc(g, xv.len() * 4)?; xs.write(0, &xv);
+        let ds = arena.alloc(g, dv.len() * 4)?; ds.write(0, &dv);
+        let bs = arena.alloc(g, bv.len() * 4)?; bs.write(0, &bv);
+        let ys = arena.alloc(g, xv.len() * 4)?;
+        let p = g.pipe("dflash2_conv", &[])?;
+        for mode in 0..2u32 {
+            let push = Push::new().p(xs.addr).p(ds.addr).p(bs.addr).p(ys.addr)
+                .u(c as u32).u(groups as u32).u(gs as u32).u(mode);
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            rec.dispatch(g, &p, &push, (c.div_ceil(256) as u32, rows as u32, 1));
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe { g.device.destroy_fence(f, None); }
+            let got = ys.read::<f32>(0, rows * c);
+            let mut maxerr = 0f32;
+            for r in 0..rows {
+                for ch in 0..c {
+                    let s0 = r * 4 * groups + mode as usize * 2 * groups;
+                    let mut want = (bv[(mode as usize * 2) * c + ch] + dv[s0 + ch / gs]) * xv[r * c + ch];
+                    if r >= 1 {
+                        want += (bv[(mode as usize * 2 + 1) * c + ch] + dv[s0 + groups + ch / gs]) * xv[(r - 1) * c + ch];
+                    }
+                    maxerr = maxerr.max((got[r * c + ch] - want).abs());
+                }
+            }
+            let ok = maxerr <= 1e-6;
+            fails += !ok as usize;
+            eprintln!("dflash2_conv mode {mode}: max abs err {maxerr:.2e} {}", if ok { "ok" } else { "FAIL" });
+        }
+    }
+
+    // ---- 32-head attention: 400 context keys (2 chunks) + 8 block keys, non-causal ----
+    {
+        const POS0: usize = 400;
+        const NK: usize = POS0 + 8;
+        let qh = 4usize; // heads per KV head
+        let mut qv = vec![0f32; 8 * 128 * 8 * qh];
+        for v in &mut qv { *v = lcg(&mut seed) * 0.1; }
+        let mut kb = vec![0u8; NK * 8 * 136];
+        let mut vb = vec![0u8; NK * 8 * 136];
+        let mut kdq = vec![0f32; NK * 8 * 128];
+        let mut vdq = vec![0f32; NK * 8 * 128];
+        for p in 0..NK {
+            for h in 0..8usize {
+                let mut krow = [0f32; 128];
+                let mut vrow = [0f32; 128];
+                for d in 0..128 { krow[d] = lcg(&mut seed) * 0.2; vrow[d] = lcg(&mut seed) * 0.2; }
+                let sc = half::f16::from_f32(krow.iter().fold(0f32, |a, x| a.max(x.abs())) / 127.0);
+                let base = p * 8 * 136 + h * 136;
+                for blk in 0..4usize {
+                    kb[base + blk * 34..base + blk * 34 + 2].copy_from_slice(&sc.to_le_bytes());
+                    for l in 0..32usize {
+                        let qv8 = (krow[blk * 32 + l] / sc.to_f32()).round().clamp(-127.0, 127.0) as i8;
+                        kb[base + 2 + blk * 34 + l] = qv8 as u8;
+                        kdq[(p * 8 + h) * 128 + blk * 32 + l] = qv8 as f32 * sc.to_f32();
+                    }
+                }
+                let scv = half::f16::from_f32(vrow.iter().fold(0f32, |a, x| a.max(x.abs())) / 127.0);
+                for blk in 0..4usize {
+                    vb[base + blk * 34..base + blk * 34 + 2].copy_from_slice(&scv.to_le_bytes());
+                    for l in 0..32usize {
+                        let qv8 = (vrow[blk * 32 + l] / scv.to_f32()).round().clamp(-127.0, 127.0) as i8;
+                        vb[base + 2 + blk * 34 + l] = qv8 as u8;
+                        vdq[(p * 8 + h) * 128 + blk * 32 + l] = qv8 as f32 * scv.to_f32();
+                    }
+                }
+            }
+        }
+        let mut blk_k = vec![0f32; 8 * 1024];
+        let mut blk_v = vec![0f32; 8 * 1024];
+        for r in 0..8usize {
+            for x in 0..1024 {
+                blk_k[r * 1024 + x] = lcg(&mut seed) * 0.3;
+                blk_v[r * 1024 + x] = lcg(&mut seed) * 0.3;
+                kdq[(POS0 + r) * 1024 + x] = blk_k[r * 1024 + x];
+                vdq[(POS0 + r) * 1024 + x] = blk_v[r * 1024 + x];
+            }
+        }
+        let qs = arena.alloc(g, qv.len() * 4)?; qs.write(0, &qv);
+        let ks = arena.alloc(g, kb.len() + 64)?; ks.write(0, &kb);
+        let vs = arena.alloc(g, vb.len() + 64)?; vs.write(0, &vb);
+        let bks = arena.alloc(g, blk_k.len() * 4)?; bks.write(0, &blk_k);
+        let bvs = arena.alloc(g, blk_v.len() * 4)?; bvs.write(0, &blk_v);
+        let part = arena.alloc(g, 16 * 8 * 32 * 130 * 4)?;
+        let spec = arena.alloc(g, 64)?;
+        let mut sw = vec![0u32; 16];
+        sw[2] = POS0 as u32; sw[6] = 2; sw[12] = 2;
+        spec.write(0, &sw);
+        let out = arena.alloc(g, 8 * 128 * 8 * qh * 4)?;
+        let scale = 1.0f32 / 128f32.sqrt();
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let pa = g.pipe("dspark_attn", &[crate::engine::dspark_f16s(), qh as u32])?;
+        let push = Push::new().p(qs.addr).p(ks.addr).p(vs.addr).p(bks.addr).p(bvs.addr).p(part.addr).p(spec.addr)
+            .u(1).u(1).u(2112).f(scale).u(2048);
+        rec.dispatch(g, &pa, &push, (2, 8, 1));
+        let pb = g.pipe("dspark_merge", &[qh as u32])?;
+        let push = Push::new().p(part.addr).p(out.addr).p(spec.addr).u(1);
+        rec.dispatch(g, &pb, &push, (8, 32, 1));
+        rec.end(g)?;
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        unsafe { g.device.destroy_fence(f, None); }
+        let got = out.read::<f32>(0, 8 * 128 * 8 * qh);
+        let mut maxerr = 0f32;
+        for r in 0..8usize {
+            for j in 0..(8 * qh) {
+                let h = j / qh;
+                let mut sc = vec![0f32; NK];
+                for p in 0..NK {
+                    let mut dot = 0f32;
+                    for d in 0..128 {
+                        dot += qv[r * 128 * 8 * qh + j * 128 + d] * kdq[(p * 8 + h) * 128 + d];
+                    }
+                    sc[p] = dot * scale;
+                }
+                let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let es: Vec<f32> = sc.iter().map(|x| (x - mx).exp()).collect();
+                let z: f32 = es.iter().sum();
+                for d in 0..128 {
+                    let want = es.iter().enumerate().map(|(p, e)| e / z * vdq[(p * 8 + h) * 128 + d]).sum::<f32>();
+                    maxerr = maxerr.max((got[(r * 8 * qh + j) * 128 + d] - want).abs());
+                }
+            }
+        }
+        let ok = maxerr <= 2e-3;
+        fails += !ok as usize;
+        eprintln!("dflash2_attn 2 chunks + 8 block keys: max abs err {maxerr:.2e} {}", if ok { "ok" } else { "FAIL" });
+    }
+
+    // ---- selector: greedy rank-256 path walk on synthetic Q8_0 codebooks, topk 16 and 32 ----
+    {
+        const NR: usize = 80;
+        const TOPK_MAX: usize = 32;
+        let rank = 256usize;
+        let mut predb = vec![0u8; NR * 272];
+        let mut succb = vec![0u8; NR * 272];
+        let mut pdeq = vec![0f32; NR * rank];
+        let mut sdeq = vec![0f32; NR * rank];
+        for id in 0..NR {
+            for (buf, dq) in [(&mut predb, &mut pdeq), (&mut succb, &mut sdeq)] {
+                let mut row = [0f32; 256];
+                for d in 0..256 { row[d] = lcg(&mut seed) * 0.05; }
+                let sc = half::f16::from_f32(row.iter().fold(0f32, |a, x| a.max(x.abs())) / 127.0);
+                let base = id * 272;
+                buf[base..base + 2].copy_from_slice(&sc.to_le_bytes());
+                for blk in 0..8usize {
+                    for l in 0..32usize {
+                        let qv8 = (row[blk * 32 + l] / sc.to_f32()).round().clamp(-127.0, 127.0) as i8;
+                        buf[base + 2 + blk * 34 + l] = qv8 as u8;
+                        dq[id * rank + blk * 32 + l] = qv8 as f32 * sc.to_f32();
+                    }
+                }
+            }
+        }
+        let mut cand = vec![0u32; 8 * 32];
+        for e in 0..8usize { for c in 0..32usize { cand[e * 32 + c] = ((e * 17 + c * 3) % NR) as u32; } }
+        let anchor = 5u32;
+        let mut unary = vec![0f32; 8 * 32];
+        for v in &mut unary { *v = lcg(&mut seed); }
+        let mut gv = vec![0f32; 8 * 256];
+        for v in &mut gv { *v = lcg(&mut seed) * 0.1; }
+        let cands = arena.alloc(g, cand.len() * 4)?; cands.write(0, &cand);
+        let uns = arena.alloc(g, unary.len() * 4)?; uns.write(0, &unary);
+        let gs = arena.alloc(g, gv.len() * 4)?; gs.write(0, &gv);
+        let ps = arena.alloc(g, predb.len() + 64)?; ps.write(0, &predb);
+        let ss = arena.alloc(g, succb.len() + 64)?; ss.write(0, &succb);
+        let mut ctlw = vec![0u32; 16];
+        ctlw[0] = 1.0f32.to_bits(); ctlw[1] = 1; // greedy, temperature unused
+        for i in 0..7 { ctlw[2 + i] = 0.5f32.to_bits(); }
+        ctlw[9] = anchor;
+        let ctls = arena.alloc(g, 64)?; ctls.write(0, &ctlw);
+
+        for topk in [16usize, TOPK_MAX] {
+            let ids = arena.alloc(g, 8 * 32 * 4)?;
+            let oq = arena.alloc(g, (7 * TOPK_MAX + 8) * 4)?;
+            let oi = arena.alloc(g, 7 * 4)?;
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let p = g.pipe("dflash2_select", &[])?;
+            let push = Push::new().p(cands.addr).p(uns.addr).p(gs.addr).p(ps.addr).p(ss.addr)
+                .p(ctls.addr).p(ids.addr).p(oq.addr).p(oi.addr)
+                .u(30).u(256).u(topk as u32).u(7);
+            ensure!(push.0.len() == 88, "dflash2_select push layout");
+            rec.dispatch(g, &p, &push, (1, 1, 1));
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe { g.device.destroy_fence(f, None); }
+            let got_ids = ids.read::<u32>(0, 8 * 32);
+            let got_q = oq.read::<f32>(0, 7 * TOPK_MAX + 8);
+            let got_idx = oi.read::<u32>(0, 7);
+            let mut bad = 0usize;
+            let mut prev = 0usize;
+            for e in 0..7usize {
+                let mut best = f64::NEG_INFINITY;
+                let mut bi = 0usize;
+                let mut sc = [0f64; 32];
+                let ge = &gv[(e + 1) * 256..(e + 2) * 256];
+                let pid = if e == 0 { anchor as usize } else { cand[e * 32 + prev] as usize };
+                for c in 0..topk {
+                    let cid = cand[(e + 1) * 32 + c] as usize;
+                    let mut acc = 0f64;
+                    for r in 0..256 {
+                        acc += pdeq[pid * 256 + r] as f64 * ge[r] as f64 * sdeq[cid * 256 + r] as f64;
+                    }
+                    let s = 30.0 * (((acc + unary[(e + 1) * 32 + c] as f64) / 30.0).tanh());
+                    sc[c] = s;
+                    if s > best { best = s; bi = c; }
+                }
+                prev = bi;
+                if got_ids[e * 32] != cand[(e + 1) * 32 + bi] || got_idx[e] != bi as u32 { bad += 1; }
+                for c in 0..topk {
+                    let want = if c == bi { 1.0 } else { 0.0 };
+                    if (got_q[e * topk + c] - want).abs() > 1e-6 { bad += 1; }
+                }
+                // confidence: T=1 softmax probability of the chosen candidate, fixed offset for every topk
+                let mx = sc[..topk].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let z: f64 = sc[..topk].iter().map(|&s| (s - mx).exp()).sum();
+                let want_conf = (sc[bi] - mx).exp() / z;
+                let conf = got_q[7 * TOPK_MAX + e];
+                if !conf.is_finite() || conf <= 0.0 || conf > 1.0 || (conf as f64 - want_conf).abs() > 1e-3 { bad += 1; }
+            }
+            let ok = bad == 0;
+            fails += !ok as usize;
+            eprintln!("dflash2_select greedy 7-slot walk (topk {topk}): {bad} wrong {}", if ok { "ok" } else { "FAIL" });
+        }
+    }
+
+    // ---- generic tap concat with ntaps=4 (DFlash-2's fc input) ----
+    {
+        let (rows, ntaps) = (3usize, 4usize);
+        let mut tv = vec![0f32; ntaps * NMAX * D];
+        for p in 0..ntaps {
+            for r in 0..rows {
+                for d in 0..D {
+                    tv[p * NMAX * D + r * D + d] = (p * 1000 + r * 100 + d % 71) as f32 * 0.25;
+                }
+            }
+        }
+        let ts = arena.alloc(g, tv.len() * 4)?; ts.write(0, &tv);
+        let out = arena.alloc(g, rows * ntaps * D * 4)?;
+        let tick = arena.alloc(g, 64)?; tick.write(0, &[rows as u32]);
+        let ctl = arena.alloc(g, 64)?;
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("dspark_mix", &[2])?;
+        let push = Push::new().p(ts.addr).p(0).p(out.addr).p(tick.addr).p(ctl.addr)
+            .u(NMAX as u32).u(D as u32).f(0.).f(0.).f(0.).f(0.).f(0.).u(ntaps as u32);
+        rec.dispatch(g, &p, &push, (rows as u32, 1, 1));
+        rec.end(g)?;
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        unsafe { g.device.destroy_fence(f, None); }
+        let got = out.read::<f32>(0, rows * ntaps * D);
+        let mut bad = 0usize;
+        for r in 0..rows {
+            for p2 in 0..ntaps {
+                for d in 0..D {
+                    if got[(r * ntaps + p2) * D + d] != tv[p2 * NMAX * D + r * D + d] { bad += 1; }
+                }
+            }
+        }
+        let ok = bad == 0;
+        fails += !ok as usize;
+        eprintln!("dspark_mix ntaps=4: {bad} wrong {}", if ok { "ok" } else { "FAIL" });
+    }
+    Ok(fails)
+}
+
+/// mmv7 determinism stress (dense, 2 rows, n from the tick as in the engine): `reps` identical dispatches per
+/// (tensor, waves), each output copied aside, all compared bitwise with the first.
+pub fn mmv7_stress(model: &Model, device: &str, reps: usize) -> Result<()> {
+    let inst = Instance::new()?;
+    let g = Gpu::open(&inst, device, 0)?;
+    eprintln!("mmv7 stress on {}", g.name);
+    let mut arena = Arena::new(Place::Device, 512 << 20);
+    let tw = crate::tables::words();
+    let tabs = arena.alloc(&g, tw.len() * 4)?;
+    tabs.write(0, &tw);
+    let mut seed = 11u64;
+    for name in ["blk.0.ffn_gate_inp.weight", "blk.0.attn_sink_proj.weight", "blk.8.loop_q_ctrl_down.weight", "blk.5.attn_k_conv_proj.weight", "output.weight", "blk.0.attn_q.weight"] {
+        let info = model.gguf.info(name)?.clone();
+        let fmt = fmt_of(info.ty)?;
+        let (k, rows, rb) = (info.dims[0], info.dims[1], info.row_bytes());
+        if !(gpu::mmv7_fmt(fmt) && k % 256 == 0) {
+            continue;
+        }
+        let all = model.gguf.bytes(name)?;
+        let w = arena.alloc(&g, rb * rows)?;
+        w.write(0, &all[..rb * rows]);
+        let nb = 2usize;
+        let x: Vec<f32> = (0..nb * k).map(|_| lcg(&mut seed)).collect();
+        let xs = arena.alloc(&g, x.len() * 4)?;
+        xs.write(0, &x);
+        let ys = arena.alloc(&g, nb * rows * 4)?;
+        let outs = arena.alloc(&g, reps * nb * rows * 4)?;
+        let tick = arena.alloc(&g, 256)?;
+        tick.write(0, &[nb as u32; 4]);
+        for wv in [1u32, 2, 4, 8] {
+            let mut rec = Rec::new(&g, false)?;
+            rec.begin(&g, false)?;
+            let p = g.pipe("mmv7", &gpu::mmv7_spec(fmt, nb as u32, k, wv))?;
+            let wgs = rows.div_ceil(8 * wv as usize);
+            let push = Push::new()
+                .p(w.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(tick.addr).p(tabs.addr)
+                .u(rb as u32).u(k as u32).u(rows as u32).u(nb as u32).u(k as u32).u(rows as u32).u(1).u(0).u(0).u(0).f(1.0).u(1).p(tabs.addr);
+            for i in 0..reps {
+                rec.dispatch(&g, &p, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, 1));
+                rec.copy(&g, &ys, &outs.sub(i * nb * rows * 4, nb * rows * 4), nb * rows * 4);
+            }
+            rec.end(&g)?;
+            let f = g.fence()?;
+            gpu::submit(&g, g.cq, rec.cb, f)?;
+            gpu::wait(&g, f, 0)?;
+            let all_out: Vec<f32> = outs.read(0, reps * nb * rows);
+            let first = &all_out[..nb * rows];
+            let mut bad = 0;
+            let mut worst = 0f32;
+            for i in 1..reps {
+                let o = &all_out[i * nb * rows..(i + 1) * nb * rows];
+                let d = first.iter().zip(o).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                if d > 0.0 || o.iter().zip(first).any(|(a, b)| a.to_bits() != b.to_bits()) {
+                    bad += 1;
+                    worst = worst.max(d);
+                }
+            }
+            eprintln!("{name:28} {:?} waves {wv}: {bad}/{} runs differ from the first (max |diff| {worst:.3e})", info.ty, reps - 1);
+            unsafe { g.device.destroy_fence(f, None) };
+        }
+    }
+    Ok(())
+}
+
+/// Mat-vec bandwidth benchmark: GB/s of weight bytes for kernel variants on real tensors (decode, NB = 1).
+pub fn bench(model: &Model, device: &str) -> Result<()> {
+    let inst = Instance::new()?;
+    let g = Gpu::open(&inst, device, 0)?;
+    let mut arena = Arena::new(Place::DeviceOnly, 0);
+    let mut host = Arena::new(Place::Device, 0);
+    let tw = crate::tables::words();
+    let tabs = host.alloc(&g, tw.len() * 4)?;
+    tabs.write(0, &tw);
+    let ones = host.alloc(&g, 4096 * 4)?;
+    ones.write(0, &vec![1f32; 4096]);
+    let ids = host.alloc(&g, 64 * 4)?;
+    ids.write(0, &(0..64u32).map(|i| i * 13 % 128).collect::<Vec<_>>());
+    let tick = host.alloc(&g, 256)?;
+    tick.write(0, &[1u32; 4]);
+    let x = arena.alloc(&g, 16 * 4608 * 4)?;
+    let y = arena.alloc(&g, 16 * 201024 * 4)?;
+    let pool = g.fence()?;
+    let only = std::env::var("BENCH_ONLY").ok();
+    for (name, moe) in [("blk.0.ffn_gate_inp.weight", false), ("blk.8.loop_q_ctrl_down.weight", false), ("blk.8.loop_q_ctrl_gain.weight", false), ("output.weight", false), ("blk.0.attn_q.weight", false), ("blk.0.attn_output.weight", false), ("blk.1.ffn_gate_up_exps.weight", true), ("blk.9.ffn_gate_up_exps.weight", true), ("blk.0.ffn_down_exps.weight", true)] {
+        if only.as_ref().is_some_and(|o| !name.contains(o.as_str())) {
+            continue;
+        }
+        let info = model.gguf.info(name)?.clone();
+        let data = model.gguf.bytes(name)?;
+        let w = host.alloc(&g, data.len() + 64)?;
+        w.write(0, data);
+        let fmt = fmt_of(info.ty)?;
+        let rb = info.row_bytes();
+        let k = info.dims[0];
+        let m = info.dims[1];
+        let eb = if moe { rb * m } else { 0 };
+        let pairs = if moe { 8u32 } else { 1 };
+        let bytes = rb * m * pairs as usize;
+        let mut variants: Vec<(String, &'static str, Vec<u32>, usize)> = vec![("mmv".into(), "mmv", vec![fmt, 1, moe as u32, 0], m)];
+        for r in [4u32, 8, 16, 32] {
+            let rw = ((rb + 7) / 4) as u32;
+            if r as usize * rw as usize > 8192 {
+                continue;
+            }
+            if r != 8 && r != 16 {
+                continue;
+            }
+            for bw in [0u32, 1, 2, 3] {
+                let tag = ["", " raw", " notab", " constx"][bw as usize];
+                variants.push((format!("mmv3 R{r}{tag}"), "mmv3", vec![fmt, 1, moe as u32, r, rw, 1, 0, bw], m.div_ceil(r as usize)));
+                if bw == 0 {
+                    let kx = if k * 4 <= 18 * 1024 { k as u32 } else { 0 };
+                    variants.push((format!("mmv3 R{r} xlds"), "mmv3", vec![fmt, 1, moe as u32, r, rw, 1, kx, 0], m.div_ceil(r as usize)));
+                }
+            }
+        }
+        for r in [8u32, 16] {
+            let sp = gpu::mmv4_spec(rb, k, r as usize);
+            if (sp[0] * sp[1]) as usize * 4 <= 28 * 1024 && sp[2] <= 4 {
+                variants.push((format!("mmv4 R{r}"), "mmv4", vec![fmt, moe as u32, sp[0], sp[1], sp[2], 0], m.div_ceil(r as usize)));
+                for npw in [72u32, 144, 288] {
+                    variants.push((format!("mmv4p R{r} W{npw}"), "mmv4p", vec![fmt, moe as u32, sp[0], sp[1], sp[2], 1], npw as usize));
+                }
+            }
+        }
+        if gpu::mmv6_fmt(fmt) && k % 256 == 0 || moe && gpu::mmv6_fmt(fmt) {
+            for (wv, sg, ko) in [(4u32, 0u32, 0u32), (8, 0, 0), (8, 0, 1)] {
+                let mut sp = gpu::mmv6_spec(fmt, moe, k, wv);
+                sp[7] = sg;
+                sp[9] = ko;
+                variants.push((format!("mmv6 w{wv} s{sg} ko{ko}"), "mmv6", sp, m.div_ceil(gpu::mmv6_rpw(fmt, k) * wv as usize)));
+            }
+        }
+        if !moe && gpu::mmv7_fmt(fmt) && k % 256 == 0 {
+            for wv in [1u32, 2, 4, 8] {
+                variants.push((format!("mmv7 nb4 w{wv}"), "mmv7", gpu::mmv7_spec(fmt, 4, k, wv), m.div_ceil(8 * wv as usize)));
+            }
+            variants.push(("mmv nb4".into(), "mmv", vec![fmt, 4, 0, 0], m));
+        }
+        variants.retain(|v| v.1 != "mmv3" || !v.0.contains(' ') || v.0.ends_with("R8") || v.0.ends_with("R16"));
+        for (label, kern, spec, wgs) in variants {
+            let p = g.pipe(if kern == "mmv4p" { "mmv4" } else { kern }, &spec)?;
+            let rows_n = if label.contains("nb4") { 4 } else { pairs };
+            let push = Push::new()
+                .p(w.addr).p(x.addr).p(y.addr).p(tick.addr).p(ids.addr).p(ones.addr)
+                .u(rb as u32).u(k as u32).u(m as u32).u(rows_n).u(k as u32).u(m as u32).u(8).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr);
+            let mut rec = Rec::new(&g, false)?;
+            let reps = 20;
+            rec.begin(&g, true)?;
+            for _ in 0..reps {
+                let grid = if kern == "mmv4p" { (wgs as u32, 1, 1) } else { (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, pairs) };
+                rec.dispatch(&g, &p, &push, grid);
+            }
+            rec.end(&g)?;
+            gpu::submit(&g, g.cq, rec.cb, pool)?;
+            gpu::wait(&g, pool, 0)?;
+            let mut prof = std::collections::BTreeMap::new();
+            rec.profile(&g, &mut prof)?;
+            let (ns, c) = prof.values().next().copied().unwrap_or((0.0, 1));
+            let per = ns / c as f64;
+            eprintln!("{name:32} {label:14} {:8.1} us  {:6.1} GB/s", per / 1e3, bytes as f64 / per);
+        }
+    }
+    Ok(())
+}
+
+/// Grid barrier check (gridtest.comp): every element must equal `phases`; also the time per phase (barrier cost).
+pub fn gridtest(device: &str, nwg: u32, phases: u32, n: usize) -> Result<()> {
+    let inst = Instance::new()?;
+    let g = Gpu::open(&inst, device, 0)?;
+    let mut host = Arena::new(Place::Device, 0);
+    let a = host.alloc(&g, n * 4)?;
+    let b = host.alloc(&g, n * 4)?;
+    let bar = host.alloc(&g, 64)?;
+    a.write(0, &vec![0f32; n]);
+    b.write(0, &vec![0f32; n]);
+    bar.write(0, &[0u32; 16]);
+    let p = g.pipe("gridtest", &[])?;
+    // GRID_DISPATCH=1: one dispatch per phase with a barrier between (the engine's current pattern)
+    let per = std::env::var("GRID_DISPATCH").is_ok();
+    let mut rec = Rec::new(&g, false)?;
+    rec.begin(&g, false)?;
+    if per {
+        for k in 0..phases {
+            let push = Push::new().p(a.addr).p(b.addr).p(bar.addr).u(n as u32).u(1).u(nwg).u(k);
+            rec.dispatch(&g, &p, &push, (nwg, 1, 1));
+        }
+    } else {
+        let push = Push::new().p(a.addr).p(b.addr).p(bar.addr).u(n as u32).u(phases).u(nwg).u(0);
+        rec.dispatch(&g, &p, &push, (nwg, 1, 1));
+    }
+    rec.end(&g)?;
+    let f = g.fence()?;
+    let t0 = std::time::Instant::now();
+    gpu::submit(&g, g.cq, rec.cb, f)?;
+    gpu::wait(&g, f, 0)?;
+    let dt = t0.elapsed().as_secs_f64();
+    let out: Vec<f32> = if phases % 2 == 0 { a.read(0, n) } else { b.read(0, n) };
+    let bad = out.iter().filter(|&&v| v != phases as f32).count();
+    eprintln!("gridtest on {}: {nwg} workgroups, {phases} phases in {:.1} ms ({:.2} us per phase), mismatches {bad} / {n}", g.name, dt * 1e3, dt * 1e6 / phases as f64);
+    ensure!(bad == 0, "grid barrier failed");
+    Ok(())
+}
+
+/// Streaming read bandwidth of a 256 MiB VRAM buffer (membw.comp) for several workgroup counts.
+pub fn membw(device: &str) -> Result<()> {
+    let inst = Instance::new()?;
+    let g = Gpu::open(&inst, device, 0)?;
+    let mut a = Arena::new(Place::DeviceOnly, 0);
+    let bytes = 256usize << 20;
+    let src = a.alloc(&g, bytes)?;
+    let dst = a.alloc(&g, 1 << 20)?;
+    for mode in 0..4u32 {
+    let p = g.pipe("membw", &[mode])?;
+    for nwg in [576u32, 4096] {
+        let push = Push::new().p(src.addr).p(dst.addr).u((bytes / 16) as u32);
+        let mut rec = Rec::new(&g, false)?;
+        rec.begin(&g, true)?;
+        for _ in 0..10 {
+            rec.dispatch(&g, &p, &push, (nwg, 1, 1));
+        }
+        rec.end(&g)?;
+        let f = g.fence()?;
+        gpu::submit(&g, g.cq, rec.cb, f)?;
+        gpu::wait(&g, f, 0)?;
+        let mut prof = std::collections::BTreeMap::new();
+        rec.profile(&g, &mut prof)?;
+        let (ns, c) = prof.values().next().copied().unwrap_or((0.0, 1));
+        eprintln!("membw {}: {} loads, {nwg} workgroups: {:.1} GB/s", g.name, ["vec4", "dword", "u16", "u8"][mode as usize], bytes as f64 / (ns / c as f64));
+    }
+    }
+    Ok(())
+}
+
+// ---- KV cache formats, bf16 tail ring and KVarN tiles (engine LOG L-007) ----
+//
+// CPU model of the kv.glsl formats (the quantizer oracle), the attention read path (pool page / bf16 tail /
+// batch planes, block and KVarN sources) and the KVarN seal round-trip, all against a CPU reference on the
+// same bytes.
+
+const IQ4NL: [f32; 16] = [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0];
+
+/// f32 -> f16 bits, round-to-nearest-even (GLSL packHalf2x16); finite inputs in normal range only
+fn f16_bits(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xFF) as i32;
+    let frac = b & 0x7FFFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if frac != 0 { 0x201 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e > 0 {
+        // RADV lowers packHalf2x16 to cvt_pkrtk, which rounds toward zero (selftest L-007: every scale sits 1 LSB
+        // below the RNE value with RNE as the CPU model)
+        let q = frac >> 13;
+        if q > 0x3FF {
+            return sign | (((e + 1) as u32) << 10) as u16;
+        }
+        return sign | ((e as u32) << 10) as u16 | q as u16;
+    }
+    // subnormal result: value = round(m24 >> drop) * 2^-24, m24 = frac | 0x800000, drop = 13 - e ... e in [-9, 0]
+    if e < -10 {
+        return sign;
+    }
+    let m = (frac | 0x80_0000) as u32; // 24-bit significand
+    let drop = (13 - e) as u32; // e <= 0 -> drop >= 13, keeps 10 + (13 - drop)... v = m >> (drop) with RNE
+    sign | ((m >> drop) as u16)
+}
+
+/// f16 bits -> f32
+fn f16_val(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let e = ((h >> 10) & 0x1F) as i32;
+    let m = (h & 0x3FF) as u32;
+    if e == 0 {
+        if m == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut ee = 113i32; // m * 2^-24 normalized to [1,2): f32 exponent = 113 - shifts
+        let mut mm = m;
+        while mm & 0x400 == 0 {
+            mm <<= 1;
+            ee -= 1;
+        }
+        return f32::from_bits(sign | ((ee as u32) << 23) | ((mm & 0x3FF) << 13));
+    }
+    if e == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (m << 13));
+    }
+    f32::from_bits(sign | (((e + 112) as u32) << 23) | (m << 13))
+}
+
+fn bf16_bits(x: f32) -> u16 {
+    let b = x.to_bits();
+    ((b + 0x7FFF + ((b >> 16) & 1)) >> 16) as u16
+}
+pub(crate) fn bf16_val(h: u16) -> f32 {
+    f32::from_bits((h as u32) << 16)
+}
+
+fn kv_db(f: u32) -> usize {
+    match f {
+        0 | 7 => 256,
+        1 => 128,
+        2 => 96,
+        3 => 80,
+        _ => 64,
+    }
+}
+fn kv_sb(f: u32) -> usize {
+    if f == 0 || f == 7 {
+        0
+    } else if f == 5 {
+        16
+    } else {
+        8
+    }
+}
+fn kv_cell(f: u32) -> usize {
+    kv_db(f) + kv_sb(f)
+}
+fn plane_bytes(f: u32) -> usize {
+    if f >= 12 {
+        16 * (2048 * (f - 10) as usize + 1024)
+    } else {
+        256 * 8 * (kv_cell(f) + kv_sb(f))
+    }
+}
+
+/// the quantizer: the batch-plane cell of one 128-dim row of block format f (kvq.comp semantics)
+fn quant_cell(x: &[f32], f: u32) -> Vec<u8> {
+    assert_eq!(x.len(), 128);
+    let mut out = vec![0u8; kv_cell(f)];
+    if f == 0 || f == 7 {
+        for wd in 0..64 {
+            let lo = if f == 0 { bf16_bits(x[2 * wd]) } else { f16_bits(x[2 * wd]) } as u32;
+            let hi = if f == 0 { bf16_bits(x[2 * wd + 1]) } else { f16_bits(x[2 * wd + 1]) } as u32;
+            out[4 * wd..4 * wd + 4].copy_from_slice(&(lo | (hi << 16)).to_le_bytes());
+        }
+        return out;
+    }
+    for blk in 0..4usize {
+        let s = &x[blk * 32..blk * 32 + 32];
+        let (amin, d) = if f == 5 {
+            let mx = s.iter().copied().fold(s[0], f32::max);
+            let mn = s.iter().copied().fold(s[0], f32::min);
+            (mn, (mx - mn) / 15.0)
+        } else {
+            let mut amax = 0.0f32;
+            let mut maxv = 0.0f32;
+            for &v in s.iter() {
+                let a = v.abs();
+                if a > amax { amax = a; maxv = v; }   // signed element of largest magnitude, as in kvq.comp
+            }
+            (0.0f32, match f {
+                2 => maxv / -32.0,
+                3 => maxv / -16.0,
+                4 => maxv / -8.0,
+                _ => amax / 127.0,                    // q8_0 (1), iq4_nl (6)
+            })
+        };
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let qr = |v: f32| -> i32 { if v >= 0.0 { (v + 0.5).floor() as i32 } else { (-(-v + 0.5).floor()) as i32 } };
+        if f == 1 {
+            for (e, &v) in s.iter().enumerate() {
+                out[blk * 32 + e] = (qr(v * id) as u32 & 255) as u8;
+            }
+        } else {
+            let mut hiw8 = 0u32;
+            for g in 0..4usize {
+                let mut lo = 0u32;
+                let mut h16 = 0u16;
+                for e in 0..8usize {
+                    let v = s[g * 8 + e];
+                    let u: u32 = match f {
+                        2 => (qr(v * id).clamp(-32, 31) + 32) as u32,
+                        3 => (qr(v * id).clamp(-16, 15) + 16) as u32,
+                        4 => (qr(v * id).clamp(-8, 7) + 8) as u32,
+                        5 => qr((v - amin) * id).clamp(0, 15) as u32,
+                        _ => {
+                            let y = v * id;
+                            let mut idx = 0u32;
+                            for j in 1..16usize {
+                                if y >= 0.5 * (IQ4NL[j] + IQ4NL[j - 1]) {
+                                    idx += 1;
+                                }
+                            }
+                            idx
+                        }
+                    };
+                    lo |= (u & 15) << (4 * e);
+                    if f == 2 {
+                        h16 |= ((u >> 4) as u16) << (2 * e);
+                    } else if f == 3 {
+                        hiw8 |= (u >> 4) << (e + 8 * g);
+                    }
+                }
+                let l = blk * 4 + g;
+                out[l * 4..l * 4 + 4].copy_from_slice(&lo.to_le_bytes());
+                if f == 2 {
+                    out[64 + l * 2..64 + l * 2 + 2].copy_from_slice(&h16.to_le_bytes());
+                }
+            }
+            if f == 3 {
+                out[64 + blk * 4..64 + blk * 4 + 4].copy_from_slice(&hiw8.to_le_bytes());
+            }
+        }
+        let so = kv_db(f);
+        out[so + blk * 2..so + blk * 2 + 2].copy_from_slice(&f16_bits(d).to_le_bytes());
+        if f == 5 {
+            out[so + 8 + blk * 2..so + 8 + blk * 2 + 2].copy_from_slice(&f16_bits(amin).to_le_bytes());
+        }
+    }
+    out
+}
+
+/// the kv_row8 dequantization of one cell
+fn dequant_cell(c: &[u8], f: u32) -> Vec<f32> {
+    let rdw = |o: usize| u32::from_le_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]]);
+    let r16 = |o: usize| u16::from_le_bytes([c[o], c[o + 1]]);
+    let so = kv_db(f);
+    let mut v = vec![0.0f32; 128];
+    if f == 0 {
+        for i in 0..64 {
+            v[2 * i] = bf16_val((rdw(4 * i) & 0xFFFF) as u16);
+            v[2 * i + 1] = bf16_val((rdw(4 * i) >> 16) as u16);
+        }
+        return v;
+    }
+    if f == 7 {
+        for i in 0..128 {
+            v[i] = f16_val(r16(2 * i));
+        }
+        return v;
+    }
+    for l in 0..16usize {
+        let d = f16_val(r16(so + (l / 4) * 2));
+        let lo = rdw(l * 4);
+        for e in 0..8usize {
+            v[l * 8 + e] = match f {
+                1 => (c[l * 8 + e] as i8 as f32) * d,
+                2 => {
+                    let hi = r16(64 + l * 2);
+                    ((((lo >> (4 * e)) & 15) | (((hi >> (2 * e)) & 3) as u32) << 4) as i32 - 32) as f32 * d
+                }
+                3 => {
+                    let hb = rdw(64 + (l / 4) * 4) >> (8 * (l % 4));
+                    ((((lo >> (4 * e)) & 15) | (((hb >> e) & 1) << 4)) as i32 - 16) as f32 * d
+                }
+                4 => (((lo >> (4 * e)) & 15) as i32 - 8) as f32 * d,
+                5 => {
+                    let mn = f16_val(r16(so + 8 + (l / 4) * 2));
+                    ((lo >> (4 * e)) & 15) as f32 * d + mn
+                }
+                _ => IQ4NL[((lo >> (4 * e)) & 15) as usize] * d,
+            };
+        }
+    }
+    v
+}
+
+/// the kvn_row8 reconstruction of tile row `t` from the tile bytes (chan = K tile)
+pub(crate) fn kvarn_row(c: &[u8], f: u32, t: usize, chan: bool) -> Vec<f32> {
+    let n = f - 10;
+    let mask = (1u32 << n) - 1;
+    let ax = 2048 * n as usize;
+    // reads past the tile (the last code's 64-bit window / channel 127's Bk dword) mirror the GPU's view of
+    // the neighbouring pool bytes (engine LOG L-018); absent in a tight test slice -> zeros
+    let at = |o: usize| if o < c.len() { c[o] } else { 0 };
+    let r16 = |o: usize| u16::from_le_bytes([at(o), at(o + 1)]);
+    let mut v = vec![0.0f32; 128];
+    for cc in 0..128usize {
+        // L-020a2 split bitplanes (N == 5, 6): low nibble plane bytes [0, 64) of the row + high plane
+        // (N-4 bits per dim in dim order) at bytes [64, 64 + 16*(N-4)); other N: one contiguous stream
+        let q = if n == 5 || n == 6 {
+            let rb = t * (16 * n as usize);
+            let lo = (at(rb + cc / 2) >> (4 * (cc & 1))) & 15;
+            let (hb, hs, hm) = if n == 5 {
+                (rb + 64 + cc / 8, (cc % 8) as u32, 1u8)
+            } else {
+                (rb + 64 + cc / 4, (2 * (cc % 4)) as u32, 3u8)
+            };
+            (lo | ((at(hb) >> hs) & hm) << 4) as u32
+        } else {
+            let bit = cc * n as usize;
+            let byte = (bit / 8) + t * (16 * n as usize);
+            let sh = (bit % 8) as u32;
+            let mut w = 0u64;
+            for i in 0..8 {
+                if byte + i < c.len() {
+                    w |= (c[byte + i] as u64) << (8 * i);
+                }
+            }
+            ((w >> sh) as u32) & mask
+        };
+        // K tiles (chan): Ak f32 at cc*4, Bk f16 at 512+2cc, the row's Ck f16 at 768+2t; V tiles: Cv f32[cc], Av 512+2t, Bv 768+2t
+        let cv = f32::from_bits(u32::from_le_bytes([c[ax + 4 * cc], c[ax + 4 * cc + 1], c[ax + 4 * cc + 2], c[ax + 4 * cc + 3]]));
+        if chan {
+            let bk = f16_val(r16(ax + 512 + 2 * cc));
+            let ck = f16_val(r16(ax + 768 + 2 * t));
+            v[cc] = ck * (cv * q as f32 + bk);
+        } else {
+            let av = f16_val(r16(ax + 512 + 2 * t));
+            let bv = f16_val(r16(ax + 768 + 2 * t));
+            v[cc] = cv * (av * q as f32 + bv);
+        }
+    }
+    v
+}
+
+/// A synthetic KV cache fixture: a pool page pair, the bf16 tail ring and the batch planes for one visit, with
+/// the per-key dequantized reference values the attention kernels must reproduce.
+struct Fix {
+    nk: usize,
+    sealed: usize,
+    base: usize,
+    slot: usize,
+    kf: u32,
+    vf: u32,
+    kbf: u32,
+    vbf: u32,
+    page_bytes: usize,
+    slot_off: usize,
+    pool: Vec<u8>,
+    tail: Vec<u16>, // [2 planes][tail_cap][1024] elements
+    bkv: Vec<u8>,
+    kref: Vec<Vec<f32>>, // [key][8 kvh x 128 dims]
+    vref: Vec<Vec<f32>>,
+    tail_cap: u32,
+}
+
+fn bat_off(cap: usize, fmt: u32, kvh: usize, idx: usize, scale: bool) -> usize {
+    if scale {
+        cap * 8 * kv_cell(fmt) + (kvh * cap + idx) * kv_sb(fmt)
+    } else {
+        (kvh * cap + idx) * kv_cell(fmt)
+    }
+}
+// CPU mirror of kv.glsl::tail_idx: the first 128 positions are the pinned sink tile, the rest cycle.
+fn tail_idx(pos: usize, cap: usize) -> usize {
+    if cap == 0 {
+        0
+    } else if pos < 128 || cap <= 128 {
+        pos % cap
+    } else {
+        128 + (pos - 128) % (cap - 128)
+    }
+}
+
+/// Build the fixture. Block formats: pool cells are quantized by the CPU model. KVarN: the first 128 keys are
+/// pinned losslessly in the tail (never sealed), tile 1 is sealed by the GPU later; all tail / batch cells are f16.
+fn mk_fix(kf: u32, vf: u32, kbf: u32, vbf: u32, slot: usize, seed: u64) -> Fix {
+    mk_fix_at(kf, vf, kbf, vbf, slot, seed, 500, 350, 512)
+}
+
+/// The fixture with an explicit context shape (`nk` keys, batch from `base`, tail-ring capacity).
+/// L-020a4: the QSA gate needs a > 1024-key context so the exact window `[kme, pos]` is non-trivial.
+fn mk_fix_at(kf: u32, vf: u32, kbf: u32, vbf: u32, slot: usize, seed: u64, nk: usize, base: usize, tail_cap: u32) -> Fix {
+    use crate::engine::NMAX;
+    let kvarn = kf >= 12;
+    let sealed = if kvarn { 256 } else { base };
+    if kvarn {
+        assert!(nk >= 288 && tail_cap >= 384, "KVarN fixture needs tile 1 sealed and a ring cap >= 384");
+    }
+    let mut seed = seed;
+    let src: Vec<f32> = (0..2 * nk * 1024).map(|_| lcg(&mut seed) * 4.0).collect();
+    let npages = (nk + 255) / 256;
+    let page_bytes = 8 * (plane_bytes(kf) + plane_bytes(vf));
+    let plane_k = plane_bytes(kf);
+    let mut pool = vec![0u8; (npages + slot) * page_bytes]; // slot_off is additive to page * page_bytes
+    let mut tail = vec![0u16; 2 * tail_cap as usize * 1024];
+    let bat_k = NMAX * 8 * kv_cell(kbf) + NMAX * 8 * kv_sb(kbf);
+    let mut bkv = vec![0u8; bat_k + NMAX * 8 * kv_cell(vbf) + NMAX * 8 * kv_sb(vbf)];
+    let mut kref = vec![Vec::new(); nk];
+    let mut vref = vec![Vec::new(); nk];
+    for key in 0..nk {
+        let mut kv = Vec::with_capacity(1024);
+        let mut vv = Vec::with_capacity(1024);
+        for kvh in 0..8usize {
+            let kx = &src[key * 2048 + kvh * 128..key * 2048 + kvh * 128 + 128];
+            let vx = &src[key * 2048 + 1024 + kvh * 128..key * 2048 + 1024 + kvh * 128 + 128];
+            // KVarN tail cells are f16: keys < 128 pin the permanent sink tile, keys >= 128 use the ring.
+            // The unsealed reference is these exact f16 values; attn_case / qsa_case replace tile 1's
+            // reference with the GPU-sealed reconstruction (tile 0 is never read from the pool).
+            if kvarn && key < base {
+                let idx = tail_idx(key, tail_cap as usize);
+                for d in 0..128 {
+                    let kb = f16_bits(kx[d]);
+                    let vb = f16_bits(vx[d]);
+                    tail[idx * 1024 + kvh * 128 + d] = kb;
+                    tail[tail_cap as usize * 1024 + idx * 1024 + kvh * 128 + d] = vb;
+                    kv.push(f16_val(kb));
+                    vv.push(f16_val(vb));
+                }
+            } else if key < sealed {
+                let kc = quant_cell(kx, kf);
+                let vc = quant_cell(vx, vf);
+                let po = slot * page_bytes + (key / 256) * page_bytes;
+                let ko = po + (kvh * 256 + key % 256) * kv_cell(kf);
+                let kos = po + 256 * 8 * kv_cell(kf) + (kvh * 256 + key % 256) * kv_sb(kf);
+                pool[ko..ko + kv_db(kf)].copy_from_slice(&kc[..kv_db(kf)]);
+                if kv_sb(kf) > 0 {
+                    pool[kos..kos + kv_sb(kf)].copy_from_slice(&kc[kv_db(kf)..]);
+                }
+                let vo = po + plane_k + (kvh * 256 + key % 256) * kv_cell(vf);
+                let vos = po + plane_k + 256 * 8 * kv_cell(vf) + (kvh * 256 + key % 256) * kv_sb(vf);
+                pool[vo..vo + kv_db(vf)].copy_from_slice(&vc[..kv_db(vf)]);
+                if kv_sb(vf) > 0 {
+                    pool[vos..vos + kv_sb(vf)].copy_from_slice(&vc[kv_db(vf)..]);
+                }
+                kv.extend_from_slice(&dequant_cell(&kc, kf));
+                vv.extend_from_slice(&dequant_cell(&vc, vf));
+            } else if key < base {
+                let idx = tail_idx(key, tail_cap as usize);
+                for d in 0..128 {
+                    let kb = f16_bits(kx[d]);
+                    let vb = f16_bits(vx[d]);
+                    tail[idx * 1024 + kvh * 128 + d] = kb;
+                    tail[tail_cap as usize * 1024 + idx * 1024 + kvh * 128 + d] = vb;
+                    kv.push(f16_val(kb));
+                    vv.push(f16_val(vb));
+                }
+            } else {
+                let kc = quant_cell(kx, kbf);
+                let vc = quant_cell(vx, vbf);
+                let co = key - base;
+                let ko = bat_off(NMAX, kbf, kvh, co, false);
+                let kos = bat_off(NMAX, kbf, kvh, co, true);
+                bkv[ko..ko + kv_db(kbf)].copy_from_slice(&kc[..kv_db(kbf)]);
+                if kv_sb(kbf) > 0 {
+                    bkv[kos..kos + kv_sb(kbf)].copy_from_slice(&kc[kv_db(kbf)..]);
+                }
+                let vo = bat_k + bat_off(NMAX, vbf, kvh, co, false);
+                let vos = bat_k + bat_off(NMAX, vbf, kvh, co, true);
+                bkv[vo..vo + kv_db(vbf)].copy_from_slice(&vc[..kv_db(vbf)]);
+                if kv_sb(vbf) > 0 {
+                    bkv[vos..vos + kv_sb(vbf)].copy_from_slice(&vc[kv_db(vbf)..]);
+                }
+                kv.extend_from_slice(&dequant_cell(&kc, kbf));
+                vv.extend_from_slice(&dequant_cell(&vc, vbf));
+            }
+        }
+        kref[key] = kv;
+        vref[key] = vv;
+    }
+    Fix { nk, sealed, base, slot, kf, vf, kbf, vbf, page_bytes, slot_off: slot * page_bytes, pool, tail, bkv, kref, vref, tail_cap }
+}
+
+/// Upload the fixture and run one decode-attention kernel (attn2 / attn3) over the single row; `tcap_push` is the
+/// pushed tail_cap (0 selects the attn3 fast paths, > 0 the per-key loader path). Compare m / l / acc with the
+/// reference. Returns the mismatch count.
+fn attn_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, kern: &'static str, tcap_push: u32) -> Result<usize> {
+    use crate::engine::NMAX;
+    let kvarn = f.kf >= 12;
+    let slot = f.slot;
+    let mut seed = 1234 + (kern.as_bytes()[0] as u64) * 31 + tcap_push as u64 + (f.sealed as u64) * 7;
+    let q: Vec<f32> = (0..3072).map(|_| lcg(&mut seed) * 3.0).collect();
+    let qs = arena.alloc(g, 3072 * 4)?;
+    qs.write(0, &q);
+    let part = arena.alloc(g, 8 * 392 * 4)?;
+    let tab = arena.alloc(g, 24 * 17 * 4)?;
+    tab.write(0, &vec![0f32; 24 * 17]); // the arena does not zero: a dirty bias table swamps the fixture scores
+    let mut tickw = vec![0u32; 16 + 12];
+    tickw[0] = 1;
+    tickw[1] = 1;
+    tickw[2] = 1;
+    tickw[4] = 1024;
+    tickw[5] = 1;
+    let pt = arena.alloc(g, 8)?;
+    pt.write(0, &[0u32, 1]);
+    tickw[16 + 5] = pt.addr as u32;
+    tickw[16 + 6] = (pt.addr >> 32) as u32;
+    tickw[16 + 0] = 0; // seq
+    tickw[16 + 1] = (f.nk - 1) as u32;
+    tickw[16 + 2] = f.base as u32;
+    tickw[16 + 3] = 0; // r0
+    tickw[16 + 4] = 1; // nseq
+    tickw[16 + 7] = 0; // ring
+    let tick = arena.alloc(g, tickw.len() * 4)?;
+    tick.write(0, &tickw);
+    let mut sealw = vec![0u32; 8];
+    sealw[slot] = f.sealed as u32;
+    let seal_s = arena.alloc(g, 32)?;
+    seal_s.write(0, &sealw);
+
+    // KVarN: seal tile 1 from the f16 tail ring; tile 0 stays lossless in the tail and is never pooled
+    if kvarn {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("kvarn_seal", &[f.kf, f.vf, 1, 1])?;
+        let push = Push::new()
+            .p(tail_s.addr).p(pool_s.addr).p(f.page_bytes as u64).p(f.slot_off as u64).p(pt.addr)
+            .u(f.tail_cap).u(1).u(slot as u32).u(0).u(0).u((2 * f.tail_cap as usize * 1024) as u32);
+        rec.dispatch(g, &p, &push, (1, 8, 2));
+        rec.end(g)?;
+        let fl = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, fl)?;
+        gpu::wait(g, fl, 0)?;
+        unsafe { g.device.destroy_fence(fl, None) };
+        let pb = pool_s.read::<u8>(0, f.pool.len());
+        let tb = 2048 * (f.kf - 10) as usize + 1024;
+        let plane_k = 16 * tb;
+        for key in 128..f.sealed {
+            for kvh in 0..8usize {
+                for kv in 0..2usize {
+                    let off = f.slot_off + (kvh * 2 + ((key >> 7) & 1)) * tb + kv * plane_k;
+                    let row = kvarn_row(&pb[off..(off + tb + 8).min(pb.len())], f.kf, key & 127, kv == 0);
+                    let dst = if kv == 0 { &mut f.kref[key] } else { &mut f.vref[key] };
+                    dst[kvh * 128..kvh * 128 + 128].copy_from_slice(&row);
+                }
+            }
+        }
+    }
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let spec = [f.kf, f.vf, f.kbf, f.vbf, 1024];
+    let p = g.pipe(kern, &spec)?;
+    let mut push = Push::new()
+        .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(tail_s.addr)
+        .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr)
+        .u(NMAX as u32).u(0).u(slot as u32).u(40).u(1056).u(0).u(16).u(0).u(tcap_push).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
+        .f(0.1);
+    if kern == "attn3" {
+        // attn3's P continues after the scale with the L-009 sparse fields (mask, mass, spm), engine push order
+        push = push.p(0u64).p(0u64).u(0);
+    }
+    rec.dispatch(g, &p, &push, (1, 8, 1));
+    rec.end(g)?;
+    let fl = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, fl)?;
+    gpu::wait(g, fl, 0)?;
+    let got = part.read::<f32>(0, 8 * 392);
+    unsafe { g.device.destroy_fence(fl, None) };
+    let mut bad = 0;
+    let scale = 0.1f32;
+    for gidx in 0..8usize {
+        for hj in 0..3usize {
+            let h = gidx * 3 + hj;
+            let qv = &q[h * 128..h * 128 + 128];
+            let mut m = f32::MIN;
+            for key in 0..f.nk {
+                let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                let mut d = 0f32;
+                for e in 0..128 {
+                    d += qv[e] * kr[e];
+                }
+                m = m.max(d * scale);
+            }
+            let mut l = 0f32;
+            let mut acc = [0f32; 128];
+            for key in 0..f.nk {
+                let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                let vr = &f.vref[key][gidx * 128..gidx * 128 + 128];
+                let mut d = 0f32;
+                for e in 0..128 {
+                    d += qv[e] * kr[e];
+                }
+                let ex = (d * scale - m).exp();
+                l += ex;
+                for (o, a) in acc.iter_mut().enumerate() {
+                    *a += ex * vr[o];
+                }
+            }
+            let b = (gidx * 392) as usize;
+            let rel = |a: f32, e: f32| (a - e).abs() / (e.abs() + 1e-2);
+            let mut mag = 0f32;
+            for e in 0..128 {
+                mag = mag.max(acc[e].abs());
+            }
+            let mut maxerr = 0f32;
+            for e in 0..128 {
+                maxerr = maxerr.max((got[b + 8 + hj * 128 + e] - acc[e]).abs() / (mag + 1e-3));
+            }
+            if rel(got[b + hj], m) > 1e-3 || rel(got[b + 3 + hj], l) > 1e-3 || maxerr > 2e-3 {
+                bad += 1;
+                eprintln!("  {kern} tcap {tcap_push} g{gidx} h{hj}: m {} vs {m} | l {} vs {l} | accrel {maxerr:.2e}", got[b + hj], got[b + 3 + hj]);
+            }
+        }
+    }
+    Ok(bad)
+}
+
+/// L-020a4: the QSA gather kernel (attn_qsa) over a fixture whose row crosses every source.
+/// Context 1200 keys, batch from 1150: pos = 1199 gives the exact window kme = 160 (the kernel's
+/// `pos + 1 > 1024` rule), so the read set is sel-block keys below kme (KVarN: pool tiles [0, 128),
+/// bf16 tail rows [128, kme); block: pool cells) plus the whole window [kme, pos] (tail rows plus
+/// the bf16 batch cells). Runs a full and a sparse (every other block) sel list, checks the merged
+/// partials against the reference softmax over exactly the keys attn_qsa must read, and fails if the
+/// kernel would read a key outside that set (an unselected key with a nonzero reference row would
+/// shift l / acc; the sel list itself moves keys in and out of the read set between the two runs).
+fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice) -> Result<usize> {
+    use crate::engine::NMAX;
+    let kvarn = f.kf >= 12;
+    let slot = f.slot;
+    let pos = f.nk - 1;
+    let kme = if pos + 1 > 1024 { (pos + 1 - 1024) & !31 } else { 0 };
+    assert!(kme > 0 && kme >= 32, "fixture must place selected blocks below the window");
+    let mut seed = 4242 + (f.kf as u64) * 29 + (f.slot as u64) * 3;
+    let q: Vec<f32> = (0..3072).map(|_| lcg(&mut seed) * 3.0).collect();
+    let qs = arena.alloc(g, 3072 * 4)?;
+    qs.write(0, &q);
+    let tab = arena.alloc(g, 24 * 17 * 4)?;
+    tab.write(0, &vec![0f32; 24 * 17]); // the arena does not zero: a dirty bias table swamps the fixture scores
+    let mut tickw = vec![0u32; 16 + 12];
+    tickw[0] = 1;
+    tickw[1] = 1;
+    tickw[2] = 1;
+    let pt = arena.alloc(g, 8)?;
+    let pages: Vec<u32> = (0..f.nk.div_ceil(256) as u32).collect(); // pool pages 0.. : the fixture lays them at (page + slot) * page_bytes, slot_off = slot * page_bytes
+    pt.write(0, &pages);
+    tickw[16 + 5] = pt.addr as u32;
+    tickw[16 + 6] = (pt.addr >> 32) as u32;
+    tickw[16 + 0] = 0; // seq
+    tickw[16 + 1] = pos as u32;
+    tickw[16 + 2] = f.base as u32;
+    tickw[16 + 3] = 0; // r0
+    tickw[16 + 4] = 1; // nseq
+    tickw[16 + 7] = 0; // ring
+    let tick = arena.alloc(g, tickw.len() * 4)?;
+    tick.write(0, &tickw);
+    let mut sealw = vec![0u32; 8];
+    sealw[slot] = f.sealed as u32;
+    let seal_s = arena.alloc(g, 32)?;
+    seal_s.write(0, &sealw);
+
+    // KVarN: seal tile 1 from the f16 tail ring (identical to attn_case: tile 0 is never pooled)
+    // (identical to attn_case: the pool tiles are produced by the real seal kernel)
+    if kvarn {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("kvarn_seal", &[f.kf, f.vf, 1, 1])?;
+        let push = Push::new()
+            .p(tail_s.addr).p(pool_s.addr).p(f.page_bytes as u64).p(f.slot_off as u64).p(pt.addr)
+            .u(f.tail_cap).u(1).u(slot as u32).u(0).u(0).u((2 * f.tail_cap as usize * 1024) as u32);
+        rec.dispatch(g, &p, &push, (1, 8, 2));
+        rec.end(g)?;
+        let fl = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, fl)?;
+        gpu::wait(g, fl, 0)?;
+        unsafe { g.device.destroy_fence(fl, None) };
+        let pb = pool_s.read::<u8>(0, f.pool.len());
+        let tb = 2048 * (f.kf - 10) as usize + 1024;
+        let plane_k = 16 * tb;
+        for key in 128..f.sealed {
+            for kvh in 0..8usize {
+                for kv in 0..2usize {
+                    let off = f.slot_off + (kvh * 2 + ((key >> 7) & 1)) * tb + kv * plane_k;
+                    let row = kvarn_row(&pb[off..(off + tb + 8).min(pb.len())], f.kf, key & 127, kv == 0);
+                    let dst = if kv == 0 { &mut f.kref[key] } else { &mut f.vref[key] };
+                    dst[kvh * 128..kvh * 128 + 128].copy_from_slice(&row);
+                }
+            }
+        }
+    }
+
+    let scale = 0.1f32;
+    let mut bad = 0usize;
+    // full sel list (every 4-key block below kme, the QSA block unit: key = 4*block + gs&3) and a
+    // sparse subset: the kernel must read exactly the selected keys plus the window, and both runs
+    // must match their own reference.
+    let full: Vec<i32> = (0..(kme / 4) as i32).collect();
+    let sparse: Vec<i32> = full.iter().step_by(2).copied().collect();
+    // L-021c: the third list makes split 0 an all-skipped split: 64 `-1` sentinels (key wraps past
+    // pos), 56 real block ids whose keys are >= kme, and 8 ids >= nblk_g (keys > pos). None of
+    // these keys may score, stage a V row, or contribute mass.
+    let nblk_g = f.nk / 4;
+    let mut skipped: Vec<i32> = vec![-1; 64];
+    skipped.extend((kme / 4) as i32..(kme / 4) as i32 + 56);
+    skipped.extend(nblk_g as i32..nblk_g as i32 + 8);
+    assert_eq!(skipped.len(), 128, "the skipped split must fill exactly one 512-key chunk");
+    for (ntag, sel, all_skipped) in [
+        ("full", full.as_slice(), false),
+        ("sparse", sparse.as_slice(), false),
+        ("skipped", skipped.as_slice(), true),
+    ] {
+        let nsel = sel.len();
+        let total = 4 * nsel + (pos + 1 - kme);
+        let nch = total.div_ceil(512);
+        assert!(total.div_ceil(nch) <= 512, "the engine's split rule must keep chunks <= KMAX");
+        let sel_s = arena.alloc(g, 8 * nsel * 4)?; // engine layout: sel[(row*8+slot)*kstride + i] - row 0, this slot
+        sel_s.write(slot * nsel, sel);
+        let part = arena.alloc(g, 8 * nch * 392 * 4)?;
+        let spec = [f.kf, f.vf, f.kbf, f.vbf, 512, 4];
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("attn_qsa", &spec)?;
+        let push = Push::new()
+            .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(tail_s.addr)
+            .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel_s.addr)
+            .u(NMAX as u32).u(slot as u32).u(40).u(1056)
+            .u(nsel as u32).u(nsel as u32).u(nch as u32).u(16)
+            .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
+            .f(scale).p(0u64);
+        rec.dispatch(g, &p, &push, (nch as u32, 8, 1));
+        rec.end(g)?;
+        let fl = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, fl)?;
+        gpu::wait(g, fl, 0)?;
+        let got = part.read::<f32>(0, 8 * nch * 392);
+        unsafe { g.device.destroy_fence(fl, None) };
+        if all_skipped {
+            // Split 0's 512 slots are all skipped: m must stay at -1e30, lsum exactly 0, every
+            // partial finite. Catches both exp(-1e30 - -1e30) = 1 and 0 * NaN from a bad V fetch.
+            for gidx in 0..8usize {
+                let b = gidx * nch * 392;
+                let bad_split = got[b + 3] != 0.0 || got[b + 4] != 0.0 || got[b + 5] != 0.0
+                    || got[b] > -1e29 || got[b..b + 392].iter().any(|x| !x.is_finite());
+                if bad_split {
+                    bad += 1;
+                    if bad < 12 {
+                        eprintln!("  attn_qsa skipped g{gidx}: m {} l {} l1 {} l2 {}",
+                                  got[b], got[b + 3], got[b + 4], got[b + 5]);
+                    }
+                }
+            }
+        }
+        // the reference reads exactly the key set attn_qsa gathers: sel-block keys (all < kme by
+        // construction of the list) then the window [kme, pos]
+        // L-021c: only block ids with every key below kme are read from the sel list; -1 and
+        // out-of-bounds ids must be excluded from the reference too.
+        let mut keys: Vec<usize> = sel.iter()
+            .filter(|&&b| b >= 0 && (b as usize) < kme / 4)
+            .flat_map(|&b| (b as usize) * 4..(b as usize) * 4 + 4)
+            .collect();
+        keys.extend(kme..=pos);
+        // ntag names the scenario (full / sparse / skipped)
+        for gidx in 0..8usize {
+            for hj in 0..3usize {
+                let h = gidx * 3 + hj;
+                let qv = &q[h * 128..h * 128 + 128];
+                let mut m = f32::MIN;
+                for &key in &keys {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 {
+                        d += qv[e] * kr[e];
+                    }
+                    m = m.max(d * scale);
+                }
+                let mut l = 0f32;
+                let mut acc = [0f32; 128];
+                for &key in &keys {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let vr = &f.vref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 {
+                        d += qv[e] * kr[e];
+                    }
+                    let ex = (d * scale - m).exp();
+                    l += ex;
+                    for (o, a) in acc.iter_mut().enumerate() {
+                        *a += ex * vr[o];
+                    }
+                }
+                // fold the split partials exactly as attn_qsa_merge does
+                let mut mm = [f32::MIN; 3];
+                for c in 0..nch {
+                    let b = (gidx * nch + c) * 392;
+                    for hj2 in 0..3 {
+                        mm[hj2] = mm[hj2].max(got[b + hj2]);
+                    }
+                }
+                let mut l2 = [0f32; 3];
+                let mut acc2 = [[0f32; 128]; 3];
+                for c in 0..nch {
+                    let b = (gidx * nch + c) * 392;
+                    for hj2 in 0..3 {
+                        let w = (got[b + hj2] - mm[hj2]).exp();
+                        l2[hj2] += got[b + 3 + hj2] * w;
+                        for e in 0..128 {
+                            acc2[hj2][e] += got[b + 8 + hj2 * 128 + e] * w;
+                        }
+                    }
+                }
+                let rel = |a: f32, e: f32| (a - e).abs() / (e.abs() + 1e-2);
+                let mut mag = 0f32;
+                for e in 0..128 {
+                    mag = mag.max(acc[e].abs());
+                }
+                let mut maxerr = 0f32;
+                for e in 0..128 {
+                    maxerr = maxerr.max((acc2[hj][e] - acc[e]).abs() / (mag + 1e-3));
+                }
+                if rel(mm[hj], m) > 1e-3 || rel(l2[hj], l) > 1e-3 || maxerr > 2e-3 {
+                    bad += 1;
+                    if bad < 12 {
+                        eprintln!("  attn_qsa {ntag} g{gidx} h{hj}: m {} vs {m} | l {} vs {l} | accrel {maxerr:.2e}", mm[hj], l2[hj]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(bad)
+}
+
+/// L-021c: qsa_sel's first histogram visit with a tail quad (pos = 2052 -> nblk_g = 513, K = 512).
+/// Every score is 0, so pass 4 emits at the threshold for every block: the tail quad must contribute
+/// only block 512, never the three padding lanes (>= nblk_g) that attn_qsa would gather past pos.
+fn qsa_sel_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    let nblk = 513u32;
+    let k = 512u32;
+    let score = arena.alloc(g, nblk as usize * 4)?;
+    score.write(0, &vec![0f32; nblk as usize]);
+    let sel = arena.alloc(g, 8 * k as usize * 4)?;
+    let mut tickw = vec![0u32; 16 + 12];
+    tickw[0] = 1;         // tick_n (rows)
+    tickw[1] = 1;         // nout
+    tickw[16 + 0] = 0;    // seq
+    tickw[16 + 1] = 2052; // pos -> nblk_g = 513
+    tickw[16 + 2] = 2052; // base (unused by qsa_sel)
+    tickw[16 + 3] = 0;    // r0
+    tickw[16 + 4] = 1;    // nseq
+    let tick = arena.alloc(g, tickw.len() * 4)?;
+    tick.write(0, &tickw);
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let p = g.pipe("qsa_sel", &[0u32])?;
+    let push = Push::new().p(score.addr).p(sel.addr).p(tick.addr)
+        .u(nblk).u(k).u(1u32).u(1u32);   // score, sel, tick, nblk, K, slot, ncap
+    rec.dispatch(g, &p, &push, (1, 1, 1));
+    rec.end(g)?;
+    let fl = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, fl)?;
+    gpu::wait(g, fl, 0)?;
+    let got = sel.read::<i32>(0, 8 * k as usize);
+    unsafe { g.device.destroy_fence(fl, None) };
+    let picked = &got[k as usize..2 * k as usize];   // sel[(row * 8 + slot) * K + i], slot 1
+    let uniq: std::collections::HashSet<i32> = picked.iter().copied().collect();
+    let want513: Vec<i32> = (0..k as i32).collect();
+    let ok = picked.iter().all(|&b| b >= 0 && (b as u32) < nblk)
+        && uniq.len() == k as usize && picked == want513.as_slice();
+    let mut bad = (!ok) as usize;
+    if !ok {
+        eprintln!("  qsa_sel nblk_g 513: out-of-range {} / duplicate {} / first {:?}",
+                  picked.iter().filter(|&&b| b < 0 || b as u32 >= nblk).count(),
+                  k as usize - uniq.len(), &picked[..8]);
+    }
+    // L-024d D-DET: 60 blocks at 2.0 and 500 tied at 0.5, K=512 (thresh ties straddle waves).
+    // Exact order: 60 high ids ascending, lowest 452 tie ids ascending, then -1 pad. Every
+    // dispatch must match that list byte-for-byte, independent of wave scheduling.
+    let nb = 600u32;
+    let kk = 512u32;
+    let score2 = arena.alloc(g, nb as usize * 4)?;
+    let sel2 = arena.alloc(g, 8 * kk as usize * 4)?;
+    let mut sv = vec![0.5f32; nb as usize];
+    for i in 0..60usize { sv[10 * i] = 2.0; }
+    score2.write(0, &sv);
+    let mut tickw2 = vec![0u32; 16 + 12];
+    tickw2[0] = 1; tickw2[1] = 1;
+    tickw2[16 + 1] = 4 * nb - 1;
+    tickw2[16 + 2] = 4 * nb - 1;
+    tickw2[16 + 4] = 1;
+    let tick2 = arena.alloc(g, tickw2.len() * 4)?;
+    tick2.write(0, &tickw2);
+    let mut want = Vec::with_capacity(kk as usize);
+    want.extend((0..60i32).map(|i| 10 * i));
+    want.extend((0..nb as i32).filter(|b| b % 10 != 0).take(452));
+    want.resize(kk as usize, -1);
+    for _ in 0..50u32 {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = Push::new().p(score2.addr).p(sel2.addr).p(tick2.addr)
+            .u(nb).u(kk).u(1u32).u(1u32);
+        rec.dispatch(g, &p, &push, (1, 1, 1));
+        qsa_submit(g, &mut rec)?;
+        let got2 = sel2.read::<i32>(0, 8 * kk as usize);
+        let picked2 = &got2[kk as usize..2 * kk as usize];
+        if picked2 != want.as_slice() {
+            bad += 1;
+            if bad < 12 {
+                eprintln!("  qsa_sel D-DET: first {:?}, want {:?}", &picked2[..8], &want[..8]);
+            }
+            break;
+        }
+    }
+    eprintln!("{:9} D-DET mismatches {} {}", "qsa_sel", bad, if bad == 0 { "ok" } else { "FAIL" });
+    Ok(bad)
+}
+
+fn qsa_submit(g: &Gpu, rec: &mut Rec) -> Result<()> {
+    rec.end(g)?;
+    let fl = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, fl)?;
+    gpu::wait(g, fl, 0)?;
+    unsafe { g.device.destroy_fence(fl, None) };
+    Ok(())
+}
+
+/// L-024c metadata / fail-closed gate for the sel -> union-header kernel.
+fn qsa_union_scan_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    use std::collections::BTreeMap;
+    let k = 128u32;
+    let nblk = 64u32;
+    let max_entries = 4 * k as usize + 64;
+    let sel = arena.alloc(g, 8 * 4 * k as usize * 4)?;
+    let uhead = arena.alloc(g, (8 + 4 * max_entries) * 4)?;
+    let qargs = arena.alloc(g, 12)?;
+    let tick = arena.alloc(g, 64)?;
+    tick.write(0, &[4u32, 1, 4, 0]);
+    let run = |nrow: u32, nblk: u32| -> Result<(Vec<u32>, Vec<u32>)> {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("qsa_union", &[])?;
+        let push = Push::new().p(sel.addr).p(uhead.addr).p(qargs.addr).p(tick.addr)
+            .u(nblk).u(k).u(0).u(nrow);
+        assert_eq!(push.0.len(), 48, "qsa_union push layout");
+        rec.dispatch(g, &p, &push, (1, 1, 1));
+        qsa_submit(g, &mut rec)?;
+        Ok((uhead.read::<u32>(0, 8 + max_entries), qargs.read::<u32>(0, 3)))
+    };
+    let mut bad = 0usize;
+    let rows = [
+        vec![3i32, 7, 11],
+        vec![3, 8, 11],
+        vec![3, 7, 12],
+        vec![8, 11, 12],
+    ];
+    let mut sw = vec![-1i32; 8 * 4 * k as usize];
+    for (r, row) in rows.iter().enumerate() {
+        sw[r * 8 * k as usize..r * 8 * k as usize + row.len()].copy_from_slice(row);
+    }
+    sel.write(0, &sw);
+    let (u1, a1) = run(4, nblk)?;
+    let (u2, a2) = run(4, nblk)?;
+    let mut want = BTreeMap::<u32, u32>::new();
+    for (r, row) in rows.iter().enumerate() {
+        for &b in row {
+            *want.entry(b as u32).or_default() |= 1u32 << r;
+        }
+    }
+    let nu = want.len().div_ceil(32) as u32;
+    let mut ok = u1[0] as usize == want.len() && u1[1] == nu
+        && a1 == [nu, 8, 1] && u1 == u2 && a1 == a2;
+    for (i, (&b, &mask)) in want.iter().enumerate() {
+        ok &= u1[8 + i] == ((mask << 16) | b);
+    }
+    if !ok {
+        bad += 1;
+        eprintln!("  qsa_union scan: U/nu {}/{} args {:?}, want {} / {nu}", u1[0], u1[1], a1, want.len());
+    }
+    // L-024d A/B tail: dense 256 entries first (U=256, nu=8), then the sparse fixture. The
+    // old serial kernel left entries [15, 40) stale; the parallel tail clear must zero them.
+    let mut dense = vec![-1i32; 8 * 4 * k as usize];
+    for b in 0..256usize {
+        let r = b / 64;
+        dense[r * 8 * k as usize + (b % 64)] = b as i32;
+    }
+    sel.write(0, &dense);
+    let (ud, ad) = run(4, 256)?;
+    let mut dense_ok = ud[0] == 256 && ud[1] == 8 && ad == [8, 8, 1];
+    for b in 0..256usize {
+        let r = b / 64;
+        dense_ok &= ud[8 + b] == (((1u32 << r) << 16) | b as u32);
+    }
+    if !dense_ok {
+        bad += 1;
+        eprintln!("  qsa_union dense A: U/nu {}/{} args {:?}", ud[0], ud[1], ad);
+    }
+    sel.write(0, &sw);
+    let (us, as_) = run(4, nblk)?;
+    let mut sparse_ok = us[0] as usize == want.len() && us[1] == nu && as_ == a1
+        && (15usize..8 + 32 * nu as usize).all(|i| us[i] == 0);
+    for (i, (&b, &mask)) in want.iter().enumerate() {
+        sparse_ok &= us[8 + i] == ((mask << 16) | b);
+    }
+    if !sparse_ok {
+        bad += 1;
+        eprintln!("  qsa_union dense->sparse tail: U/nu {}/{} first {:?} tail {:?}",
+                  us[0], us[1], &us[8..13], &us[15..32]);
+    }
+    for nrow in [1u32, 5] {
+        let (u, a) = run(nrow, nblk)?;
+        if u[0] != 0 || u[1] != 0 || a != [0, 8, 1] {
+            bad += 1;
+            eprintln!("  qsa_union nrow {nrow}: fail-closed header {:?}, args {:?}", &u[..2], a);
+        }
+    }
+    sw.fill(-1);
+    sw[0] = nblk as i32; // invalid id must be dropped
+    sw[8 * k as usize] = 1;
+    sel.write(0, &sw);
+    let (u, a) = run(4, nblk)?;
+    if u[0] != 1 || u[1] != 1 || u[8] != ((2u32 << 16) | 1) || a != [1, 8, 1] {
+        bad += 1;
+        eprintln!("  qsa_union OOB sel: header {:?}, first {:?}, args {:?}", &u[..2], u.get(8), a);
+    }
+    sw.fill(-1);
+    sw[0] = 65535;
+    sel.write(0, &sw);
+    let (u, a) = run(4, 65536)?;
+    if u[0] != 1 || u[1] != 1 || u[8] != ((1u32 << 16) | 65535) || a != [1, 8, 1] {
+        bad += 1;
+        eprintln!("  qsa_union block 65535: header {:?}, first {:?}, args {:?}", &u[..2], u.get(8), a);
+    }
+    // Sparse frontier: highest block (word 2047, bit 31) is live, so awords reaches all 2048
+    // words and findLSB must handle the 31/0 word boundaries and chunk edge exactly.
+    let frontier = [vec![0i32, 31, 32, 63], vec![64, 4095], vec![4096], vec![65535]];
+    let mut fw = vec![-1i32; 8 * 4 * k as usize];
+    for (r, row) in frontier.iter().enumerate() {
+        fw[r * 8 * k as usize..r * 8 * k as usize + row.len()].copy_from_slice(row);
+    }
+    sel.write(0, &fw);
+    let (uf, af) = run(4, 65536)?;
+    let fw_want: [(u32, u32); 8] = [
+        (0, 1u32 << 0), (31, 1u32 << 0), (32, 1u32 << 0), (63, 1u32 << 0),
+        (64, 1u32 << 1), (4095, 1u32 << 1), (4096, 1u32 << 2), (65535, 1u32 << 3),
+    ];
+    let mut frontier_ok = uf[0] == 8 && uf[1] == 1 && af == [1, 8, 1];
+    for (i, &(b, mask)) in fw_want.iter().enumerate() {
+        frontier_ok &= uf[8 + i] == ((mask << 16) | b);
+    }
+    if !frontier_ok {
+        bad += 1;
+        eprintln!("  qsa_union sparse frontier: U/nu {}/{} entries {:?}", uf[0], uf[1], &uf[8..16]);
+    }
+    // Empty selection on a dirtied header must fail closed with (0, 8, 1) args.
+    uhead.write(0, &vec![0xDEADBEEFu32; 8 + 4 * max_entries]);
+    qargs.write(0, &[9u32, 9, 9]);
+    sel.write(0, &vec![-1i32; 8 * 4 * k as usize]);
+    let (ue, ae) = run(4, nblk)?;
+    if ue[0] != 0 || ue[1] != 0 || ae != [0, 8, 1] {
+        bad += 1;
+        eprintln!("  qsa_union empty: U/nu {}/{} args {:?}", ue[0], ue[1], ae);
+    }
+    eprintln!("{:9} scan/guards mismatches {} {}", "qsa_union", bad, if bad == 0 { "ok" } else { "FAIL" });
+    Ok(bad)
+}
+
+/// Fold QSA partials with the sink included, matching attn_qsa_merge's arithmetic.
+fn qsa_fold(part: &[f32], stride: usize, nc: usize, r: usize, g: usize, h: usize) -> (f32, f32, [f32; 128]) {
+    let b = (r * 8 + g) * stride;
+    let mut m = 0f32;
+    for c in 0..nc { m = m.max(part[(b + c) * 392 + h]); }
+    let mut l = (-m).exp();
+    let mut a = [0f32; 128];
+    for c in 0..nc {
+        let p = &part[(b + c) * 392..(b + c + 1) * 392];
+        let e = (p[h] - m).exp();
+        l += p[3 + h] * e;
+        for j in 0..128 { a[j] += p[8 + h * 128 + j] * e; }
+    }
+    (m, l, a)
+}
+
+/// L-024c end-to-end parity: per-row baseline vs exact union gather + window, all KV sources.
+fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail_s: &gpu::Slice, bkv_s: &gpu::Slice) -> Result<usize> {
+    use crate::engine::NMAX;
+    use std::collections::{BTreeMap, BTreeSet};
+    let n = 4usize;
+    let k = 128u32;
+    let slot = f.slot;
+    let pos0 = f.nk - n;
+    let kme = |pos: usize| if pos + 1 > 1024 { (pos + 1 - 1024) & !31 } else { 0 };
+    let nblk = f.nk.div_ceil(4) as u32;
+    let max_entries = 4 * k as usize + 64;
+    let nch_cap = max_entries.div_ceil(32) + 3;
+    let nch_base = (4 * k as usize + 1056 + 511) / 512;
+    let mut seed = 9000 + f.kf as u64 * 31 + f.slot as u64;
+    let q: Vec<f32> = (0..n * 3072).map(|_| lcg(&mut seed) * 3.0).collect();
+    let qs = arena.alloc(g, q.len() * 4)?;
+    qs.write(0, &q);
+    let tab = arena.alloc(g, 24 * 17 * 4)?;
+    tab.write(0, &vec![0f32; 24 * 17]);
+    let gate = arena.alloc(g, n * 3072 * 4)?;
+    gate.write(0, &vec![0f32; n * 3072]);
+    let pt = arena.alloc(g, 8)?;
+    pt.write(0, &(0..f.nk.div_ceil(256) as u32).collect::<Vec<_>>());
+    let mut tickw = vec![0u32; 16 + 12 * n];
+    tickw[0] = n as u32; tickw[1] = 1; tickw[2] = n as u32;
+    for r in 0..n {
+        let o = 16 + 12 * r;
+        tickw[o] = 0;
+        tickw[o + 1] = (pos0 + r) as u32;
+        tickw[o + 2] = f.base as u32;
+        tickw[o + 3] = 0;
+        tickw[o + 4] = n as u32;
+        tickw[o + 5] = pt.addr as u32;
+        tickw[o + 6] = (pt.addr >> 32) as u32;
+    }
+    let tick = arena.alloc(g, tickw.len() * 4)?;
+    tick.write(0, &tickw);
+    let mut sealw = vec![0u32; 8];
+    sealw[slot] = f.sealed as u32;
+    let seal_s = arena.alloc(g, 32)?;
+    seal_s.write(0, &sealw);
+    let sel = arena.alloc(g, 8 * n * k as usize * 4)?;
+    let mut sw = vec![-1i32; 8 * n * k as usize];
+    for r in 0..n {
+        for i in 0..124usize {
+            sw[(r * 8 + slot) * k as usize + i] = ((i * 7 + r) % 160) as i32;
+        }
+        sw[(r * 8 + slot) * k as usize + 124] = nblk as i32 - 1;
+        sw[(r * 8 + slot) * k as usize + 125] = nblk as i32;
+        sw[(r * 8 + slot) * k as usize + 126] = -1;
+        sw[(r * 8 + slot) * k as usize + 127] = -1;
+    }
+    sel.write(0, &sw);
+    let uhead = arena.alloc(g, (8 + 4 * max_entries) * 4)?;
+    let qargs = arena.alloc(g, 12)?;
+    let part_b = arena.alloc(g, n * 8 * nch_base * 392 * 4)?;
+    let part_u = arena.alloc(g, n * 8 * nch_cap * 392 * 4)?;
+    part_b.write(0, &vec![0f32; n * 8 * nch_base * 392]);
+    part_u.write(0, &vec![0f32; n * 8 * nch_cap * 392]);
+    let att_b = arena.alloc(g, n * 3072 * 4)?;
+    let att_u = arena.alloc(g, n * 3072 * 4)?;
+    let spec = [f.kf, f.vf, f.kbf, f.vbf, 512, 4];
+    let scale = 0.1f32;
+    let qsa_push = |kstride: u32, nch: u32, uhead: u64| {
+        let push = Push::new()
+            .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part_u.addr).p(tick.addr).p(tail_s.addr)
+            .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel.addr)
+            .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk).u(kstride).u(nch).u(16)
+            .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32).f(scale).p(uhead);
+        assert_eq!(push.0.len(), 144, "attn_qsa push layout");
+        push
+    };
+
+    // Baseline: one per-row gather dispatch and a uhead=0 merge.
+    {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("attn_qsa", &spec)?;
+        let mut push = Push::new()
+            .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part_b.addr).p(tick.addr).p(tail_s.addr)
+            .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel.addr)
+            .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk).u(k).u(nch_base as u32).u(16)
+            .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32).f(scale).p(0u64);
+        assert_eq!(push.0.len(), 144, "attn_qsa baseline push layout");
+        rec.dispatch(g, &p, &push, (nch_base as u32, 8, n as u32));
+        let pm = g.pipe("attn_qsa_merge", &[])?;
+        push = Push::new().p(part_b.addr).p(att_b.addr).p(tick.addr).p(gate.addr)
+            .p(0u64).u(nch_base as u32).u(0).u(0);
+        assert_eq!(push.0.len(), 52, "attn_qsa_merge baseline push layout");
+        rec.dispatch(g, &pm, &push, (n as u32, 24, 1));
+        qsa_submit(g, &mut rec)?;
+    }
+
+    let run_union = || -> Result<()> {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let pu = g.pipe("qsa_union", &[])?;
+        let push = Push::new().p(sel.addr).p(uhead.addr).p(qargs.addr).p(tick.addr)
+            .u(nblk).u(k).u(slot as u32).u(n as u32);
+        assert_eq!(push.0.len(), 48, "qsa_union push layout");
+        rec.dispatch(g, &pu, &push, (1, 1, 1));
+        rec.barrier(g);
+        let pua = g.pipe("attn_qsa_u", &[f.kf, f.vf, f.kbf, f.vbf, 32, 4])?;
+        let push = Push::new()
+            .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part_u.addr)
+            .p(tick.addr).p(tail_s.addr).p(f.page_bytes as u64).p(f.slot_off as u64)
+            .p(seal_s.addr).p(sel.addr).p(uhead.addr)
+            .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk).u(0).u(nch_cap as u32).u(16)
+            .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32).u(n as u32).f(scale);
+        assert_eq!(push.0.len(), 148, "attn_qsa_u push layout");
+        rec.dispatch_indirect(g, &pua, &push, &qargs);
+        let pw = g.pipe("attn_qsa", &spec)?;
+        rec.dispatch(g, &pw, &qsa_push(0, nch_cap as u32, uhead.addr), (3, 8, n as u32));
+        let pm = g.pipe("attn_qsa_merge", &[])?;
+        let push = Push::new().p(part_u.addr).p(att_u.addr).p(tick.addr).p(gate.addr)
+            .p(uhead.addr).u(nch_cap as u32).u(0).u(0);
+        assert_eq!(push.0.len(), 52, "attn_qsa_merge union push layout");
+        rec.dispatch(g, &pm, &push, (n as u32, 24, 1));
+        qsa_submit(g, &mut rec)
+    };
+    run_union()?;
+    let uh = uhead.read::<u32>(0, 8 + max_entries);
+    let qa = qargs.read::<u32>(0, 3);
+    let part1 = part_u.read::<f32>(0, n * 8 * nch_cap * 392);
+    let att1 = att_u.read::<f32>(0, n * 3072);
+    let base = part_b.read::<f32>(0, n * 8 * nch_base * 392);
+    let att_base = att_b.read::<f32>(0, n * 3072);
+    let nc = uh[1] as usize + 3;
+    let mut bad = 0usize;
+    if uh[0] as usize > max_entries || uh[1] as usize > max_entries.div_ceil(32)
+        || nc > nch_cap || qa != [uh[1], 8, 1] {
+        bad += 1;
+        eprintln!("  qsa_union header/args unsafe: U {}, nu {}, nc {nc}/{nch_cap}, args {:?}", uh[0], uh[1], qa);
+        return Ok(bad);
+    }
+    let mut want = BTreeMap::<u32, u32>::new();
+    for r in 0..n {
+        for &b in &sw[(r * 8 + slot) * k as usize..(r + 1) * 8 * k as usize] {
+            if b >= 0 && (b as u32) < nblk { *want.entry(b as u32).or_default() |= 1u32 << r; }
+        }
+    }
+    let mut meta_ok = uh[0] as usize == want.len();
+    for (i, (&b, &mask)) in want.iter().enumerate() {
+        meta_ok &= uh[8 + i] == ((mask << 16) | b);
+    }
+    if !meta_ok {
+        bad += 1;
+        eprintln!("  qsa_union parity metadata: U {} want {}, first {:?}", uh[0], want.len(), uh.get(8));
+    }
+    let rel = |a: f32, b: f32| (a - b).abs() / (b.abs() + 1e-2);
+    for r in 0..n {
+        let pos = pos0 + r;
+        let window = kme(pos);
+        let mut base_keys = BTreeSet::new();
+        for &b in &sw[(r * 8 + slot) * k as usize..(r + 1) * 8 * k as usize] {
+            if b >= 0 && (b as usize) < window / 4 {
+                base_keys.extend((b as usize) * 4..(b as usize) * 4 + 4);
+            }
+        }
+        base_keys.extend(window..=pos);
+        let mut union_keys = BTreeSet::new();
+        for i in 0..uh[0] as usize {
+            let ent = uh[8 + i];
+            if ((ent >> 16) & (1u32 << r)) == 0 { continue; }
+            let b = (ent & 0xFFFFu32) as usize;
+            for key in b * 4..b * 4 + 4 {
+                if key < window { union_keys.insert(key); }
+            }
+        }
+        union_keys.extend(window..=pos);
+        if base_keys != union_keys {
+            bad += 1;
+            eprintln!("  qsa_union r{r}: key-set oracle differs (base {}, union {})", base_keys.len(), union_keys.len());
+        }
+        for gidx in 0..8usize {
+            for h in 0..3usize {
+                let (mb, lb, ab) = qsa_fold(&base, nch_base, nch_base, r, gidx, h);
+                let (mu, lu, au) = qsa_fold(&part1, nch_cap, nc, r, gidx, h);
+                let mag = ab.iter().fold(0f32, |m, &x| m.max(x.abs()));
+                let accrel = ab.iter().zip(au.iter()).fold(0f32, |m, (&x, &y)| m.max((x - y).abs() / (mag + 1e-3)));
+                let oi = r * 3072 + (gidx * 3 + h) * 128;
+                let attrel = att_base[oi..oi + 128].iter().zip(&att1[oi..oi + 128]).fold(0f32, |m, (&x, &y)| m.max((x - y).abs() / (mag + 1e-3)));
+                if rel(mb, mu) > 1e-6 || rel(lb, lu) > 1e-6 || accrel > 1e-6 || attrel > 1e-6 {
+                    bad += 1;
+                    if bad < 12 {
+                        eprintln!("  qsa_union r{r} g{gidx} h{h}: mrel {:.2e} lrel {:.2e} accrel {accrel:.2e} attrel {attrel:.2e} (m {mb}/{mu}, l {lb}/{lu})",
+                                  rel(mb, mu), rel(lb, lu));
+                    }
+                }
+                // Independent CPU softmax over the exact union key set, including the sink.
+                let qv = &q[r * 3072 + (gidx * 3 + h) * 128..r * 3072 + (gidx * 3 + h + 1) * 128];
+                let mut m = 0f32;
+                for &key in &union_keys {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 { d += qv[e] * kr[e]; }
+                    m = m.max(d * scale);
+                }
+                let mut l = (-m).exp();
+                let mut acc = [0f32; 128];
+                for &key in &union_keys {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let vr = &f.vref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 { d += qv[e] * kr[e]; }
+                    let e = (d * scale - m).exp();
+                    l += e;
+                    for j in 0..128 { acc[j] += e * vr[j]; }
+                }
+                let refmag = acc.iter().fold(0f32, |m, &x| m.max(x.abs()));
+                let cpurel = acc.iter().zip(&att1[oi..oi + 128]).fold(0f32, |m, (&x, &y)| {
+                    m.max((0.5 * x / l - y).abs() / (0.5 * refmag / l + 1e-3))
+                });
+                if rel(mu, m) > 1e-3 || rel(lu, l) > 1e-3 || cpurel > 2e-3 {
+                    bad += 1;
+                    if bad < 12 {
+                        eprintln!("  qsa_union CPU r{r} g{gidx} h{h}: mrel {:.2e} lrel {:.2e} accrel {cpurel:.2e} (m {mu}/{m}, l {lu}/{l}, base-lrel {:.2e})",
+                                  rel(mu, m), rel(lu, l), rel(lb, l));
+                    }
+                }
+            }
+        }
+    }
+    if part1.iter().any(|x| !x.is_finite()) || att1.iter().any(|x| !x.is_finite()) || att_base.iter().any(|x| !x.is_finite()) {
+        bad += 1;
+        eprintln!("  qsa_union parity: non-finite partial/output");
+    }
+    run_union()?;
+    let part2 = part_u.read::<f32>(0, n * 8 * nch_cap * 392);
+    let att2 = att_u.read::<f32>(0, n * 3072);
+    if part1.iter().zip(&part2).any(|(a, b)| a.to_bits() != b.to_bits())
+        || att1.iter().zip(&att2).any(|(a, b)| a.to_bits() != b.to_bits()) {
+        bad += 1;
+        eprintln!("  qsa_union parity: repeated run not byte-identical");
+    }
+    eprintln!("{:9} fmt {}/{} pool {} D-UNION U {} nu {} nc {} mismatches {} {}", "qsa_union", f.kf, f.vf,
+              if pool_s.ptr.is_null() { "vram" } else { "host" }, uh[0], uh[1], nc, bad,
+              if bad == 0 { "ok" } else { "FAIL" });
+    Ok(bad)
+}
+
+
+/// Prefill attention over 3 rows (positions base .. base+2) against the same fixture; compares chunk-0 partials.
+fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice) -> Result<usize> {
+    use crate::engine::NMAX;
+    let mut seed = 999 + f.kf as u64 * 13;
+    let n = 3usize;
+    let q: Vec<f32> = (0..n * 3072).map(|_| lcg(&mut seed) * 3.0).collect();
+    let qs = arena.alloc(g, q.len() * 4)?;
+    qs.write(0, &q);
+    let rr = arena.alloc(g, n * 384 * 4)?;
+    rr.write(0, &vec![0f32; n * 384]); // same as tab: uninitialized arena memory must not leak into the fixture
+    let sink = arena.alloc(g, n * 24 * 4)?;
+    sink.write(0, &vec![0f32; n * 24]);
+    let relb = arena.alloc(g, 16 * 16)?;
+    relb.write(0, &[0u16; 128]);
+    let part = arena.alloc(g, n * 8 * 392 * 4)?;
+    part.write(0, &vec![0f32; n * 8 * 392]); // attn_pf reduces its chunks into part: dirty memory would join the sum
+    let mut tickw = vec![0u32; 16 + 12 * n + 8];
+    tickw[0] = n as u32;
+    tickw[1] = 1;
+    tickw[2] = n as u32;
+    tickw[4] = 1024;
+    tickw[5] = 1;
+    let pt = arena.alloc(g, 8)?;
+    pt.write(0, &[0u32, 1]);
+    for r in 0..n {
+        let o = 16 + 12 * r;
+        tickw[o] = 0;
+        tickw[o + 1] = (f.base + r) as u32;
+        tickw[o + 2] = f.base as u32;
+        tickw[o + 4] = 1;
+        tickw[o + 5] = pt.addr as u32;
+        tickw[o + 6] = (pt.addr >> 32) as u32;
+    }
+    let tick = arena.alloc(g, tickw.len() * 4)?;
+    tick.write(0, &tickw);
+    let mut sealw = vec![0u32; 8];
+    sealw[f.slot] = f.sealed as u32;
+    let seal_s = arena.alloc(g, 32)?;
+    seal_s.write(0, &sealw);
+
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let p = g.pipe("attn_pf", &[f.kf, f.vf, f.kbf, f.vbf, crate::engine::attn_pf_f16()])?;
+    let push = Push::new()
+        .p(qs.addr).p(rr.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(sink.addr).p(relb.addr).p(tail_s.addr)
+        .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr)
+        .u(NMAX as u32).u(0).u(f.slot as u32).u(40).u(1056).u(0).u(16).u(0).u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
+        .f(0.1);
+    rec.dispatch(g, &p, &push, (1, 8, 1));
+    rec.end(g)?;
+    let fl = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, fl)?;
+    gpu::wait(g, fl, 0)?;
+    let got = part.read::<f32>(0, n * 8 * 392);
+    unsafe { g.device.destroy_fence(fl, None) };
+    let mut bad = 0;
+    for r in 0..n {
+        for gidx in 0..8usize {
+            for hj in 0..3usize {
+                let h = gidx * 3 + hj;
+                let qv = &q[r * 3072 + h * 128..r * 3072 + h * 128 + 128];
+                let np = f.base + r + 1; // keys [0, np)
+                let mut m = f32::MIN;
+                for key in 0..np {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 {
+                        d += qv[e] * kr[e];
+                    }
+                    m = m.max(d * 0.1);
+                }
+                let mut l = 0f32;
+                let mut acc = [0f32; 128];
+                for key in 0..np {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let vr = &f.vref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 {
+                        d += qv[e] * kr[e];
+                    }
+                    let ex = (d * 0.1 - m).exp();
+                    l += ex;
+                    for (o2, a) in acc.iter_mut().enumerate() {
+                        *a += ex * vr[o2];
+                    }
+                }
+                let b = (r * 8 * 392 + gidx * 392) as usize;
+                let mut mag = 0f32;
+                for e in 0..128 {
+                    mag = mag.max(acc[e].abs());
+                }
+                let mut maxerr = 0f32;
+                for e in 0..128 {
+                    maxerr = maxerr.max((got[b + 8 + hj * 128 + e] - acc[e]).abs() / (mag + 1e-3));
+                }
+                if (got[b + hj] - m).abs() / (m.abs() + 1e-2) > 1e-3
+                    || (got[b + 3 + hj] - l).abs() / (l.abs() + 1e-2) > 1e-3
+                    || maxerr > 2e-3
+                {
+                    bad += 1;
+                    eprintln!("  attn_pf r{r} g{gidx} h{hj}: m {} vs {m} | l {} vs {l} | accrel {maxerr:.2e}", got[b + hj], got[b + 3 + hj]);
+                }
+            }
+        }
+    }
+    Ok(bad)
+}
+
+/// kv_commit: the batch cells of a pass land byte-exact in the pool cells of their positions.
+fn commit_check(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, fmts: (u32, u32)) -> Result<usize> {
+    use crate::engine::NMAX;
+    let n = 3usize;
+    let mut tickw = vec![0u32; 16 + 12 * n + 8];
+    tickw[0] = n as u32;
+    tickw[2] = n as u32;
+    let pt = arena.alloc(g, 8)?;
+    pt.write(0, &[0u32, 1]);
+    for r in 0..n {
+        let o = 16 + 12 * r;
+        tickw[o + 1] = (f.base + r) as u32;
+        tickw[o + 5] = pt.addr as u32;
+        tickw[o + 6] = (pt.addr >> 32) as u32;
+    }
+    let tick = arena.alloc(g, tickw.len() * 4)?;
+    tick.write(0, &tickw);
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let p = g.pipe("kv_commit", &[fmts.0, fmts.1, fmts.0, fmts.1])?;
+    let push = Push::new()
+        .p(bkv_s.addr).p(pool_s.addr).p(tick.addr).p(f.page_bytes as u64).p(f.slot_off as u64)
+        .u(NMAX as u32).u(0).u(f.slot as u32).u(40).u(1056);
+    rec.dispatch(g, &p, &push, (n as u32, 1, 1));
+    rec.end(g)?;
+    let fl = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, fl)?;
+    gpu::wait(g, fl, 0)?;
+    let pb = pool_s.read::<u8>(0, f.pool.len());
+    unsafe { g.device.destroy_fence(fl, None) };
+    let bat_k = NMAX * 8 * kv_cell(fmts.0) + NMAX * 8 * kv_sb(fmts.0);
+    let mut bad = 0;
+    for r in 0..n {
+        let pos = f.base + r;
+        for kv in 0..2usize {
+            let fmt = if kv == 0 { fmts.0 } else { fmts.1 };
+            let sp = if kv == 0 { 0 } else { bat_k };
+            let po = f.slot_off + (pos / 256) * f.page_bytes + if kv == 0 { 0 } else { plane_bytes(fmts.0) };
+            for kvh in 0..8usize {
+                let dsrc = sp + bat_off(NMAX, fmt, kvh, r, false);
+                let ddst = po + (kvh * 256 + pos % 256) * kv_cell(fmt);
+                if pb[ddst..ddst + kv_db(fmt)] != f.bkv[dsrc..dsrc + kv_db(fmt)] {
+                    bad += 1;
+                }
+                if kv_sb(fmt) > 0 {
+                    let ssrc = sp + bat_off(NMAX, fmt, kvh, r, true);
+                    let ssdst = po + 256 * 8 * kv_cell(fmt) + (kvh * 256 + pos % 256) * kv_sb(fmt);
+                    if pb[ssdst..ssdst + kv_sb(fmt)] != f.bkv[ssrc..ssrc + kv_sb(fmt)] {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(bad)
+}
+
+/// KV cache kernel checks (engine LOG L-007): the batch quantizers byte-exact against a CPU model of every block
+/// format, the attention read path (pool page / f16 tail / batch, block and KVarN sources, attn2 / attn3 /
+/// attn_pf) against a CPU reference on the same bytes, the KVarN seal round-trip and the kv_commit copy.
+/// kv_tail: rows in the ring (wrapped past tail_cap) and in the pinned sink tile (< 128) must land at
+/// tail_idx(pos, tail_cap), byte-exact under the shader's packHalf2x16.
+fn tail_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    let tail_cap = 512u32;
+    let positions = [1000u32, 1001u32, 96u32];  // two ring rows + one pinned tile-0 row
+    let mut seed = 4242u64;
+    let ks: Vec<f32> = (0..positions.len() * 1024).map(|_| lcg(&mut seed) * 6.0).collect();
+    let vs: Vec<f32> = (0..positions.len() * 1024).map(|_| lcg(&mut seed) * 6.0).collect();
+    let k_s = arena.alloc(g, ks.len() * 4)?;
+    k_s.write(0, &ks);
+    let v_s = arena.alloc(g, vs.len() * 4)?;
+    v_s.write(0, &vs);
+    let mut tickw = vec![0u32; 16 + positions.len() * 12];
+    tickw[0] = positions.len() as u32;
+    tickw[1] = 1;
+    tickw[2] = positions.len() as u32;
+    for r in 0..positions.len() {
+        let o = 16 + r * 12;
+        tickw[o] = 0; // seq / res
+        tickw[o + 1] = positions[r]; // ring rows wrap; the third row pins tile 0
+        tickw[o + 4] = 1; // nseq
+    }
+    let tick = arena.alloc(g, tickw.len() * 4)?;
+    tick.write(0, &tickw);
+    let tail = arena.alloc(g, 2 * tail_cap as usize * 2048)?;
+    tail.write(0, &vec![0u16; 2 * tail_cap as usize * 1024]); // unwritten slots read back as zero, not as dirty arena
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let p = g.pipe("kv_tail", &[])?;
+    let push = Push::new()
+        .p(k_s.addr)
+        .p(v_s.addr)
+        .p(tail.addr)
+        .p(tick.addr)
+        .u(tail_cap)
+        .u(0)
+        .u((2 * tail_cap as usize * 1024) as u32);
+    rec.dispatch(g, &p, &push, (positions.len() as u32, 1, 1));
+    rec.end(g)?;
+    let fl = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, fl)?;
+    gpu::wait(g, fl, 0)?;
+    let got = tail.read::<u16>(0, 2 * tail_cap as usize * 1024);
+    unsafe { g.device.destroy_fence(fl, None) };
+    let mut bad = 0;
+    for r in 0..positions.len() {
+        let idx = tail_idx(positions[r] as usize, tail_cap as usize);
+        for kv in 0..2usize {
+            let x = if kv == 0 { &ks } else { &vs };
+            for kvh in 0..8usize {
+                for d in 0..128usize {
+                    let want = f16_bits(x[r * 1024 + kvh * 128 + d]);
+                    if got[(kv * tail_cap as usize + idx) * 1024 + kvh * 128 + d] != want {
+                        bad += 1;
+                        if bad < 6 {
+                            eprintln!("  kv_tail r{r} kv{kv} kvh{kvh} d{d}: got {:04x} want {:04x}", got[(kv * tail_cap as usize + idx) * 1024 + kvh * 128 + d], want);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(bad)
+}
+
+// ---- KVarN seal accuracy (engine LOG L-018) ----
+
+/// Seal the fixture tile on the GPU (`kvarn_seal`, tile 0 read from the pinned f16 tail cells, the identical
+/// dispatch the accuracy check uses), reconstruct every row through the `kvarn_row` model of
+/// `kvn_row8` and return (err sum of squares, reference energy, worst |err|, truth) for the K plane
+/// (per-column axes) and the V plane (per-row axes).
+fn kvarn_rt(g: &Gpu, arena: &mut Arena, f: u32, gauge: u32) -> Result<[(f64, f64, f64, Vec<f32>); 2]> {
+    // mk_fix writes the first 128 keys into the pinned tail slots 0..127 (f16, lossless)
+    let fx = mk_fix(f, f, 1, 1, 1, 9971);
+    let tb = 2048 * (f - 10) as usize + 1024;
+    let plane_k = 16 * tb;
+    let pool_s = arena.alloc(g, fx.pool.len())?;
+    pool_s.write(0, &fx.pool);
+    let tail_s = arena.alloc(g, fx.tail.len() * 2)?;
+    tail_s.write(0, &fx.tail);
+    let pt = arena.alloc(g, 8)?;
+    pt.write(0, &[0u32, 1]);
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let p = g.pipe("kvarn_seal", &[f, f, 1, 1])?;
+    let push = Push::new()
+        .p(tail_s.addr)
+        .p(pool_s.addr)
+        .p(fx.page_bytes as u64)
+        .p(fx.slot_off as u64)
+        .p(pt.addr)
+        .u(fx.tail_cap)
+        .u(0) // tile 0: pinned tail slots 0..127, stored at the page's swap-0 slot
+        .u(1)
+        .u(0)
+        .u(0)
+        .u((2 * fx.tail_cap as usize * 1024) as u32)
+        .u(gauge);
+    rec.dispatch(g, &p, &push, (1, 8, 2));
+    rec.host_barrier(g); // L-018: the seal writes through buffer references; make them host-visible
+    rec.end(g)?;
+    let fl = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, fl)?;
+    gpu::wait(g, fl, 0)?;
+    // read the sealed pool through a device->host copy (a bare mapped read can serve the CPU's stale cache
+    // lines from the host-side pool prefill - the engine's readbacks all go Rec::copy + host_barrier)
+    let mirror = arena.alloc(g, fx.pool.len())?;
+    let mut rec2 = Rec::new(g, false)?;
+    rec2.begin(g, false)?;
+    rec2.copy(g, &pool_s, &mirror, fx.pool.len());
+    rec2.host_barrier(g);
+    rec2.end(g)?;
+    let f2 = g.fence()?;
+    gpu::submit(g, g.cq, rec2.cb, f2)?;
+    gpu::wait(g, f2, 0)?;
+    let got = mirror.read::<u8>(0, fx.pool.len());
+    unsafe { g.device.destroy_fence(fl, None) };
+    unsafe { g.device.destroy_fence(f2, None) };
+
+    // truth: the f16 tail rows the seal read (pinned idx = key, head 0, kv planes)
+    let mut out = std::array::from_fn(|_| (0.0f64, 0.0f64, 0.0f64, vec![0.0f32; 128 * 128]));
+    for kv in 0..2usize {
+        for key in 0..128usize {
+            let off = fx.slot_off + kv * plane_k; // head 0, tile (pos>>7)&1 = 1 (the seal addresses pos0 + 64)
+            let row = kvarn_row(&got[off..(off + tb + 8).min(got.len())], f, key, kv == 0);
+            for (c, &r) in row.iter().enumerate() {
+                let tv = f16_val(fx.tail[(kv * fx.tail_cap as usize + key) * 1024 + c]);
+                out[kv].3[key * 128 + c] = tv;
+                let tv = tv as f64;
+                let d = r as f64 - tv;
+                out[kv].0 += d * d;
+                out[kv].1 += tv * tv;
+                out[kv].2 = out[kv].2.max(d.abs());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Seal the fixture tile, dequantize with the loaders' model and compare the K / V plane errors with the
+/// block codecs (q6_0 / q4_0) on the same rows: the quantizer must land within 3 dB of the block reference.
+fn kvarn_acc(g: &Gpu, arena: &mut Arena, f: u32, gauge: u32) -> Result<usize> {
+    let db = |sq: f64, sx: f64| 10.0 * (sx / sq.max(1e-30)).log10();
+    let rt = kvarn_rt(g, arena, f, gauge)?;
+    let mut bad = 0usize;
+    for kv in 0..2usize {
+        let (sq, sx, mx, _) = rt[kv];
+        let [bsq, bsx] = block_rt(&rt[kv].3, if f >= 16 { 2 } else { 4 });
+        let got = db(sq, sx);
+        let want = db(bsq, bsx);
+        let ok = mx.is_finite() && got >= want - 3.0;
+        eprintln!(
+            "  kvarn q{} {} g{}: {:.1} dB vs block {:.1} dB (maxabs {:.2}) {}",
+            f - 10, if kv == 0 { "col" } else { "row" }, gauge, got, want, mx,
+            if ok { "ok" } else { "FAIL" }
+        );
+        bad += (!ok) as usize;
+    }
+    Ok(bad)
+}
+
+/// The same tile through the block formats' CPU model (the reference the round-trip is compared against).
+fn block_rt(x: &[f32], f: u32) -> [f64; 2] {
+    let mut sq = 0.0;
+    let mut sx = 0.0;
+    for row in x.chunks(128) {
+        let de = dequant_cell(&quant_cell(row, f), f);
+        for (&g, &t) in de.iter().zip(row) {
+            let d = g as f64 - t as f64;
+            sq += d * d;
+            sx += (t * t) as f64;
+        }
+    }
+    [sq, sx]
+}
+
+/// L-020a4 bit-exact gate: the same random cell bytes through `kv_row8` (16 per-8-dim calls) and
+/// `kv_row32` (4 block-32 calls, the hoisted f16 scale / nibble-plane / high-bit-plane loads), plus the
+/// CPU `dequant_cell` oracle - all three must agree bit-for-bit on every one of the 128 floats
+/// (q4_1's min scale, q6_0's split planes, q5_0's high-bit bytes included).
+fn deq_hoist_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    let mut fails = 0usize;
+    let mut seed = 20240u64;
+    for f in [0u32, 1, 2, 3, 4, 5, 6, 7] {
+        let nrow = 24usize; // 3 rows x 8 kv heads
+        let mut bytes = Vec::new();
+        let mut refs: Vec<Vec<f32>> = Vec::new();
+        for _ in 0..nrow {
+            let x: Vec<f32> = (0..128).map(|_| lcg(&mut seed) * 6.0).collect();
+            let cell = quant_cell(&x, f);
+            bytes.extend_from_slice(&cell);
+            refs.push(dequant_cell(&cell, f));
+        }
+        let src = arena.alloc(g, bytes.len())?;
+        src.write(0, &bytes);
+        let o8 = arena.alloc(g, nrow * 128 * 4)?;
+        let o32 = arena.alloc(g, nrow * 128 * 4)?;
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("kv_deq_test", &[0, 0, 0, 0, f])?;
+        let push = Push::new().p(src.addr).p(o8.addr).p(o32.addr);
+        rec.dispatch(g, &p, &push, (nrow as u32, 1, 1));
+        rec.end(g)?;
+        let fl = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, fl)?;
+        gpu::wait(g, fl, 0)?;
+        let g8 = o8.read::<f32>(0, nrow * 128);
+        let g32 = o32.read::<f32>(0, nrow * 128);
+        unsafe { g.device.destroy_fence(fl, None) };
+        let (mut bit, mut mo, mut maxabs) = (0usize, 0usize, 0f32);
+        for r in 0..nrow {
+            for d in 0..128usize {
+                let i = r * 128 + d;
+                if g8[i].to_bits() != g32[i].to_bits() {
+                    bit += 1;
+                }
+                if g32[i].to_bits() != refs[r][d].to_bits() {
+                    mo += 1;
+                    if bit + mo < 4 {
+                        eprintln!("      fmt {f} row{r} dim{d}: gpu {:x} cpu {:x} (row8 {:x})", g32[i].to_bits(), refs[r][d].to_bits(), g8[i].to_bits());
+                    }
+                }
+                maxabs = maxabs.max((g32[i] - refs[r][d]).abs());
+            }
+        }
+        // the oracle bit-compare is strict except where the shader may contract a mul+add into an FMA
+        // (q4_1's `u * d + mn`): there a bit difference is legal, only the magnitude is gated.
+        let ok = bit == 0 && mo == 0 || f == 5 && bit == 0 && maxabs <= 1e-6;
+        fails += (!ok) as usize;
+        eprintln!("{:5} fmt {:2} row8/row32 bit mismatches {}, oracle bit mismatches {}, maxabs {:.1e} {}", "deq", f, bit, mo, maxabs, if ok { "ok" } else { "FAIL" });
+    }
+    Ok(fails)
+}
+
+/// L-017: the QSA query GEMV at a non-zero indexer layer (QLAYER = 3 exercises the 2950160 B layer
+/// stride). `qi` is poisoned first: a slot the shader leaves unwritten, or a row past `ncap`, fails.
+fn qsa_q_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    const QLAYER: u32 = 3;
+    const NE: usize = 2304;
+    const NQ: usize = 512;
+    const NROW: usize = 4;
+    const LSTRIDE: usize = 2950160;
+    let mut seed = 4141u64;
+    let x: Vec<f32> = (0..NROW * NE).map(|_| lcg(&mut seed) * 2.0).collect();
+    let wq: Vec<u16> = (0..NQ * NE).map(|_| f16_bits(lcg(&mut seed) * 1.5)).collect();
+    let xs = arena.alloc(g, x.len() * 4)?;
+    xs.write(0, &x);
+    let wo = QLAYER as usize * LSTRIDE;
+    let mut wbuf = vec![0u16; (wo + NQ * NE * 2) / 2];
+    wbuf[wo / 2..].copy_from_slice(&wq);
+    let ws = arena.alloc(g, wbuf.len() * 2)?;
+    ws.write(0, &wbuf);
+    let qi = arena.alloc(g, 8 * NQ * 4)?;
+    qi.write(0, &vec![-999.0f32; 8 * NQ]);
+    let mut tickw = vec![0u32; 16 + 12 * NROW];
+    tickw[0] = NROW as u32;
+    tickw[1] = 1;
+    tickw[2] = NROW as u32;
+    for r in 0..NROW {
+        let o = 16 + 12 * r;
+        tickw[o + 1] = r as u32;
+        tickw[o + 4] = NROW as u32;
+    }
+    let tick = arena.alloc(g, tickw.len() * 4)?;
+    tick.write(0, &tickw);
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let p = g.pipe("qsa_q", &[QLAYER])?;
+    let push = Push::new().p(xs.addr).p(qi.addr).p(ws.addr).p(tick.addr).u(NROW as u32);
+    assert_eq!(push.0.len(), 36, "qsa_q push layout");
+    rec.dispatch(g, &p, &push, (16, 2, 1));
+    rec.end(g)?;
+    let f = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, f)?;
+    gpu::wait(g, f, 0)?;
+    let got = qi.read::<f32>(0, 8 * NQ);
+    unsafe { g.device.destroy_fence(f, None) };
+    let mut bad = 0usize;
+    let mut maxabs = 0f64;
+    for r in 0..NROW {
+        for s in 0..NQ {
+            let mut sum = 0f64;
+            for e in 0..NE {
+                sum += x[r * NE + e] as f64 * f16_val(wq[s * NE + e]) as f64;
+            }
+            let v = got[r * NQ + s];
+            if v.is_nan() {
+                if bad < 4 { eprintln!("  qsa_q r{r} s{s}: gpu NaN, cpu {sum:.4}"); }
+                bad += 1;
+                continue;
+            }
+            let d = (v as f64 - sum).abs();
+            maxabs = maxabs.max(d);
+            if d > 2e-2 {
+                if bad < 4 { eprintln!("  qsa_q r{r} s{s}: gpu {v:.5} cpu {sum:.5} diff {d:.2e}"); }
+                bad += 1;
+            }
+        }
+    }
+    // ncap = 4: rows 4..7 must keep the poison sentinel.
+    for v in &got[NROW * NQ..] {
+        if *v != -999.0 {
+            if bad < 4 { eprintln!("  qsa_q row >= ncap written: {v}"); }
+            bad += 1;
+        }
+    }
+    let ok = bad == 0;
+    eprintln!("{:9} layer {QLAYER} n {NROW} maxabs {maxabs:.2e} mismatches {bad} {}", "qsa_q", if ok { "ok" } else { "FAIL" });
+    Ok((!ok) as usize)
+}
+
+/// L-017b: QSA block-key append with two concurrent runs in one tick. Step A writes the raw tails;
+/// step B completes blocks that straddle kt and x and compares KB (prefill) against KBs/KBf (decode)
+/// and a CPU reference; step C moves the runs to pos = 4*nblk so the only thing keeping block 8 out of
+/// kc is the `b < nblk` guard, checked through canary words right past block nblk-1.
+fn qsa_k_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    const QLAYER: u32 = 2;
+    const NE: usize = 2304;
+    const D: usize = 128;
+    const NBLK: u32 = 8;
+    const NRES: usize = 8;
+    const NLAYER: usize = 8;
+    const LSTRIDE: usize = 2950160;
+    const WKOFF: usize = 2359296;
+    const KNOFF: usize = 2949632;
+    const KTSLOT: usize = 16 * NE * 4;
+    const KCREG: usize = NBLK as usize * D * 2; // bytes of kc per (res, layer)
+    const KPSBLK: usize = 64 * 8 * D * 4;      // bytes of kps per (res, layer, b & 63)
+    const POISON: u32 = 0xDEAD_BEEF;
+    let mut seed = 9917u64;
+
+    // wk f16[2304][128] in-dim-major and the k_norm_w f32[128] live at fixed offsets in the layer.
+    let wb = vec![0u32; ((QLAYER as usize + 1) * LSTRIDE) / 4];
+    let mut wb = wb;
+    let mut wkval = vec![0f32; NE * D];
+    let wstart = (QLAYER as usize * LSTRIDE + WKOFF) / 4;
+    for e in 0..NE {
+        for d in 0..D {
+            let bits = f16_bits(lcg(&mut seed));
+            wkval[e * D + d] = f16_val(bits);
+            if d & 1 == 0 {
+                wb[wstart + (e * D + d) / 2] = bits as u32;
+            } else {
+                wb[wstart + (e * D + d) / 2] |= (bits as u32) << 16;
+            }
+        }
+    }
+    let knorm: Vec<f32> = (0..D).map(|_| 0.75 + lcg(&mut seed).abs() * 0.75).collect();
+    let kstart = (QLAYER as usize * LSTRIDE + KNOFF) / 4;
+    for d in 0..D {
+        wb[kstart + d] = knorm[d].to_bits();
+    }
+    let ws = arena.alloc(g, wb.len() * 4)?;
+    ws.write(0, &wb);
+
+    let kt = arena.alloc(g, NRES * NLAYER * KTSLOT)?;
+    kt.write(0, &vec![-12345.0f32; NRES * NLAYER * 16 * NE]);
+    let kc_bytes = NRES * NLAYER * KCREG + 2 * 256 + 64; // room for the b == nblk canary
+    let poison: Vec<u32> = vec![POISON; kc_bytes / 4];
+    let kc_pf = arena.alloc(g, kc_bytes)?;
+    kc_pf.write(0, &poison);
+    let kc_dec = arena.alloc(g, kc_bytes)?;
+    kc_dec.write(0, &poison);
+    let kc_guard = arena.alloc(g, kc_bytes)?;
+    kc_guard.write(0, &poison);
+    let kps_bytes = NRES * 8 * 64 * KPSBLK;
+    let kps = arena.alloc(g, kps_bytes)?;
+    kps.write(0, &vec![POISON; kps_bytes / 4]);
+
+    let tick_for = |runs: &[(usize, u32, usize)]| -> Vec<u32> {
+        let nrow: usize = runs.iter().map(|r| r.2).sum();
+        let mut w = vec![0u32; 16 + 12 * nrow];
+        w[0] = nrow as u32;
+        w[1] = runs.len() as u32;
+        w[2] = nrow as u32;
+        let mut i = 0usize;
+        for &(res, pos, nseq) in runs {
+            for r in 0..nseq {
+                let o = 16 + 12 * (i + r);
+                w[o] = res as u32;
+                w[o + 1] = pos + r as u32;
+                w[o + 2] = pos;
+                w[o + 3] = i as u32;
+                w[o + 4] = nseq as u32;
+            }
+            i += nseq;
+        }
+        w
+    };
+    let mk_x = |n: usize, s: u64| -> Vec<f32> {
+        let mut s = s;
+        (0..n * NE).map(|_| lcg(&mut s)).collect()
+    };
+    let push_for = |x: u64, kc: u64, tick: u64| -> Push {
+        let p = Push::new().p(x).p(kt.addr).p(kc).p(ws.addr).p(tick).u(NBLK).p(kps.addr);
+        assert_eq!(p.0.len(), 56, "qsa_k push layout");
+        p
+    };
+    let submit = |rec: Rec, g: &Gpu| -> Result<()> {
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        unsafe { g.device.destroy_fence(f, None) };
+        Ok(())
+    };
+    let kc_off = |res: usize, b: usize| -> usize {
+        ((res * NLAYER + QLAYER as usize) * NBLK as usize + b) * D
+    };
+    let mut bad = 0usize;
+
+    // Step A: run 0 (res 0) rows at pos 0,1,2 and run 1 (res 1) rows at pos 4,5 -> kt tails.
+    let x_a = mk_x(5, 2027);
+    let xs_a = arena.alloc(g, x_a.len() * 4)?;
+    xs_a.write(0, &x_a);
+    let tw_a = tick_for(&[(0, 0, 3), (1, 4, 2)]);
+    let tick_a = arena.alloc(g, tw_a.len() * 4)?;
+    tick_a.write(0, &tw_a);
+    {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("qsa_k", &[QLAYER, 0])?;
+        rec.dispatch(g, &p, &push_for(xs_a.addr, kc_pf.addr, tick_a.addr), (8, 1, 1));
+        rec.end(g)?;
+        submit(rec, g)?;
+    }
+    for &(res, pos, row) in &[(0usize, 0usize, 0usize), (0, 1, 1), (0, 2, 2), (1, 4, 3), (1, 5, 4)] {
+        let got = kt.read::<f32>(((res * NLAYER + QLAYER as usize) * 16 + pos) * NE, NE);
+        let want = &x_a[row * NE..(row + 1) * NE];
+        for e in 0..NE {
+            if got[e].to_bits() != want[e].to_bits() {
+                if bad < 4 { eprintln!("  qsa_k kt res{res} pos{pos} e{e}: {:x} vs {:x}", got[e].to_bits(), want[e].to_bits()); }
+                bad += 1;
+            }
+        }
+    }
+
+    // Step B: run 0 pos 3..7 completes block 0 (kt + x) and block 1 (x); run 1 pos 6..11 completes
+    // block 1 (kt + x) and block 2 (x). Both shapes run from the same kt and tick.
+    let x_b = mk_x(11, 3037);
+    let xs_b = arena.alloc(g, x_b.len() * 4)?;
+    xs_b.write(0, &x_b);
+    let tw_b = tick_for(&[(0, 3, 5), (1, 6, 6)]);
+    let tick_b = arena.alloc(g, tw_b.len() * 4)?;
+    tick_b.write(0, &tw_b);
+    let ny = (11 / 4 + 3) as u32;
+    {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("qsa_k", &[QLAYER, 1])?;
+        rec.dispatch(g, &p, &push_for(xs_b.addr, kc_pf.addr, tick_b.addr), (8, ny, 1));
+        rec.end(g)?;
+        submit(rec, g)?;
+    }
+    {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = push_for(xs_b.addr, kc_dec.addr, tick_b.addr);
+        let p = g.pipe("qsa_k", &[QLAYER, 2])?;
+        rec.dispatch(g, &p, &push, (8, ny * 2, 8));
+        let p = g.pipe("qsa_k", &[QLAYER, 3])?;
+        rec.dispatch(g, &p, &push, (8, ny, 1));
+        rec.end(g)?;
+        submit(rec, g)?;
+    }
+    let kt0 = kt.read::<f32>(((0 * NLAYER + QLAYER as usize) * 16) * NE, 3 * NE);
+    let kt1 = kt.read::<f32>(((1 * NLAYER + QLAYER as usize) * 16 + 4) * NE, 2 * NE);
+    let kref = |srcs: &[&[f32]]| -> Vec<f32> {
+        let mut mean = vec![0f64; NE];
+        for s in srcs {
+            for e in 0..NE {
+                mean[e] += s[e] as f64 * 0.25;
+            }
+        }
+        let mut acc = vec![0f64; D];
+        for e in 0..NE {
+            for d in 0..D {
+                acc[d] += mean[e] * wkval[e * D + d] as f64;
+            }
+        }
+        let ss = acc.iter().map(|v| v * v).sum::<f64>() / D as f64;
+        let scale = 1.0 / (ss + 1e-6).sqrt();
+        acc.iter().zip(knorm.iter()).map(|(a, &k)| (a * scale * k as f64) as f32).collect()
+    };
+    let cases: Vec<(usize, usize, Vec<&[f32]>)> = vec![
+        (0, 0, vec![&kt0[0..NE], &kt0[NE..2 * NE], &kt0[2 * NE..3 * NE], &x_b[0..NE]]),
+        (0, 1, vec![&x_b[NE..2 * NE], &x_b[2 * NE..3 * NE], &x_b[3 * NE..4 * NE], &x_b[4 * NE..5 * NE]]),
+        (1, 1, vec![&kt1[0..NE], &kt1[NE..2 * NE], &x_b[5 * NE..6 * NE], &x_b[6 * NE..7 * NE]]),
+        (1, 2, vec![&x_b[7 * NE..8 * NE], &x_b[8 * NE..9 * NE], &x_b[9 * NE..10 * NE], &x_b[10 * NE..11 * NE]]),
+    ];
+    let wants: Vec<Vec<f32>> = cases.iter().map(|c| kref(&c.2)).collect();
+    let mut maxabs = 0f64;
+    let mut maxshape = 0f64;
+    for (ci, c) in cases.iter().enumerate() {
+        let (res, b) = (c.0, c.1);
+        let want = &wants[ci];
+        let pf = kc_pf.read::<u16>(kc_off(res, b), D);
+        let dc = kc_dec.read::<u16>(kc_off(res, b), D);
+        for d in 0..D {
+            let (p, v, w) = (f16_val(pf[d]), f16_val(dc[d]), want[d]);
+            if p.is_nan() || v.is_nan() || w.is_nan() {
+                if bad < 6 { eprintln!("  qsa_k res{res} b{b} d{d}: NaN pf {p} dec {v} cpu {w}"); }
+                bad += 1;
+                continue;
+            }
+            let dp = (p - w).abs() as f64;
+            let dv = (v - w).abs() as f64;
+            let shape = (p - v).abs() as f64;
+            maxabs = maxabs.max(dp).max(dv);
+            maxshape = maxshape.max(shape);
+            if dp > 1e-2 || dv > 1e-2 || shape > 1e-2 {
+                if bad < 6 { eprintln!("  qsa_k res{res} b{b} d{d}: pf {p:.5} dec {v:.5} cpu {w:.5}"); }
+                bad += 1;
+            }
+        }
+    }
+    let expected = [(0usize, 0usize), (0, 1), (1, 1), (1, 2)];
+    let check_poison = |buf: &crate::gpu::Slice, label: &str| -> usize {
+        let mut n = 0usize;
+        for res in 0..2usize {
+            for b in 0..=NBLK as usize {
+                if expected.contains(&(res, b)) {
+                    continue;
+                }
+                let off = ((res * NLAYER + QLAYER as usize) * KCREG + b * 256) / 4;
+                for (w, &word) in buf.read::<u32>(off, 64).iter().enumerate() {
+                    if word != POISON {
+                        if n < 4 { eprintln!("  qsa_k {label} res{res} b{b} word{w}: {word:#x}"); }
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    };
+    bad += check_poison(&kc_pf, "kc_pf unwritten");
+    bad += check_poison(&kc_dec, "kc_dec unwritten");
+    eprintln!("{:9} 2 runs maxabs {maxabs:.2e} pf-vs-dec {maxshape:.2e} mismatches {bad} {}",
+              "qsa_k", if bad == 0 { "ok" } else { "FAIL" });
+
+    // Step C: pos = 4*nblk .. 4*nblk+3 makes 4*b+3 <= pos_end hold at b == nblk, so only `b < nblk`
+    // blocks the store. The canary for that store sits immediately after block nblk-1 of res 0/1.
+    let x_c = mk_x(8, 4049);
+    let xs_c = arena.alloc(g, x_c.len() * 4)?;
+    xs_c.write(0, &x_c);
+    let tw_c = tick_for(&[(0, 4 * NBLK, 4), (1, 4 * NBLK, 4)]);
+    let tick_c = arena.alloc(g, tw_c.len() * 4)?;
+    tick_c.write(0, &tw_c);
+    let nyc = (8 / 4 + 3) as u32;
+    {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = push_for(xs_c.addr, kc_guard.addr, tick_c.addr);
+        let p = g.pipe("qsa_k", &[QLAYER, 1])?;
+        rec.dispatch(g, &p, &push, (8, nyc, 1));
+        let p = g.pipe("qsa_k", &[QLAYER, 2])?;
+        rec.dispatch(g, &p, &push, (8, nyc * 2, 8));
+        let p = g.pipe("qsa_k", &[QLAYER, 3])?;
+        rec.dispatch(g, &p, &push, (8, nyc, 1));
+        rec.end(g)?;
+        submit(rec, g)?;
+    }
+    let mut guard_bad = 0usize;
+    for res in 0..2usize {
+        let off = ((res * NLAYER + QLAYER as usize) * KCREG + NBLK as usize * 256) / 4;
+        for (w, &word) in kc_guard.read::<u32>(off, 64).iter().enumerate() {
+            if word != POISON {
+                if guard_bad < 4 { eprintln!("  qsa_k guard res{res} word{w}: {word:#x}"); }
+                guard_bad += 1;
+            }
+        }
+    }
+    let ok = bad == 0 && guard_bad == 0;
+    eprintln!("{:9} nblk guard words {} {}", "qsa_k_guard", guard_bad, if guard_bad == 0 { "ok" } else { "FAIL" });
+    Ok((!ok) as usize)
+}
+
+fn qsa_qk_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    Ok(qsa_q_case(g, arena)? + qsa_k_case(g, arena)?)
+}
+
+fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    use crate::engine::NMAX;
+    let mut fails = 0usize;
+    let mut seed = 787u64;
+
+    // L-017 indexer regressions: q-projection at layer 3 and block-key straddle/guard at layer 2.
+    fails += qsa_qk_check(g, arena)?;
+
+    // 0a) L-020a4: the block-32 decode hoist is bit-identical to the per-8-dim loader
+    fails += deq_hoist_check(g, arena)?;
+
+    // 0) KVarN seal round-trip (L-018): the fixture tile through the real seal + the loaders' dequant model
+    for &f in [14u32, 16, 18].iter() {
+        for gauge in [0u32, 1].iter() {
+            let bad = kvarn_acc(g, arena, f, *gauge)?;
+            fails += bad;
+        }
+    }
+
+    // 1) kvq: every block format on 3 rows, byte-exact against the CPU cell model
+    {
+        let n = 3usize;
+        let ks: Vec<f32> = (0..n * 1024).map(|_| lcg(&mut seed) * 6.0).collect();
+        let vs: Vec<f32> = (0..n * 1024).map(|_| lcg(&mut seed) * 6.0).collect();
+        let k_s = arena.alloc(g, ks.len() * 4)?;
+        k_s.write(0, &ks);
+        let v_s = arena.alloc(g, vs.len() * 4)?;
+        v_s.write(0, &vs);
+        let mut tickw = vec![0u32; 16];
+        tickw[0] = n as u32;
+        let tick = arena.alloc(g, 64)?;
+        tick.write(0, &tickw);
+        for f in [0u32, 1, 2, 3, 4, 5, 6, 7] {
+            let plane = NMAX * 8 * (kv_cell(f) + kv_sb(f));
+            let bkv = arena.alloc(g, 2 * plane)?;
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let p = g.pipe("kvq", &[f, f, f, f])?;
+            let push = Push::new().p(k_s.addr).p(v_s.addr).p(bkv.addr).p(tick.addr).u(NMAX as u32);
+            rec.dispatch(g, &p, &push, (n as u32, 1, 1));
+            rec.end(g)?;
+            let fl = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, fl)?;
+            gpu::wait(g, fl, 0)?;
+            let got = bkv.read::<u8>(0, 2 * plane);
+            unsafe { g.device.destroy_fence(fl, None) };
+            let mut bad = 0;
+            for r in 0..n {
+                for kvh in 0..8usize {
+                    for kv in 0..2usize {
+                        let x = if kv == 0 { &ks[r * 1024 + kvh * 128..r * 1024 + kvh * 128 + 128] } else { &vs[r * 1024 + kvh * 128..r * 1024 + kvh * 128 + 128] };
+                        let want = quant_cell(x, f);
+                        let off = if kv == 1 { plane } else { 0 };
+                        let d = bat_off(NMAX, f, kvh, r, false);
+                        if got[off + d..off + d + kv_db(f)] != want[..kv_db(f)] {
+                            bad += 1;
+                            if let Some(i) = (0..kv_db(f)).find(|&i| got[off + d + i] != want[i]) {
+                                eprintln!("      fmt {f} r{r} kvh{kvh} kv{kv} data[{i}] got {:02x} want {:02x}", got[off + d + i], want[i]);
+                            }
+                        }
+                        if kv_sb(f) > 0 {
+                            let s = off + NMAX * 8 * kv_cell(f) + (kvh * NMAX + r) * kv_sb(f);
+                            if got[s..s + kv_sb(f)] != want[kv_db(f)..] {
+                                bad += 1;
+                                if let Some(i) = (0..kv_sb(f)).find(|&i| got[s + i] != want[kv_db(f) + i]) {
+                                    eprintln!("      fmt {f} r{r} kvh{kvh} kv{kv} scale[{i}] got {:02x} want {:02x} (x {})", got[s + i], want[kv_db(f) + i], x[(i / 2) * 32]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            fails += (bad > 0) as usize;
+            eprintln!("{:5} fmt {:2} kvq bytes {} {}", "kv", f, bad, if bad == 0 { "ok" } else { "FAIL" });
+        }
+    }
+
+    // 2) attention read path + commit, per (pool K, pool V) format (batch = pool formats)
+    for (kf, vf) in [(1u32, 1u32), (0, 0), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (1, 4), (2, 6)] {
+        let mut f = mk_fix(kf, vf, kf, vf, 2, seed);
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let pool_s = arena.alloc(g, f.pool.len())?;
+        pool_s.write(0, &f.pool);
+        let tail_s = arena.alloc(g, f.tail.len() * 2)?;
+        tail_s.write(0, &f.tail);
+        let bkv_s = arena.alloc(g, f.bkv.len())?;
+        bkv_s.write(0, &f.bkv);
+        for (kern, tcap) in [("attn2", 512u32), ("attn3", 0u32), ("attn3", 512u32)] {
+            let bad = attn_case(g, arena, &mut f, &pool_s, &tail_s, &bkv_s, kern, tcap)?;
+            fails += (bad > 0) as usize;
+            eprintln!("{:5} fmt {kf}/{vf} tcap {tcap:4} mismatches {} {}", kern, bad, if bad == 0 { "ok" } else { "FAIL" });
+        }
+        let bad = pf_case(g, arena, &f, &pool_s, &tail_s, &bkv_s)?;
+        fails += (bad > 0) as usize;
+        eprintln!("{:5} fmt {kf}/{vf} prefill mismatches {} {}", "attn_pf", bad, if bad == 0 { "ok" } else { "FAIL" });
+        let bad = commit_check(g, arena, &f, &pool_s, &bkv_s, (kf, vf))?;
+        fails += (bad > 0) as usize;
+        eprintln!("{:11} fmt {kf}/{vf} mismatches {} {}", "kv_commit", bad, if bad == 0 { "ok" } else { "FAIL" });
+    }
+
+    // 3a3) L-024c: union metadata / fail-closed guards before the full parity matrix.
+    {
+        let bad = qsa_union_scan_case(g, arena)?;
+        fails += bad;
+    }
+
+    // 3a1) L-020a4: the QSA gather kernel over a fixture that crosses every source: sel blocks below
+    // kme (KVarN tiles + bf16 tail rows), the exact window [kme, pos] (tail rows + bf16 batch cells),
+    // several 512-key splits, full and sparse sel lists, and one host-pinned pool placement.
+    let mut host_arena = gpu::Arena::new(gpu::Place::Host, 64 << 20);
+    for (kf, vf, host) in [(1u32, 1u32, true), (2u32, 2u32, false), (6u32, 6u32, false), (12u32, 12u32, false), (14u32, 14u32, false), (16u32, 16u32, true), (18u32, 18u32, false)] {
+        let mut f = mk_fix_at(kf, vf, if kf < 12 { kf } else { 7 }, if kf < 12 { vf } else { 7 }, 1, seed, 1200, 1150, 2048);
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let pool_s = if host { host_arena.alloc(g, f.pool.len())? } else { arena.alloc(g, f.pool.len())? };
+        pool_s.write(0, &f.pool);
+        let tail_s = arena.alloc(g, f.tail.len() * 2)?;
+        tail_s.write(0, &f.tail);
+        let bkv_s = arena.alloc(g, f.bkv.len())?;
+        bkv_s.write(0, &f.bkv);
+        let bad = qsa_case(g, arena, &mut f, &pool_s, &tail_s, &bkv_s)?;
+        fails += (bad > 0) as usize;
+        eprintln!("{:9} fmt {kf}/{vf} pool {} mismatches {} {}", "attn_qsa", if host { "host" } else { "vram" }, bad, if bad == 0 { "ok" } else { "FAIL" });
+
+        let bad = qsa_union_case(g, arena, &f, &pool_s, &tail_s, &bkv_s)?;
+        fails += bad;
+
+
+    }
+
+    // 3a2) L-021c: qsa_sel's first histogram visit (nblk_g = 513) must never emit the tail quad's
+    // padding lanes as block ids >= nblk_g.
+    {
+        let bad = qsa_sel_case(g, arena)?;
+        fails += bad;
+        eprintln!("{:9} nblk 513 mismatches {} {}", "qsa_sel", bad, if bad == 0 { "ok" } else { "FAIL" });
+    }
+
+    // 3b) kv_tail is format-free: one case pins the ring addressing and the push layout
+    {
+        let bad = tail_check(g, arena)?;
+        fails += (bad > 0) as usize;
+        eprintln!("{:5} ring addressing bytes {} {}", "kv_tail", bad, if bad == 0 { "ok" } else { "FAIL" });
+    }
+
+    // 3) KVarN 2..8 bit: seal tile 0 from the tail, attention over pool tiles / tail / bf16 batch
+    // (L-020a3: the batch cells of a KVarN slot are bf16 - production `spec()` pairs kvarn with 0)
+    for nf in [12u32, 14, 15, 16, 18] {
+        let mut f = mk_fix(nf, nf, 7, 7, 1, seed);
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let pool_s = arena.alloc(g, f.pool.len())?;
+        pool_s.write(0, &f.pool);
+        let tail_s = arena.alloc(g, f.tail.len() * 2)?;
+        tail_s.write(0, &f.tail);
+        let bkv_s = arena.alloc(g, f.bkv.len())?;
+        bkv_s.write(0, &f.bkv);
+        for (kern, tcap) in [("attn2", 512u32), ("attn3", 512u32)] {
+            let bad = attn_case(g, arena, &mut f, &pool_s, &tail_s, &bkv_s, kern, tcap)?;
+            fails += (bad > 0) as usize;
+            eprintln!("{:5} kvarn fmt {nf} mismatches {} {}", kern, bad, if bad == 0 { "ok" } else { "FAIL" });
+        }
+        let bad = pf_case(g, arena, &f, &pool_s, &tail_s, &bkv_s)?;
+        fails += (bad > 0) as usize;
+        eprintln!("{:5} kvarn fmt {nf} prefill mismatches {} {}", "attn_pf", bad, if bad == 0 { "ok" } else { "FAIL" });
+        let bad = attn_verify_case(g, arena, &f, &pool_s, &tail_s, &bkv_s)?;
+        fails += (bad > 0) as usize;
+        eprintln!("{:5} kvarn fmt {nf} verify-shape mismatches {} {}", "attn3", bad, if bad == 0 { "ok" } else { "FAIL" });
+    }
+    Ok(fails)
+}
+
+/// L-020a3 verify-shape gate: the spec=2 verify batch - `n` rows of ONE sequence, shared `base` / `r0`,
+/// the in-flight keys read from the bf16 batch cells - must give every row partials BIT-IDENTICAL to its
+/// solo n=1 visit on the same fixture, and matching the CPU reference. This is the read shape whose
+/// q8_0 batch cells drifted from the plain decode's bf16 tail reads (up to 0.28 logit, LOG L-020a).
+fn attn_verify_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice) -> Result<usize> {
+    use crate::engine::NMAX;
+    let n = 4usize;
+    assert!(f.base + n <= f.nk && f.kbf == 7 && f.vbf == 7);
+    let mut seed = 555 + f.kf as u64 * 17 + (n as u64) * 5;
+    let q: Vec<f32> = (0..n * 3072).map(|_| lcg(&mut seed) * 3.0).collect();
+    let qs = arena.alloc(g, q.len() * 4)?;
+    qs.write(0, &q);
+    let tab = arena.alloc(g, 24 * 17 * 4)?;
+    tab.write(0, &vec![0f32; 24 * 17]); // zero bias table: the arena does not zero
+    let pt = arena.alloc(g, 8)?;
+    pt.write(0, &[0u32, 1]);
+    let mut sealw = vec![0u32; 8];
+    sealw[f.slot] = f.sealed as u32;
+    let seal_s = arena.alloc(g, 32)?;
+    seal_s.write(0, &sealw);
+    let p3 = g.pipe("attn3", &[f.kf, f.vf, f.kbf, f.vbf, 1024])?;
+
+    // tick: `rows` rows of the single sequence run at positions pos0..pos0+rows-1 (verify shape: one
+    // shared base and r0; the solo runs use rows = 1 at the same base, so identical bkv indexing).
+    // `qbase` selects the query buffer (attn3 reads row r's query at qbase + r * 3072).
+    let run = |rows: usize, pos0: usize, qbase: u64, tick: &crate::gpu::Slice, part: &crate::gpu::Slice| -> Result<()> {
+        let mut w = vec![0u32; 16 + 12 * rows];
+        w[0] = rows as u32;
+        w[1] = 1;
+        w[2] = rows as u32;
+        w[4] = 1024;
+        w[5] = 1;
+        for r in 0..rows {
+            let pos = pos0 + r;
+            let o = 16 + 12 * r;
+            w[o] = 0; // seq
+            w[o + 1] = pos as u32;
+            w[o + 2] = f.base as u32;
+            w[o + 3] = 0; // r0
+            w[o + 4] = rows as u32;
+            w[o + 5] = pt.addr as u32;
+            w[o + 6] = (pt.addr >> 32) as u32;
+            w[o + 7] = 0; // ring
+        }
+        tick.write(0, &w);
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = Push::new()
+            .p(qbase).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(tail_s.addr)
+            .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr)
+            .u(NMAX as u32).u(0).u(f.slot as u32).u(40).u(1056).u(0).u(16).u(0).u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
+            .f(0.1)
+            .p(0u64).p(0u64).u(0);
+        rec.dispatch(g, &p3, &push, (1, 8, rows as u32));
+        rec.end(g)?;
+        let fl = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, fl)?;
+        gpu::wait(g, fl, 0)?;
+        unsafe { g.device.destroy_fence(fl, None) };
+        Ok(())
+    };
+
+    let qs1 = arena.alloc(g, 3072 * 4)?;
+    let tick_multi = arena.alloc(g, (16 + 12 * n) * 4)?;
+    let ticks_solo = arena.alloc(g, n * (16 + 12) * 4)?;
+    let part = arena.alloc(g, n * 8 * 392 * 4)?;
+    let solo_all = arena.alloc(g, n * 8 * 392 * 4)?;
+    run(n, f.base, qs.addr, &tick_multi, &part)?;
+    let multi = part.read::<f32>(0, n * 8 * 392);
+    let mut bad = 0usize;
+    for j in 0..n {
+        // solo n=1: the same row j (query q[j], position base + j) visited alone
+        qs1.write(0, &q[j * 3072..j * 3072 + 3072]);
+        let solo = solo_all.sub(j * 8 * 392 * 4, 8 * 392 * 4);
+        run(1, f.base + j, qs1.addr, &ticks_solo.sub(j * (16 + 12) * 4, (16 + 12) * 4), &solo)?;
+        let solo = solo.read::<f32>(0, 8 * 392);
+        // 1) bit-identity: the verify-batch row equals the solo n=1 visit's partial
+        let mut bit = 0;
+        for e in 0..8 * 392 {
+            if multi[(j * 8 * 392 + e) as usize].to_bits() != solo[e].to_bits() {
+                bit += 1;
+            }
+        }
+        if bit > 0 {
+            bad += 1;
+            eprintln!("  verify r{j}: {bit} partial words differ, first {} vs {}", multi[(j * 8 * 392) as usize], solo[0]);
+        }
+        // 2) CPU reference over keys [0, base + j] (pool tiles / bf16 tail / bf16 batch via kref / vref)
+        let pos = f.base + j;
+        for gidx in 0..8usize {
+            for hj in 0..3usize {
+                let h = gidx * 3 + hj;
+                let qv = &q[j * 3072 + h * 128..j * 3072 + h * 128 + 128];
+                let mut m = f32::MIN;
+                for key in 0..=pos {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 {
+                        d += qv[e] * kr[e];
+                    }
+                    m = m.max(d * 0.1);
+                }
+                let mut l = 0f32;
+                let mut acc = [0f32; 128];
+                for key in 0..=pos {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let vr = &f.vref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 {
+                        d += qv[e] * kr[e];
+                    }
+                    let ex = (d * 0.1 - m).exp();
+                    l += ex;
+                    for (o, a) in acc.iter_mut().enumerate() {
+                        *a += ex * vr[o];
+                    }
+                }
+                let b = (j * 8 * 392 + gidx * 392) as usize;
+                let rel = |a: f32, e: f32| (a - e).abs() / (e.abs() + 1e-2);
+                let mut mag = 0f32;
+                for e in 0..128 {
+                    mag = mag.max(acc[e].abs());
+                }
+                let mut maxerr = 0f32;
+                for e in 0..128 {
+                    maxerr = maxerr.max((multi[b + 8 + hj * 128 + e] - acc[e]).abs() / (mag + 1e-3));
+                }
+                if rel(multi[b + hj], m) > 1e-3 || rel(multi[b + 3 + hj], l) > 1e-3 || maxerr > 2e-3 {
+                    bad += 1;
+                    eprintln!("  verify r{j} g{gidx} h{hj}: m {} vs {m} | l {} vs {l} | accrel {maxerr:.2e}", multi[b + hj], multi[b + 3 + hj]);
+                }
+            }
+        }
+    }
+    Ok(bad)
+}
+
+// ---- L-027 Card A/B unit parity ---------------------------------------------------------------------------
+// The Card A handoff shaders and the Card B fused/packed shaders are mirrors of host loops; these
+// cases compare DEVICE BITS against an independent CPU implementation (not against another shader).
+fn l027_card_cases(model: &Model, g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    use bespoke_sdk_weights::gguf::GgmlType;
+    let mut fails = 0usize;
+    let bits = |a: &[f32], b: &[f32]| -> usize {
+        a.len().min(b.len()) - a.iter().zip(b).filter(|(x, y)| x.to_bits() == y.to_bits()).count() + a.len().abs_diff(b.len())
+    };
+    let submit = |rec: Rec| -> Result<()> {
+        let mut r = rec;
+        r.end(g)?;
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, r.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        unsafe { g.device.destroy_fence(f, None); g.device.free_command_buffers(g.pool, &[r.cb]) };
+        Ok(())
+    };
+    let id_zero = arena.alloc(g, 64)?;
+    id_zero.write(0, &[0u32; 16]);
+    let tab_zero = arena.alloc(g, 256)?;
+    tab_zero.write(0, &[0u32; 64]);
+
+    // H0/H1: Q4_K dequant + rmsnorm/gain (H0) and raw gather (H1), with all 6-bit scale values present.
+    {
+        let info = model.gguf.info("token_embd.weight")?.clone();
+        ensure!(info.ty == GgmlType::Q4_K, "handoff selftest needs Q4_K token_embd");
+        let rb = info.row_bytes();
+        const NT: usize = 8;
+        let mut bytes = vec![0u8; rb * NT];
+        let mut seed = 20261129u64;
+        for r in 0..NT {
+            for b in &mut bytes[r * rb..(r + 1) * rb] {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (seed >> 33) as u8;
+            }
+            for sb in 0..rb / 144 {
+                let base = r * rb + sb * 144;
+                // finite f16 d = 0.5, dmin = 0.125: the CPU/GPU mirror must compare finite bits
+                bytes[base] = 0x00; bytes[base + 1] = 0x38;
+                bytes[base + 2] = 0x00; bytes[base + 3] = 0x30;
+                for j in 0..8u8 {
+                    bytes[base + 4 + j as usize] = (r as u8 * 31).wrapping_add(sb as u8 * 7).wrapping_add(j * 13) | if j < 4 { 0xC0 } else { 0 };
+                    bytes[base + 8 + j as usize] = (j * 29).wrapping_add(sb as u8 * 11) | 0x80;
+                }
+            }
+        }
+        let table = arena.alloc(g, bytes.len() + 64)?;
+        table.write(0, &bytes);
+        let ginf = model.gguf.info("token_embd_norm.weight")?;
+        let gbytes = model.gguf.bytes("token_embd_norm.weight")?;
+        ensure!(ginf.nbytes == crate::engine::D * 4, "bad gain tensor");
+        let gain = arena.alloc(g, gbytes.len())?;
+        gain.write(0, gbytes);
+        let cur = arena.alloc(g, crate::engine::D * 4)?;
+        let emb = arena.alloc(g, 4 * crate::engine::D * 4)?;
+        let ctl = arena.alloc(g, 64)?;
+        let tick = arena.alloc(g, 256)?;
+        let dids = arena.alloc(g, 8 * crate::engine::TOPK * 4)?;
+        let mut tw = vec![0u32; 64];
+        tw[0] = 4; tw[2] = 4;
+        tick.write(0, &tw);
+        let ids: Vec<u32> = (1..4).collect();
+        for (i, id) in ids.iter().enumerate() { dids.write(i * crate::engine::TOPK, &[*id]); }
+        let mut row = vec![0f32; crate::engine::D];
+        for tok in 0..NT {
+            ctl.write(0, &[tok as u32]);
+            gguf_dequant::dequant(info.ty, &bytes[tok * rb..(tok + 1) * rb], &mut row)?;
+            let mut acc = 0f32; for x in &row { let sq = *x * *x; acc = acc + sq; } let s2: f32 = acc / crate::engine::D as f32;
+            let inv = 1.0f32 / (s2 + 1e-5).sqrt();
+            let want: Vec<f32> = row.iter().zip(gbytes.chunks_exact(4)).map(|(x, g4)| {
+                let gv = f32::from_le_bytes(g4.try_into().unwrap());
+                (*x * inv) * gv
+            }).collect();
+            let push = Push::new().p(table.addr).p(cur.addr).p(gain.addr).p(0).p(dids.addr).p(ctl.addr).p(0).p(0).p(tick.addr)
+                .u(info.dims[1] as u32).u(rb as u32).u(0).f(1e-5);
+            ensure!(push.0.len() == 88, "H0 push layout");
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let pp = g.pipe("dspark_handoff", &[0])?; rec.dispatch(g, &pp, &push, (1, 1, 1));
+            submit(rec)?;
+            let got = cur.read::<f32>(0, crate::engine::D);
+            // H0's anchor sum/inv on RDNA2 can land 1 ULP off Rust's scalar sqrt on rare anchors;
+            // G3 token identity is the acceptance gate, so allow <=3 ULP while rejecting dequant errors.
+            let bad = got.iter().zip(&want).filter(|(a, b)| {
+                let tol = 3.0 * f32::EPSILON * (**b).abs().max(1e-6);
+                (**a - **b).abs() > tol
+            }).count();
+            fails += (bad > 0) as usize;
+            if bad > 0 { eprintln!("handoff_h0 tok {tok}: {bad}/{} values outside 3 ULP", want.len()); }
+        }
+        ctl.write(0, &[0]); // H1 row 0 is the anchor token 0
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = Push::new().p(table.addr).p(0).p(0).p(emb.addr).p(dids.addr).p(ctl.addr).p(0).p(0).p(tick.addr)
+            .u(info.dims[1] as u32).u(rb as u32).u(0).f(1e-5);
+        let pp = g.pipe("dspark_handoff", &[1])?; rec.dispatch(g, &pp, &push, (4, 1, 1));
+        submit(rec)?;
+        for r in 0..4usize {
+            let tok = if r == 0 { 0 } else { ids[r - 1] as usize };
+            gguf_dequant::dequant(info.ty, &bytes[tok * rb..(tok + 1) * rb], &mut row)?;
+            let got = emb.read::<f32>(r * crate::engine::D, crate::engine::D);
+            let bad = bits(&got, &row);
+            fails += (bad > 0) as usize;
+            if bad > 0 { eprintln!("handoff_h1 row {r} tok {tok}: {bad} bits differ"); }
+        }
+        eprintln!("handoff_h0/h1: 8 anchors + 4 gathered rows vs CPU dequant/rmsnorm {}", if fails == 0 { "ok" } else { "FAIL" });
+    }
+
+    // H3 (DFlash-2 block prep): H0 anchor row + seven constant mask rows, against CPU dequant/rmsnorm.
+    {
+        let info = model.gguf.info("token_embd.weight")?.clone();
+        let rb = info.row_bytes();
+        const NT: usize = 4;
+        let bytes = model.gguf.bytes("token_embd.weight")?;
+        let tab = arena.alloc(g, NT * rb + 64)?;
+        tab.write(0, &bytes[..NT * rb]);
+        let gbytes = model.gguf.bytes("token_embd_norm.weight")?;
+        let gain = arena.alloc(g, gbytes.len())?;
+        gain.write(0, gbytes);
+        let mask: Vec<f32> = (0..crate::engine::D).map(|i| ((i % 13) as f32 - 6.0) * 0.125).collect();
+        let ms = arena.alloc(g, mask.len() * 4)?;
+        ms.write(0, &mask);
+        let cur = arena.alloc(g, 8 * crate::engine::D * 4)?;
+        let ctl = arena.alloc(g, 64)?;
+        ctl.write(0, &[3u32]);
+        let tick = arena.alloc(g, 256)?;
+        let dids = arena.alloc(g, 8 * crate::engine::TOPK * 4)?;
+        let push = Push::new().p(tab.addr).p(cur.addr).p(gain.addr).p(ms.addr).p(dids.addr).p(ctl.addr)
+            .p(0).p(0).p(tick.addr)
+            .u(info.dims[1] as u32).u(rb as u32).u(0).f(1e-5);
+        ensure!(push.0.len() == 88, "H3 push layout");
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let pp = g.pipe("dspark_handoff", &[3])?;
+        rec.dispatch(g, &pp, &push, (1, 1, 1));
+        submit(rec)?;
+        let mut row = vec![0f32; crate::engine::D];
+        gguf_dequant::dequant(info.ty, &bytes[3 * rb..4 * rb], &mut row)?;
+        let s2: f32 = row.iter().map(|x| x * x).sum::<f32>() / crate::engine::D as f32;
+        let inv = 1.0f32 / (s2 + 1e-5).sqrt();
+        let got = cur.read::<f32>(0, 8 * crate::engine::D);
+        let mut bad = 0usize;
+        for (i, x) in row.iter().enumerate() {
+            let gv = f32::from_le_bytes(gbytes[i * 4..i * 4 + 4].try_into().unwrap());
+            let want = (*x * inv) * gv;
+            let tol = 3.0 * f32::EPSILON * want.abs().max(1e-6);
+            if (got[i] - want).abs() > tol { bad += 1; }
+        }
+        for r in 1..8usize {
+            for i in 0..crate::engine::D {
+                if got[r * crate::engine::D + i] != mask[i] { bad += 1; }
+            }
+        }
+        let ok = bad == 0;
+        fails += !ok as usize;
+        eprintln!("handoff_h3: anchor + 7 mask rows: {bad} wrong {}", if ok { "ok" } else { "FAIL" });
+    }
+
+    // H2: greedy accept/publish vs serve's host loop, over crafted tie-heavy rows.
+    {
+        let cands = arena.alloc(g, 8 * crate::engine::TOPK * 4)?;
+        let dids = arena.alloc(g, 8 * crate::engine::TOPK * 4)?;
+        let hand = arena.alloc(g, 256)?;
+        let ctl = arena.alloc(g, 64)?;
+        let tick = arena.alloc(g, 256)?;
+        hand.write(0, &[0u32; 64]);
+        hand.write(15, &[7]);
+        ctl.write(0, &[11, 0, 500, 0, 0, 0, 0, 0]);
+        let mut tw = vec![0u32; 64];
+        tw[0] = 4; tw[2] = 4;
+        tick.write(0, &tw);
+        let drafts = [3u32, 7, 9, 5];
+        let picks = [3u32, 7, 8, 5]; // accept 2, reject draft 2, final = 8
+        for (j, &d) in drafts.iter().enumerate() { dids.write(j * crate::engine::TOPK, &[d]); }
+        for (j, &p) in picks.iter().enumerate() { cands.write(j * crate::engine::TOPK, &[p]); }
+        let push = Push::new().p(0).p(0).p(0).p(0).p(dids.addr).p(ctl.addr).p(hand.addr).p(cands.addr).p(tick.addr)
+            .u(0).u(1296).u(100_000).f(0.0);
+        ensure!(push.0.len() == 88, "H2 push layout");
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let pp = g.pipe("dspark_handoff", &[2])?; rec.dispatch(g, &pp, &push, (1, 1, 1));
+        submit(rec)?;
+        let h = hand.read::<u32>(0, 16);
+        let ok = h[0] == 7 && h[1] == 2 && h[2] == 8 && h[3] == 4 && h[4] == 1 && h[5] == 0
+            && h[8..11] == drafts[..3];
+        fails += !ok as usize;
+        eprintln!("handoff_h2: seq/acc/final/rows/rewind/drafts {:?} {}", &h[..6], if ok { "ok" } else { "FAIL" });
+    }
+
+    // router_fused: one dispatch vs mmv("router") + router.comp, rlog/ids/rw bitwise.
+    {
+        let info = model.gguf.info("blk.0.ffn_gate_inp.weight")?.clone();
+        let (m, k, rb) = (info.dims[1], info.dims[0], info.row_bytes());
+        let w = arena.alloc(g, rb * m)?;
+        w.write(0, model.gguf.bytes("blk.0.ffn_gate_inp.weight")?);
+        let bias = arena.alloc(g, 512)?;
+        let mut bs = vec![0f32; 128];
+        let mut seed = 99u64;
+        for b in &mut bs { *b = lcg(&mut seed) * 0.05; }
+        bias.write(0, &bs);
+        let rdone = arena.alloc(g, 256)?;
+        for n in [1usize, 4, 8] {
+            let nb = n.next_power_of_two() as u32;
+            let x = arena.alloc(g, n * k * 4)?;
+            let mut xv = vec![0f32; n * k];
+            for v in &mut xv { *v = lcg(&mut seed); }
+            x.write(0, &xv);
+            let tick = arena.alloc(g, 256)?;
+            let mut tw = vec![0u32; 64];
+            tw[0] = n as u32; tw[2] = n as u32;
+            tick.write(0, &tw);
+            let outs: [crate::gpu::Slice; 6] = std::array::from_fn(|_| arena.alloc(g, n * 128 * 4).unwrap());
+            let id_out: [crate::gpu::Slice; 2] = std::array::from_fn(|_| arena.alloc(g, n * 8 * 4).unwrap());
+            for (lane, &y) in outs.iter().enumerate().take(2) {
+                let mut rec = Rec::new(g, false)?;
+                rec.begin(g, false)?;
+                let push = Push::new().p(w.addr).p(x.addr).p(y.addr).p(tick.addr).p(id_out[0].addr).p(outs[2].addr)
+                    .u(rb as u32).u(k as u32).u(m as u32).u(n as u32).u(k as u32).u(m as u32).u(1).u(0).u(0).u(0).f(1.0).u(1).p(tab_zero.addr);
+                let pp = g.pipe("mmv", &[0, nb, 0, 0])?; rec.dispatch(g, &pp, &push, (m as u32, 1, 1));
+                let push = Push::new().p(y.addr).p(bias.addr).p(id_out[0].addr).p(outs[2].addr).p(tick.addr)
+                    .u(128).u(8).f(1.0).f(1e-20);
+                let pp = g.pipe("router", &[])?; rec.dispatch(g, &pp, &push, (n as u32, 1, 1));
+                submit(rec)?;
+                let _ = lane;
+            }
+            // lane 0 above is the baseline (second lane unused)
+            rdone.write(0, &[0xDEAD_BEEFu32]); // a stale count must be cleared by the CB's fill
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let push = Push::new().p(w.addr).p(x.addr).p(outs[1].addr).p(bias.addr).p(id_out[1].addr).p(outs[3].addr)
+                .p(rdone.addr).p(tick.addr).p(tab_zero.addr)
+                .u(rb as u32).u(128).u(k as u32).u(8).f(1.0).f(1e-20).f(1.0).u(m as u32);
+            ensure!(push.0.len() == 104, "router_fused push layout");
+            rec.fill(g, &rdone, 4, 0);
+            let pp = g.pipe("router_fused", &[nb])?; rec.dispatch(g, &pp, &push, (m as u32, 1, 1));
+            submit(rec)?;
+            let bad = bits(&outs[0].read::<f32>(0, n * 128), &outs[1].read::<f32>(0, n * 128))
+                + bits(&outs[2].read::<f32>(0, n * 8), &outs[3].read::<f32>(0, n * 8))
+                + bits(&id_out[0].read::<f32>(0, n * 8), &id_out[1].read::<f32>(0, n * 8));
+            fails += (bad > 0) as usize;
+            eprintln!("router_fused n={n}: mismatched words {bad} {}", if bad == 0 { "ok" } else { "FAIL" });
+        }
+    }
+    // ctrl_down_packed / ctrl_post_packed: 3 grouped dispatches in one, per-item bits identical.
+    {
+        let dn = model.gguf.info("blk.8.loop_q_ctrl_down.weight")?.clone();
+        let _gain = model.gguf.info("blk.8.loop_q_ctrl_gain.weight")?.clone();
+        let _forget = model.gguf.info("blk.8.loop_q_ctrl_forget.weight")?.clone();
+        let (kdim, m, rb) = (dn.dims[0], dn.dims[1], dn.row_bytes());
+        let wdown = arena.alloc(g, rb * m)?; wdown.write(0, model.gguf.bytes("blk.8.loop_q_ctrl_down.weight")?);
+        let wg = arena.alloc(g, rb * m)?; wg.write(0, model.gguf.bytes("blk.8.loop_q_ctrl_gain.weight")?);
+        let wf = arena.alloc(g, rb * m)?; wf.write(0, model.gguf.bytes("blk.8.loop_q_ctrl_forget.weight")?);
+        let d = crate::engine::D;
+        for n in [1usize, 2, 4, 16] {
+            let nb = n.next_power_of_two() as u32;
+            let cg: Vec<_> = (0..3).map(|i| { let s = arena.alloc(g, n * kdim * 4).unwrap(); let mut v = vec![0f32; n * kdim]; let mut sd = 41u64 + i as u64; for x in &mut v { *x = lcg(&mut sd); } s.write(0, &v); s }).collect();
+            let gate0: Vec<_> = (0..3).map(|_| arena.alloc(g, n * 64 * 4).unwrap()).collect();
+            let gate1: Vec<_> = (0..3).map(|_| arena.alloc(g, n * 64 * 4).unwrap()).collect();
+            let cur: Vec<_> = (0..3).map(|i| { let s = arena.alloc(g, n * d * 4).unwrap(); let mut v = vec![0f32; n * d]; let mut sd = 7u64 + i as u64; for x in &mut v { *x = lcg(&mut sd); } s.write(0, &v); s }).collect();
+            let msg: Vec<_> = (0..3).map(|i| { let s = arena.alloc(g, n * d * 4).unwrap(); let mut v = vec![0f32; n * d]; let mut sd = 71u64 + i as u64; for x in &mut v { *x = lcg(&mut sd); } s.write(0, &v); s }).collect();
+            let out0: Vec<_> = (0..3).map(|_| arena.alloc(g, n * d * 4).unwrap()).collect();
+            let out1: Vec<_> = (0..3).map(|_| arena.alloc(g, n * d * 4).unwrap()).collect();
+            let tick = arena.alloc(g, 256)?;
+            let mut tw = vec![0u32; 64]; tw[0] = n as u32; tw[2] = n as u32; tick.write(0, &tw);
+            // baseline: 3 ctrl_down mmv + 3 ctrl_post, each item one dispatch
+            let mut rec = Rec::new(g, false)?; rec.begin(g, false)?;
+            for i in 0..3 {
+                let push = Push::new().p(wdown.addr).p(cg[i].addr).p(gate0[i].addr).p(tick.addr).p(id_zero.addr).p(id_zero.addr)
+                    .u(rb as u32).u(kdim as u32).u(m as u32).u(n as u32).u(kdim as u32).u(m as u32).u(1).u(0).u(0).u(0).f(1.0).u(1).p(tab_zero.addr);
+                let pp = g.pipe("mmv", &[0, nb, 0, 0])?; rec.dispatch(g, &pp, &push, (m as u32, 1, 1));
+                let push = Push::new().p(wg.addr).p(wf.addr).p(gate0[i].addr).p(cur[i].addr).p(msg[i].addr).p(out0[i].addr).p(tick.addr)
+                    .u(d as u32).u(d as u32).u(d as u32);
+                let pp = g.pipe("ctrl_post", &[])?; rec.dispatch(g, &pp, &push, (d.div_ceil(64) as u32, n as u32, 1));
+            }
+            submit(rec)?;
+            // packed: one of each
+            let mut rec = Rec::new(g, false)?; rec.begin(g, false)?;
+            let push = Push::new().p(wdown.addr).p(wdown.addr).p(wdown.addr)
+                .p(cg[0].addr).p(cg[1].addr).p(cg[2].addr).p(gate1[0].addr).p(gate1[1].addr).p(gate1[2].addr)
+                .p(tick.addr).p(tab_zero.addr)
+                .u(rb as u32).u(kdim as u32).u(m as u32).u(n as u32).u(kdim as u32).u(m as u32).u(0).u(0).f(1.0).u(1);
+            ensure!(push.0.len() == 128, "ctrl_down_packed push layout");
+            let pp = g.pipe("ctrl_down_packed", &[nb])?; rec.dispatch(g, &pp, &push, (m as u32, 1, 3));
+            let push = Push::new()
+                .p(wg.addr).p(wg.addr).p(wg.addr).p(wf.addr).p(wf.addr).p(wf.addr)
+                .p(gate1[0].addr).p(gate1[1].addr).p(gate1[2].addr)
+                .p(cur[0].addr).p(cur[1].addr).p(cur[2].addr).p(msg[0].addr).p(msg[1].addr).p(msg[2].addr)
+                .p(out1[0].addr).p(out1[1].addr).p(out1[2].addr).p(tick.addr)
+                .u(d as u32).u(d as u32).u(d as u32);
+            ensure!(push.0.len() == 164, "ctrl_post_packed push layout");
+            let pp = g.pipe("ctrl_post_packed", &[])?; rec.dispatch(g, &pp, &push, (d.div_ceil(64) as u32, n as u32, 3));
+            submit(rec)?;
+            let mut bad = 0usize;
+            for i in 0..3 {
+                let bg = bits(&gate0[i].read::<f32>(0, n * 64), &gate1[i].read::<f32>(0, n * 64));
+                let bo = bits(&out0[i].read::<f32>(0, n * d), &out1[i].read::<f32>(0, n * d));
+                bad += bg + bo;
+            }
+            fails += (bad > 0) as usize;
+            eprintln!("ctrl_packed n={n}: mismatched words {bad} {}", if bad == 0 { "ok" } else { "FAIL" });
+        }
+    }
+    Ok(fails)
+}
+
+/// G0 (plan §6): static tap alignment. A wrong 1-based reading silently captures different features; these
+/// tests pin the logical-visit -> physical-slot mapping and the 0-based target layers for both drafter kinds.
+#[cfg(test)]
+mod g0_static {
+    use crate::dspark::{default_tap_slots, v2s, DraftKind};
+
+    #[test]
+    fn visit_to_slot_table() {
+        let want = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+            24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+            36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+            18, 19, 20, 21, 22, 23, 48,
+        ];
+        for (visit, slot) in want.iter().enumerate() {
+            assert_eq!(v2s(visit), *slot, "visit {visit}");
+        }
+    }
+
+    #[test]
+    fn tap_planes_are_zero_based_visits() {
+        let layers = [5usize, 23, 41, 48];
+        assert_eq!(default_tap_slots(DraftKind::Dspark, &layers), vec![5, 29, 47]);
+        assert_eq!(default_tap_slots(DraftKind::Dflash2, &layers), vec![5, 29, 47]);
+        // plane 3 is the final-norm row (b.hn): it is not a pre-visit capture
+        assert_eq!(layers[3], 48);
+        assert_eq!(v2s(layers[3]), 48);
+    }
+}

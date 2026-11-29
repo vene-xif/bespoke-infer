@@ -1,0 +1,127 @@
+#version 460
+// Decode mat-vec, batch 1: x reused across rows. A workgroup (256 threads) stages R whole weight rows in shared memory
+// with unrolled 16-byte loads (all issued before any store), while each thread loads the activations of its units
+// (u = t, t + 256, ...) into registers. After one barrier, every thread decodes its units of all R rows from shared
+// memory and dots them with its registers; partial sums reduce per row through the subgroup and one shared pass.
+// y[row] = alpha * dot(W[row], x) * scale(expert) (+ y if acc). MOE: workgroup z = (row, expert) pair.
+#define DQ_SHARED
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint FMT = 0u;
+layout(constant_id = 1) const uint MOE = 0u;
+layout(constant_id = 2) const uint R = 8u;      // rows per workgroup
+layout(constant_id = 3) const uint RW = 64u;    // shared words per staged row (multiple of 4)
+layout(constant_id = 4) const uint UPT = 2u;    // units per thread (ceil(K / 8 / 256))
+layout(constant_id = 5) const uint PERSIST = 0u; // 1: workgroups loop over (row block, pair) items, codebooks loaded once
+const uint GRID_N = FMT == 6u ? 512u : FMT == 7u ? 1024u : FMT == 8u ? 2048u : FMT == 9u ? 256u : 0u;
+const uint KS_OFF = GRID_N;
+const uint WT_N = GRID_N > 0u ? GRID_N + 128u : 32u;
+shared uint WS[R * RW];
+shared uint WT[WT_N];
+shared float RED[32][R];
+#include "common.glsl"
+uint tbl(uint i) { return WT[i]; }
+#include "dq.glsl"
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U4 { uvec4 v[]; };
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, y, tick, ids, scale;
+    uint row_bytes, K, M, n, ldx, ldy, xdiv, expert_bytes, b0, acc;
+    float alpha;
+    uint nmul;
+    uint64_t tabs;
+} p;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint n = p.n;
+    if (p.nmul == 0x80000000u) n = tick_nout(p.tick); else if (p.nmul != 0u) n = tick_n(p.tick) * p.nmul;
+    uint nblk = (p.M + R - 1u) / R;
+    uint items = MOE != 0u ? nblk * n : nblk;
+    if (MOE == 0u && p.b0 >= n) return;
+    uint first = gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u;
+    uint step = gl_NumWorkGroups.x * gl_NumWorkGroups.y;
+    if (PERSIST == 0u && MOE != 0u) first = first + gl_WorkGroupID.z * nblk;   // non-persistent expert mode: z = pair
+    if (first >= items) return;
+    // codebooks (once per workgroup)
+    uint tlo = FMT == FMT_IQ2_XXS ? T_IQ2XXS : FMT == FMT_IQ2_XS ? T_IQ2XS : FMT == FMT_IQ2_S ? T_IQ2S : T_IQ3XXS;
+    for (uint i = t; i < GRID_N; i += 256u) WT[i] = U32(p.tabs).v[tlo + i];
+    if (GRID_N > 0u && t < 128u) WT[KS_OFF + t] = U32(p.tabs).v[T_KSIGNS + t];
+    if ((FMT == FMT_IQ4_NL || FMT == FMT_NVFP4) && t < 32u) WT[t] = U32(p.tabs).v[T_IQ4NL + t];
+    uint units = p.K >> 3;
+    const uint QPR = RW / 4u;
+    const uint NQ = (R * QPR + 255u) / 256u;
+    for (uint it = first; it < items; it += step) {   // non-persistent: one item (the loop ends below)
+        uint blk = it % nblk;
+        uint pair = MOE != 0u ? it / nblk : 0u;
+        uint row0 = blk * R;
+        uint xr = p.b0;
+        uint64_t wbase = p.w;
+        float escale = 1.0;
+        if (MOE != 0u) {
+            uint e = GU32(p.ids).v[pair];
+            wbase += uint64_t(e) * p.expert_bytes;
+            escale = F32(p.scale).v[e];
+            xr = pair / p.xdiv;
+        }
+        vec4 xa[UPT], xb[UPT];
+        for (uint i = 0u; i < UPT; ++i) {
+            uint u = t + 256u * i;
+            if (u < units) {
+                V4 xv = V4(p.x + (uint64_t(xr) * p.ldx + uint64_t(u) * 8u) * 4u);
+                xa[i] = xv.v[0]; xb[i] = xv.v[1];
+            } else {
+                xa[i] = vec4(0.0); xb[i] = vec4(0.0);
+            }
+        }
+        uvec4 q[NQ];
+        for (uint i = 0u; i < NQ; ++i) {
+            uint qi = t + 256u * i;
+            uint rr = qi / QPR, qq = qi - rr * QPR;
+            q[i] = uvec4(0u);
+            if (rr < R && row0 + rr < p.M) {
+                uint64_t a0 = (wbase + uint64_t(row0 + rr) * p.row_bytes) & ~uint64_t(3);
+                q[i] = U4(a0 + uint64_t(qq) * 16u).v[0];
+            }
+        }
+        barrier();   // the previous item's readers of WS are done
+        for (uint i = 0u; i < NQ; ++i) {
+            uint qi = t + 256u * i;
+            uint rr = qi / QPR, qq = qi - rr * QPR;
+            if (rr < R) {
+                uint o = rr * RW + qq * 4u;
+                WS[o] = q[i].x; WS[o + 1u] = q[i].y; WS[o + 2u] = q[i].z; WS[o + 3u] = q[i].w;
+            }
+        }
+        barrier();
+        float acc[R];
+        for (uint r = 0u; r < R; ++r) acc[r] = 0.0;
+        for (uint i = 0u; i < UPT; ++i) {
+            uint u = t + 256u * i;
+            if (u < units) {
+                for (uint r = 0u; r < R; ++r) {
+                    if (row0 + r < p.M) {
+                        uint mis = uint((wbase + uint64_t(row0 + r) * p.row_bytes) & uint64_t(3));
+                        acc[r] += dotu(FMT, r * RW * 4u + mis, u, xa[i], xb[i]);
+                    }
+                }
+            }
+        }
+        for (uint r = 0u; r < R; ++r) {
+            float v = subgroupAdd(acc[r]);
+            if (subgroupElect()) RED[gl_SubgroupID][r] = v;
+        }
+        barrier();
+        if (t < R && row0 + t < p.M) {
+            float v = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) v += RED[s][t];
+            uint row = row0 + t;
+            uint yr = MOE != 0u ? pair : p.b0;
+            uint64_t ya = p.y + (uint64_t(yr) * p.ldy + row) * 4u;
+            // acc: 0 none, 1 add y, 2 softcap with alpha = the cap (fused head, engine LOG L-003)
+            float o = p.acc == 2u ? p.alpha * tanh_s(v * escale / p.alpha) : p.alpha * v * escale;
+            if (p.acc == 1u) o += F32(ya).v[0];
+            F32(ya).v[0] = o;
+        }
+        if (PERSIST == 0u) break;
+    }
+}

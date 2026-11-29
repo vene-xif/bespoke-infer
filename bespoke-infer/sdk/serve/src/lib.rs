@@ -158,3 +158,28 @@ pub trait Backend {
         Ok(l)
     }
 }
+
+#[cfg(test)]
+/// Serializes tests that change the process-wide parser dialect, and restores it on drop.
+pub(crate) struct DialectGuard {
+    _old: crate::parse::Dialect,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl DialectGuard {
+    pub(crate) fn set(d: crate::parse::Dialect) -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let held = LOCK.lock().unwrap();
+        let old = crate::parse::dialect();
+        crate::parse::set_dialect(d);
+        Self { _old: old, _lock: held }
+    }
+}
+
+#[cfg(test)]
+impl Drop for DialectGuard {
+    fn drop(&mut self) {
+        crate::parse::set_dialect(self._old);
+    }
+}

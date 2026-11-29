@@ -80,6 +80,14 @@ pub fn run<F>(addr: &str, info: CoreInfo, engine: F) -> Result<()>
 where
     F: FnOnce(std::sync::mpsc::Receiver<Job>, &dyn Fn(&str, f32), &dyn Fn()) -> Result<()> + Send + 'static,
 {
+    run_with_defaults(addr, info, crate::sampler::SamplerParams::default(), engine)
+}
+
+/// Like [`run`], with core-specific default sampling parameters (used when a request omits them).
+pub fn run_with_defaults<F>(addr: &str, info: CoreInfo, defaults: crate::sampler::SamplerParams, engine: F) -> Result<()>
+where
+    F: FnOnce(std::sync::mpsc::Receiver<Job>, &dyn Fn(&str, f32), &dyn Fn()) -> Result<()> + Send + 'static,
+{
     let tok = Tokenizer::open(&info.model_dir)?;
     let tpl = ChatTemplate::open(&info.model_dir, None)?;
     // EOS markers: Ling-3.2's <|role_end|>; Inkling's <|content_model_end_sampling|>; other models use ChatML/Hy4 markers.
@@ -153,7 +161,7 @@ where
         tok,
         jobs: Mutex::new(jtx),
         eos_ids,
-        defaults: crate::sampler::SamplerParams::default(),
+        defaults,
         default_max_tokens: info.max_tokens,
         default_thinking: info.default_thinking,
         n_ctx: info.ctx,

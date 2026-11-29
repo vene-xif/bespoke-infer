@@ -1,0 +1,176 @@
+#version 460
+// QSA indexer block-key append (plan L-017, roofline rework L-017b), two/three dispatches per
+// full-attention slot visit (spec QKB):
+//   QKB=1 KB   (prefill, grid (runs, ceil(new_blocks/2), 1)): every completed 4-token block of every
+//     run, two blocks per workgroup (threads 0..127 = dims of block A, 128..255 = block B) - the
+//     block-parallel shape L-017 shipped; plenty of workgroups at 512-row chunks.
+//   QKB=2 KBs  (decode, grid (runs, 2 x ceil(new_blocks), 8)): ONE block per workgroup, the 2304-dim
+//     weight dot sliced EIGHT ways over grid.z (the L-017 decode shape ran ONE 1152-iteration dword
+//     stream per dim-lane in ~8 workgroups - latency-bound, 34 GB/s). Each slice writes its partial
+//     acc[128] to the scratch kps[res][slot][blk & 63][z][128]; a follow-up KBs of the SAME workgroup
+//     reduces its two 128-thread halves first (sub-half of the dim lanes share the slice).
+//     NOTE: threads here cover dims x2 halves - see QKB=2 body: lanes t<128 do block (wy), dims t;
+//     the E slice is gl_WorkGroupID.z, 288 dims per slice, 144 dword-pair iterations.
+//   QKB=3 KBf  (decode finalize, grid (runs, ceil(new_blocks/2), 1)): one (or two via t>>7) block per
+//     workgroup: sum the 8 partials per dim, RMS-norm (eps 1e-6, k_norm_w f32), pack f16 -> kc.
+//   QKB=0 KT   (grid (1,1,1)), dispatched after the KB* pair: append this batch's rows to the raw tail
+//     kt so a later straddling block can read them. The KB dispatches read only the OLD tail, so the
+//     ordering keeps them race-free within a segment (dispatch order + the pipeline barrier between).
+// Block math (identical to the distillation teacher): mean4 in hidden space, k[d] = dot(wk[d], mean),
+// RMS-norm over 128 dims (eps 1e-6, k_norm_w f32), NoPE (theta = 0 in QSAW v3), stored f16.
+// Weight layout (QSAT v2, uploaded verbatim): layer stride 2950160 B; wk f16[2304][128] IN-DIM-MAJOR at
+// +2359296 (lane = out-dim reads a dword (d, d+1) pair broadcast in a lane pair; sub-dword loads are
+// slow on this GPU); k_norm_w f32[128] at +2949632.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t x;      // b.nrm[1]: [row][2304] f32 (the k_proj input of this visit)
+    uint64_t kt;     // [res][layer][16 x 2304] f32
+    uint64_t kc;     // [res][layer][nblk x 128] f16
+    uint64_t w;      // 8 x 2950160 B of indexers
+    uint64_t tick;
+    uint nblk;
+    uint64_t kps;    // decode partial scratch [res][slot][64][8][128] f32 (KBs / KBf only)
+} p;
+layout(constant_id = 0) const uint QLAYER = 0u;   // full-attention slot = indexer index (0..7)
+layout(constant_id = 1) const uint QKB = 1u;      // 1: KB prefill, 0: KT tail, 2: KBs decode, 3: KBf decode
+
+const uint NE = 2304u;                 // n_embd
+const uint LSTRIDE = 2950160u;         // QSAW layer stride
+const uint WKOFF = 2359296u;           // wk f16[2304][128] in-dim-major
+const uint KNOFF = 2949632u;           // k_norm_w f32[128]
+const uint SLICES = 8u;                // E slices of the decode split (grid.z)
+
+// first row index of run `run` (runs are maximal same-nseq row groups in the tick); >= tick_n() if absent
+uint run_start(uint n) {
+    const uint run = gl_WorkGroupID.x;
+    uint i = 0u;
+    for (uint s = 0u; s <= run; ++s) {
+        const uint c = i < n ? row_nseq(p.tick, i) : 0u;
+        if (c == 0u || i + c > n) return n + 1u;   // fewer runs than requested / malformed
+        if (s == run) return i;
+        i += c;
+    }
+    return n + 1u;
+}
+
+shared float red[4];      // per-block sum-of-squares (prefill KB and finalize KBf)
+
+void main() {
+    const uint run = gl_WorkGroupID.x;
+    if (run >= 8u) return;
+    const uint t = gl_LocalInvocationID.x;
+    const uint n = tick_n(p.tick);
+    const uint i0 = run_start(n);
+    if (i0 >= n) return;
+    const uint nseq = row_nseq(p.tick, i0);
+    const uint res = row_seq(p.tick, i0);
+    const uint64_t kt = p.kt + uint64_t(res * 8u + QLAYER) * (16u * NE * 4ul);
+    const uint pos0 = row_pos(p.tick, i0);
+    const uint pos_end = row_pos(p.tick, i0 + nseq - 1u);
+
+    if (QKB == 0u) {
+        // KT: copies of the run's last 16 rows -> tail slots (pos & 15) - only those can ever be
+        // straddled by a later dispatch; earlier in-batch positions are read from x directly by KB.
+        const uint r0 = nseq > 16u ? (i0 + nseq - 16u) : i0;
+        for (uint r = r0; r < i0 + nseq; ++r) {
+            const uint pos = row_pos(p.tick, r);
+            const uint64_t tw = kt + uint64_t(pos & 15u) * (NE * 4ul);
+            const uint64_t xr = p.x + uint64_t(r) * (NE * 4ul);
+            for (uint e = t; e < NE; e += 256u) F32(tw).v[e] = F32(xr).v[e];
+        }
+        return;
+    }
+
+    // element sources for a block's 4 positions (in-batch rows read x, older ones the pre-KT tail)
+    // run-relative block ids: KB covers wy*2 + (t>>7); KBs one block per workgroup (wy)
+    uint b;
+    bool act;
+    if (QKB == 2u) b = (pos0 >> 2u) + gl_WorkGroupID.y;
+    else b = (pos0 >> 2u) + gl_WorkGroupID.y * 2u + (t >> 7u);
+    const uint d = QKB == 2u ? t : (t & 127u);
+    act = i0 + nseq <= n && b >= (pos0 >> 2) && b < p.nblk && 4u * b + 3u <= pos_end;
+    // KBs: the E slice of this dispatch (grid.z in 0..7, 288 dims each, dwords read pairwise)
+    const uint z = gl_WorkGroupID.z;
+
+    const uint64_t wk = p.w + uint64_t(QLAYER) * LSTRIDE + WKOFF;   // f16 [2304][128] in-dim-major
+    uint64_t src[4];
+    [[unroll]]
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint pos = 4u * b + j;
+        src[j] = pos >= pos0 ? p.x + uint64_t(i0 + (pos - pos0)) * (NE * 4ul) : kt + uint64_t(pos & 15u) * (NE * 4ul);
+    }
+
+    if (QKB == 2u) {
+        // decode KB slice: 128 active lanes, one dim each (the (d, d+1) dword pair broadcast within the
+        // lane pair, exactly the prefill loads); E range of slice z: [z*288, z*288+288) read pairwise.
+        if (t >= 128u) return;
+        float acc = 0.0;
+        if (act) {
+            const uint e0 = z * 288u;
+            for (uint e = e0; e < e0 + 288u; e += 2u) {
+                vec2 wp0 = unpackHalf2x16(U32(wk + uint64_t(e) * 256ul + uint64_t(d & 126u) * 2ul).v[0]);
+                vec2 wp1 = unpackHalf2x16(U32(wk + uint64_t(e + 1u) * 256ul + uint64_t(d & 126u) * 2ul).v[0]);
+                float w0 = wp0[d & 1u];
+                float w1 = wp1[d & 1u];
+                float m0 = (F32(src[0]).v[e] + F32(src[1]).v[e] + F32(src[2]).v[e] + F32(src[3]).v[e]) * 0.25f;
+                float m1 = (F32(src[0]).v[e + 1u] + F32(src[1]).v[e + 1u] + F32(src[2]).v[e + 1u] + F32(src[3]).v[e + 1u]) * 0.25f;
+                acc += m0 * w0 + m1 * w1;
+            }
+        }
+        // one dim per lane: store the partial, no reduction (KBf sums the slices)
+        if (act) F32(p.kps + (((uint64_t(res) * 8u + QLAYER) * 64u + (b & 63u)) * (SLICES * 128ul) + uint64_t(z) * 128ul + uint64_t(d)) * 4ul).v[0] = acc;
+        return;
+    }
+
+    if (QKB == 3u) {
+        // decode finalize: dims d of block b (two blocks per workgroup via t >> 7)
+        float acc = 0.0;
+        if (act) {
+            const uint64_t pb = p.kps + (((uint64_t(res) * 8u + QLAYER) * 64u + (b & 63u)) * (SLICES * 128ul) + uint64_t(d)) * 4ul;
+            for (uint s = 0u; s < SLICES; ++s) acc += F32(pb + uint64_t(s) * (128ul * 4ul)).v[0];
+        }
+        red[t >> 6u] = subgroupAdd(act ? acc * acc : 0.0);   // one value per wave (per-lane writes would race)
+        barrier();
+        if (act) {
+            const bool halfA = (t >> 7u) == 0u;
+            float ss = (halfA ? red[0] + red[1] : red[2] + red[3]) * (1.0f / 128.0f);
+            float scale = inversesqrt(ss + 1e-6f);
+            float y = acc * scale * F32(p.w + uint64_t(QLAYER) * LSTRIDE + KNOFF + uint64_t(d) * 4ul).v[0];
+            float y1 = subgroupShuffleXor(y, 1u);
+            if ((t & 1u) == 0u) U32(p.kc + uint64_t(res * 8u + QLAYER) * uint64_t(p.nblk) * 256ul + uint64_t(b) * 256ul).v[d >> 1u] = packHalf2x16(vec2(y, y1));
+        }
+        return;
+    }
+
+    // QKB == 1: prefill KB (L-017 shape)
+    float acc = 0.0;
+    if (act) {
+        for (uint e = 0u; e < NE; e += 2u) {
+            // w[e][d], w[e+1][d] in-dim-major (QSAT): dword loads, the (d, d+1) pair broadcast within
+            // the lane pair (sub-dword loads are slow on this GPU); dword per wave = 128 B
+            vec2 wp0 = unpackHalf2x16(U32(wk + uint64_t(e) * 256ul + uint64_t(d & 126u) * 2ul).v[0]);
+            vec2 wp1 = unpackHalf2x16(U32(wk + uint64_t(e + 1u) * 256ul + uint64_t(d & 126u) * 2ul).v[0]);
+            float w0 = wp0[d & 1u];
+            float w1 = wp1[d & 1u];
+            float m0 = (F32(src[0]).v[e] + F32(src[1]).v[e] + F32(src[2]).v[e] + F32(src[3]).v[e]) * 0.25f;
+            float m1 = (F32(src[0]).v[e + 1u] + F32(src[1]).v[e + 1u] + F32(src[2]).v[e + 1u] + F32(src[3]).v[e + 1u]) * 0.25f;
+            acc += m0 * w0 + m1 * w1;
+        }
+        red[t >> 6u] = subgroupAdd(acc * acc);
+    } else {
+        red[t >> 6u] = 0.0;
+    }
+    barrier();
+    if (act) {
+        const bool halfA = (t >> 7u) == 0u;
+        float ss = (halfA ? red[0] + red[1] : red[2] + red[3]) * (1.0f / 128.0f);
+        float scale = inversesqrt(ss + 1e-6f);
+        float y = acc * scale * F32(p.w + uint64_t(QLAYER) * LSTRIDE + KNOFF + uint64_t(d) * 4ul).v[0];
+        // lanes (2m, 2m+1) are in one subgroup (wave64): the even lane stores the f16 pair
+        float y1 = subgroupShuffleXor(y, 1u);
+        if ((t & 1u) == 0u) U32(p.kc + uint64_t(res * 8u + QLAYER) * uint64_t(p.nblk) * 256ul + uint64_t(b) * 256ul).v[d >> 1u] = packHalf2x16(vec2(y, y1));
+    }
+}
