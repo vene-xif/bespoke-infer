@@ -1,0 +1,16 @@
+#version 460
+// DSpark FFN activation (LOG L-006): y[r][c] = silu(gate[r][c]) * up[r][c]. Grid (FFN_C/256, rows).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t gate, up, y;
+    uint C;
+} p;
+void main() {
+    uint r = gl_WorkGroupID.y;
+    uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (c >= p.C) return;
+    uint64_t a = (uint64_t(r) * p.C + c) * 4u;
+    float g = F32(p.gate + a).v[0];
+    F32(p.y + a).v[0] = g * sigmoid(g) * F32(p.up + a).v[0];
+}

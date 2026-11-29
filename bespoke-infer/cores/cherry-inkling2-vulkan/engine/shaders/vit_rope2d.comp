@@ -1,0 +1,62 @@
+#version 460
+// Vision Q/K/V prep per row (mtmd_graph::build_rope_2d with interleave_freq=false):
+// add the bias; Q/K additionally get 2D axial RoPE: dims [0,32) of every head rotate by pos_w, dims
+// [32,64) by pos_h; pair j of each half uses inv_freq_j = theta^(-j/8) (ggml rope_ext n_dims = 32, half = 16).
+// CLS (row 0) has pos (0, 0): the rotation is the identity. Patches are 1-indexed, x fastest.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t q, qb, qo;   // Q: bias + rope (null q: skip)
+    uint64_t k, kb, ko;   // K: bias + rope (null k: skip)
+    uint64_t v, vb, vo;   // V: bias only (null v: skip)
+    uint npw;             // patches per row of the image grid
+    uint r0;              // first token row of this chunk (row-chunked blocks; also the buffer row base for k/v)
+    uint rloc;            // q buffer row base: 0 when q/rope-out are chunk-local windows, r0 when full-row
+} p;
+void main() {
+    uint r = gl_WorkGroupID.x + p.r0; // global token row (positions, k/v addressing)
+    uint rloc2 = gl_WorkGroupID.x + p.rloc; // q buffer row (possibly chunk-local)
+    uint t = gl_LocalInvocationID.x;
+    uint h = t >> 4;                // head 0..15
+    uint j = t & 15u;               // frequency pair 0..15
+    uint pos_w, pos_h;
+    if (r == 0u) { pos_w = 0u; pos_h = 0u; }
+    else { uint x = (r - 1u) % p.npw, yy = (r - 1u) / p.npw; pos_w = x + 1u; pos_h = yy + 1u; }
+    uint base0 = r * 1024u + h * 64u;   // k/v: global row addressing
+    uint qb0 = rloc2 * 1024u + h * 64u; // q: windowed row addressing (rloc = 0 -> chunk-local)
+    // mtmd build_rope_2d(interleave_freq=false) = two ggml_rope_ext with n_dims = 32, mode NORMAL:
+    // GGML_ROPE_TYPE_NORMAL rotate_pairs (scale 1) => ADJACENT pairs (2j, 2j+1) within each 32-dim half,
+    // inv_freq_j = theta^(-2*j/32) = 10000^(-j/16) (same list for both halves: freq_scale_odd = 1).
+    // Half 0 (dims 0..31, offset 0) rotates by pos_w, half 1 (dims 32..63, rope offset 32) by pos_h.
+    if (p.q != 0ul) {
+        for (uint hf = 0u; hf < 2u; ++hf) {
+            uint d0 = qb0 + hf * 32u + 2u * j;
+            float a = ldf(p.q, d0) + ldf(p.qb, d0 - rloc2 * 1024u);
+            float b = ldf(p.q, d0 + 1u) + ldf(p.qb, d0 - rloc2 * 1024u + 1u);
+            float inv = pow(10000.0, -float(j) / 16.0f);
+            float th = (hf == 0u ? float(pos_w) : float(pos_h)) * inv;
+            float c = cos(th), s = sin(th);
+            stf(p.qo, d0, a * c - b * s);
+            stf(p.qo, d0 + 1u, a * s + b * c);
+        }
+    }
+    if (p.k != 0ul) {
+        for (uint hf = 0u; hf < 2u; ++hf) {
+            uint d0 = base0 + hf * 32u + 2u * j;
+            float a = ldf(p.k, d0) + ldf(p.kb, d0 - r * 1024u);
+            float b = ldf(p.k, d0 + 1u) + ldf(p.kb, d0 - r * 1024u + 1u);
+            float inv = pow(10000.0, -float(j) / 16.0f);
+            float th = (hf == 0u ? float(pos_w) : float(pos_h)) * inv;
+            float c = cos(th), s = sin(th);
+            stf(p.ko, d0, a * c - b * s);
+            stf(p.ko, d0 + 1u, a * s + b * c);
+        }
+    }
+    if (p.v != 0ul) {
+        uint d0 = base0 + 4u * j;
+        V4 s = V4(p.v + uint64_t(d0) * 4ul);
+        V4 b = V4(p.vb + uint64_t(d0 - r * 1024u) * 4ul);
+        V4 o = V4(p.vo + uint64_t(d0) * 4ul);
+        o.v[0] = s.v[0] + b.v[0];
+    }
+}

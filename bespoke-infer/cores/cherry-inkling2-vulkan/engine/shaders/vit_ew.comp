@@ -1,0 +1,49 @@
+#version 460
+// Vision elementwise (vec4 per thread, row = flat float index / D):
+//   mode 0: y = x + bias
+//   mode 1: y = erf_gelu(x + bias)                     (FFN up, D = 4096)
+//   mode 2: acc = acc + (x + bias) * ls                (residual + layerscale; in-place acc allowed)
+//   mode 5: y = x + p2                                  (patch_embd + resized position embeddings, no bias)
+//   mode 6: y = p2                                      (copy: CLS row = class_embd + class_position_embd)
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint D = 1024u;
+layout(constant_id = 1) const uint MODE = 0u;
+layout(push_constant, scalar) uniform P {
+    uint64_t x, bias, ls, acc, p2, y;
+} p;
+// Abramowitz-Stegun 7.1.26 (|err| <= 1.5e-7)
+float erf1(float x) {
+    float ax = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * ax);
+    float pa = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    float e = 1.0 - pa * exp(-ax * ax);
+    return x < 0.0 ? -e : e;
+}
+vec4 erf4(vec4 z) { return vec4(erf1(z.x), erf1(z.y), erf1(z.z), erf1(z.w)); }
+void main() {
+    uint i = gl_GlobalInvocationID.x * 4u;
+    uint row = i / D, c = i % D;
+    V4 xv = V4(p.x + (uint64_t(row) * D + c) * 4ul);
+    vec4 v = xv.v[0];
+    if ((MODE == 0u || MODE == 1u || MODE == 2u) && p.bias != 0ul) {
+        V4 bv = V4(p.bias + c * 4ul);
+        v += bv.v[0];
+    }
+    if (MODE == 5u || MODE == 6u) {
+        V4 pv = V4(p.p2 + (uint64_t(row) * D + c) * 4ul);
+        if (MODE == 5u) { v += pv.v[0]; } else { v = pv.v[0]; }
+    }
+    if (MODE == 1u) {
+        // exact erf GELU (FFN_GELU_ERF); GLSL has no erf: Abramowitz-Stegun 7.1.26 (|err| <= 1.5e-7)
+        v = 0.5 * v * (1.0 + erf4(v * inversesqrt(2.0)));
+    }
+    if (MODE == 2u) {
+        V4 lv = V4(p.ls + c * 4ul);
+        V4 av = V4(p.acc + (uint64_t(row) * D + c) * 4ul);
+        av.v[0] = av.v[0] + v * lv.v[0];
+    } else {
+        V4 yv = V4(p.y + (uint64_t(row) * D + c) * 4ul);
+        yv.v[0] = v;
+    }
+}

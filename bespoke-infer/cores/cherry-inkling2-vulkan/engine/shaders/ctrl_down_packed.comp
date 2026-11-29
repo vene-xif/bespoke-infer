@@ -1,0 +1,60 @@
+#version 460
+// L-027 Card B: the three grouped attention `loop_{q,k,v}_ctrl_down` mmv dispatches in one dispatch.
+// z selects the loop control (w/x/y triple); the body is mmv.comp's F32 path verbatim, with the NB
+// specialization constant equal to the NB bucket mmv_l would have dispatched (n <= 16, one chunk).
+#include "dq.glsl"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint NB = 1u;
+layout(push_constant, scalar) uniform P {
+    uint64_t w0, w1, w2;
+    uint64_t x0, x1, x2;
+    uint64_t y0, y1, y2;
+    uint64_t tick, tabs;
+    uint row_bytes, kdim, m, n, ldx, ldy, b0, acc;
+    float alpha;
+    uint nmul;
+} p;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.m) return;
+    uint item = gl_WorkGroupID.z;
+    uint64_t w = item == 0u ? p.w0 : (item == 1u ? p.w1 : p.w2);
+    uint64_t x = item == 0u ? p.x0 : (item == 1u ? p.x1 : p.x2);
+    uint64_t y = item == 0u ? p.y0 : (item == 1u ? p.y1 : p.y2);
+    uint nr = tick_n(p.tick);
+    uint nb = min(NB, nr - p.b0);
+    uint units = p.kdim >> 3;
+    uint64_t wr = w + uint64_t(row) * uint64_t(p.row_bytes);
+    float ac[NB];
+    for (uint b = 0u; b < NB; ++b) ac[b] = 0.0;
+    for (uint u0 = 0u; u0 < units; u0 += 64u) {
+        uint u = u0 + t;
+        bool act = u < units;
+        float w8[8];
+        if (act) {
+            V4 wv = V4(wr + uint64_t(u) * 32u);
+            vec4 wa = wv.v[0], wb = wv.v[1];
+            w8[0] = wa.x; w8[1] = wa.y; w8[2] = wa.z; w8[3] = wa.w;
+            w8[4] = wb.x; w8[5] = wb.y; w8[6] = wb.z; w8[7] = wb.w;
+        }
+        for (uint b = 0u; b < NB; ++b) {
+            if (b < nb && act) {
+                V4 xv = V4(x + uint64_t(p.b0 + b) * uint64_t(p.ldx) * 4u + uint64_t(u) * 32u);
+                vec4 a = xv.v[0], c = xv.v[1];
+                ac[b] += w8[0] * a.x + w8[1] * a.y + w8[2] * a.z + w8[3] * a.w + w8[4] * c.x + w8[5] * c.y + w8[6] * c.z + w8[7] * c.w;
+            }
+        }
+    }
+    for (uint b = 0u; b < NB; ++b) {
+        float s = wg_sum(ac[b]);
+        if (t == 0u && b < nb) {
+            uint64_t ya = y + (uint64_t(p.b0 + b) * uint64_t(p.ldy) + row) * 4u;
+            float v = p.alpha * s;
+            if (p.acc == 1u) v += F32(ya).v[0];
+            F32(ya).v[0] = v;
+        }
+    }
+}

@@ -1,0 +1,23 @@
+#version 460
+// 2x2 spatial patch merge (mtmd_graph::build_patch_merge_permute, scale 2, grid already aligned):
+// merged[y2][d] = cur[1 + (2*y2+dy) * npw + (2*x2+dx)][d % 1024] with d = ((2*y2? no) ...) ->
+// d = (dy*2 + dx)*1024 + rem: the 4096-dim row is (top-left, top-right, bottom-left, bottom-right) patches.
+// Row 0 of `cur` is the CLS token and is skipped. One workgroup per merged row, 256 threads x vec4.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t cur, merged;
+    uint npw;   // patches per image row
+} p;
+void main() {
+    // 4 vec4-quads per 1024 floats -> grid = n_merged * 4 workgroups; row from the global quad id
+    uint m2 = gl_WorkGroupID.x / 4u;        // merged row = y2 * (npw/2) + x2
+    uint x2 = m2 % (p.npw / 2u), y2 = m2 / (p.npw / 2u);
+    uint d = ((gl_WorkGroupID.x % 4u) * 256u + gl_LocalInvocationID.x) * 4u; // 0..4092
+    uint blk = d / 1024u, rem = d % 1024u;
+    uint dy = blk / 2u, dx = blk % 2u;
+    uint src = 1u + (2u * y2 + dy) * p.npw + (2u * x2 + dx);
+    V4 v = V4(p.cur + (uint64_t(src) * 1024u + rem) * 4ul);
+    V4 o = V4(p.merged + (uint64_t(m2) * 4096u + d) * 4ul);
+    o.v[0] = v.v[0];
+}

@@ -1,0 +1,16 @@
+#version 460
+// SiTU on the fused gate_up output of each (row, expert) pair: gate = first F, up = next F.
+// act = beta*tanh(g/beta)*sigmoid(g) * lb*tanh(u/lb).
+#include "common.glsl"
+#include "situ.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t gu, y, tick; uint F, k; float beta, lb; } p;
+void main() {
+    uint pair = gl_WorkGroupID.y;
+    if (pair >= tick_n(p.tick) * p.k) return;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.F) return;
+    float g = ldf(p.gu, uint64_t(uint64_t(pair) * 2u * p.F + i));
+    float u = ldf(p.gu, uint64_t(uint64_t(pair) * 2u * p.F + p.F + i));
+    stf(p.y, uint64_t(uint64_t(pair) * p.F + i), situ_act(g, u, p.beta, p.lb));
+}

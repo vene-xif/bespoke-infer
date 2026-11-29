@@ -1,0 +1,31 @@
+#version 460
+// Write the batch K / V rows of one full-attention slot into the f16 recent-token tail ring (lossless f16 values,
+// after qkvr: same rotation state as the quantized planes). Tail layout (f16 elements):
+//   [res][8 full slots][2 planes][tail_cap][8 kvh][128]
+// Tile 0 (the first 128 positions) is pinned: tail_idx() maps it to permanent slots, the rest cycle the ring.
+#include "kv.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t k, v, tail, tick;
+    uint tail_cap, tslot, tres;
+} p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= tick_n(p.tick)) return;
+    uint res = row_seq(p.tick, r), pos = row_pos(p.tick, r);
+    uint idx = tail_idx(pos, p.tail_cap);
+    uint t = gl_LocalInvocationID.x;
+    uint64_t base = uint64_t(res) * p.tres + uint64_t(p.tslot) * (2u * p.tail_cap * 1024u) + uint64_t(idx) * 1024u + uint64_t(p.tail_cap) * 1024u;
+    // two loops, one per plane: a 2048-iteration loop with a derived plane flag miscompiled on radv/gfx1030
+    // (the second half of the iteration space never ran); never fold the plane into a single strided loop here.
+    for (uint e = t; e < 1024u; e += 256u) {
+        uint kvh = e >> 7, d = e & 127u;
+        float x = F32(p.k + (uint64_t(r) * 1024u + kvh * 128u + d) * 4u).v[0];
+        U16(p.tail + (base - p.tail_cap * 1024u + uint64_t(e)) * 2u).v[0] = uint16_t(f16_pack(x));
+    }
+    for (uint e = t; e < 1024u; e += 256u) {
+        uint kvh = e >> 7, d = e & 127u;
+        float x = F32(p.v + (uint64_t(r) * 1024u + kvh * 128u + d) * 4u).v[0];
+        U16(p.tail + (base + uint64_t(e)) * 2u).v[0] = uint16_t(f16_pack(x));
+    }
+}

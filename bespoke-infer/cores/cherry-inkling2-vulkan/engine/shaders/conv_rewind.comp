@@ -1,0 +1,36 @@
+#version 460
+// Conv state rewind after a partially accepted speculative verify batch (LOG L-006): restore the conv state of
+// every slot from the history captured by the verify pass (conv mode 2, hist). After keeping rows 0..keep-1, the
+// next row's taps t-3, t-2, t-1 are hist rows keep, keep+1, keep+2 (hist rows 0..2 are the pre-batch state,
+// rows 3+ the batch inputs; hist row keep holds pre tap keep-3 for keep <= 2, else batch row keep-3).
+// Guarded by GU32(spec)[3] != 0 (the host sets it on the submit that must rewind; keep = GU32(spec)[4]).
+// Layouts match conv.comp: state per (slot, res) is [seq][3][totC] (sstride = 3*totc), hist [seq][11][totC].
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t state, hist, spec;
+    uint totc;      // total conv channels of this convolution
+    uint seqs;      // sequences per slot (resident count)
+} p;
+void main() {
+    if (GU32(p.spec).v[3u] == 0u) return;
+    uint keep = GU32(p.spec).v[4u];
+    uint slot = gl_WorkGroupID.y;
+    // both buffers are [slot][seq][tap][ch]: conv.comp's past()/commit() index state as seq*sstride + tap*totc
+    // (sstride = 3 * totc) and hist as seq * 11 * totc + row * totc; the old tap-major mapping shuffled taps across
+    // residents and corrupted the state it restored
+    uint idx = gl_GlobalInvocationID.x;   // over 3 * seqs * totc
+    uint n = 3u * p.seqs * p.totc;
+    if (idx >= n) return;
+    uint seq = idx / (3u * p.totc);
+    // L-014: rewind only the attached sequence's resident slot. Another slot's conv_hist was captured by a
+    // different verify batch (or never written): restoring it from this batch's `keep` row rolls the other
+    // sequence's conv state back to a half-committed state from its own last spec'ed turn (serve spec-mt:
+    // the interleaved continuation's stream diverged from the plain baseline).
+    if (seq != GU32(p.spec).v[7u]) return;
+    uint rem = idx % (3u * p.totc);
+    uint tap = rem / p.totc;
+    uint ch = rem % p.totc;
+    float val = ldf(p.hist + uint64_t(slot) * uint64_t(p.seqs) * 11u * p.totc * 4u, (uint64_t(seq) * 11u + keep + tap) * p.totc + ch);
+    stf(p.state + uint64_t(slot) * uint64_t(p.seqs) * 3u * p.totc * 4u, idx, val);
+}

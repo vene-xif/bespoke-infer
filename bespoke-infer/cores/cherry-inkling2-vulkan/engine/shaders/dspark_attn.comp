@@ -1,0 +1,145 @@
+#version 460
+// DSpark block attention, stage A (LOG L-006): one workgroup per (key chunk c, kv head g), 256 threads, <=256 keys.
+// The 8 block rows share the context, so each key's K row is unpacked once and dotted with all query heads
+// (rows 0..7 x QH heads of g, QH=3 stock / 4 DFlash-2): pair p' = QH*r + j, head j = p' % QH.
+// Keys: [max(0,pos0-win), pos0) from the drafter's own q8_0 KV plane, [pos0, pos0+8) from the in-block
+// f32 K (all 8 rows see the whole block: non-causal). No relative bias; plain softmax * scale.
+// L-025: phase 3 keeps both key parities in one thread and adds the two partials last, so the FP32 path is
+// bit-identical to the old even/odd split through LDS. AV[] and ML[] are gone (ML goes straight to the partial
+// buffer). F16S stores the score matrix in half: 24 KiB LDS = 2 workgroups/CU, at the cost of a different
+// draft id stream (the target verify path is untouched, so the committed tokens stay bit-identical).
+// Partial output per (c, g): per pair p' 130 floats (max, sum, acc[128]) at part[((c*8+g)*(8*QH) + p')*130];
+// dspark_merge sums the chunks (re-weighting by (m, l)).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint F16S = 0u;
+layout(constant_id = 1) const uint QH = 3u;    // query heads per KV head: 3 stock, 4 DFlash-2
+const uint NP = 8u * QH;                       // pairs per KV head
+layout(push_constant, scalar) uniform P {
+    uint64_t q;      // [8][128*8*QH] f32 (normed, roped)
+    uint64_t k, v;   // KV planes: [slot][8][136] q8_0 (separate buffers)
+    uint64_t kblk, vblk; // f32 [8][1024] in-block KV
+    uint64_t part, spec;
+    uint swa;        // 1: sliding window of win+1 keys, 0: full
+    uint ring;       // 1: slot = pos % ring_cells
+    uint ring_cells; // 1056 stock / 2112 DFlash-2
+    float scale;
+    uint win;        // 1024 stock / 2048 DFlash-2 (block-anchored)
+} p;
+shared vec4 QS[NP][32];
+shared float S[F16S == 0u ? NP : 0u][256u];
+shared float16_t S16[F16S != 0u ? NP : 0u][256u];
+float score(uint pp, uint j) { return F16S != 0u ? float(S16[pp][j]) : S[pp][j]; }
+void put_score(uint pp, uint j, float v) {
+    if (F16S != 0u) S16[pp][j] = float16_t(v); else S[pp][j] = v;
+}
+void main() {
+    uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y;
+    uint pos0 = GU32(p.spec).v[2u];
+    uint lo = p.swa != 0u && pos0 > p.win ? pos0 - p.win : 0u;
+    uint k0 = lo + c * 256u;
+    uint k1 = min(pos0 + 8u, k0 + 256u);
+    if (k0 >= k1) return;
+    uint nk = k1 - k0;
+    uint t = gl_LocalInvocationID.x;
+    // load the 8 rows' QH heads of g into LDS: pair p' = QH*r + j, 32 vec4 each
+    for (uint u = t; u < NP * 32u; u += 256u) {
+        uint pp = u >> 5u, qi = u & 31u;
+        uint r = pp / QH, j = pp % QH;
+        QS[pp][qi] = V4(p.q + (uint64_t(r) * (128u * NP) + (QH * g + j) * 128u + qi * 4u) * 4u).v[0];
+    }
+    barrier();
+    // phase 1: scores for key k0 + t (K row loaded once, dotted with all query heads)
+    {
+        uint key = k0 + t;
+        float d[NP];
+        [[unroll]] for (uint i = 0u; i < NP; ++i) d[i] = 0.0;
+        if (key < k1) {
+            if (key < pos0) {
+                uint slot = p.ring != 0u ? key % p.ring_cells : key;
+                uint64_t kr = p.k + (uint64_t(slot) * 8u + g) * 136u;
+                [[unroll]] for (uint qi = 0u; qi < 32u; ++qi) {
+                    uint blk = qi >> 3u;
+                    uint lb = (qi & 7u) * 4u;
+                    float sc = unpackHalf2x16(uint(U16(kr + blk * 34u).v[0])).x;
+                    vec4 kv4 = vec4(float(I8(kr + 2u + blk * 34u + lb + 0u).v[0]), float(I8(kr + 2u + blk * 34u + lb + 1u).v[0]),
+                                    float(I8(kr + 2u + blk * 34u + lb + 2u).v[0]), float(I8(kr + 2u + blk * 34u + lb + 3u).v[0])) * sc;
+                    [[unroll]] for (uint pp = 0u; pp < NP; ++pp) d[pp] += dot(kv4, QS[pp][qi]);
+                }
+            } else {
+                uint br = key - pos0;
+                uint64_t kr = p.kblk + (uint64_t(br) * 1024u + g * 128u) * 4u;
+                [[unroll]] for (uint qi = 0u; qi < 32u; ++qi) {
+                    vec4 kv4 = V4(kr).v[qi];
+                    [[unroll]] for (uint pp = 0u; pp < NP; ++pp) d[pp] += dot(kv4, QS[pp][qi]);
+                }
+            }
+            [[unroll]] for (uint pp = 0u; pp < NP; ++pp) put_score(pp, t, d[pp] * p.scale);
+        } else {
+            [[unroll]] for (uint pp = 0u; pp < NP; ++pp) put_score(pp, t, -1e30);
+        }
+    }
+    barrier();
+    // phase 2: per-pair softmax in place; subgroups stride over the pairs (subgroup size is 64 on RDNA1!)
+    {
+        uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID.x, nl = gl_SubgroupSize;
+        uint nsg = 256u / nl; // subgroups per workgroup (8 at 32 lanes, 4 at 64)
+        for (uint pp = sg; pp < NP; pp += nsg) {
+            float mx = -1e30;
+            for (uint u = lane; u < 256u; u += nl) mx = max(mx, score(pp, u));
+            mx = subgroupMax(mx);
+            float es = 0.0;
+            for (uint u = lane; u < 256u; u += nl) {
+                float e = (u < nk) ? exp(score(pp, u) - mx) : 0.0;
+                put_score(pp, u, e);
+                es += e;
+            }
+            es = subgroupAdd(es);
+            if (lane == 0u) {
+                F32 dst = F32(p.part + (((uint64_t(c) * 8u + g) * NP + pp) * 130u) * 4u);
+                dst.v[0] = mx;
+                dst.v[1] = es;
+            }
+        }
+    }
+    barrier();
+    // phase 3: one thread per output dim owns both key parities; the two partials are added last, in the same
+    // association as the old even/odd split (even keys ascending, then odd keys ascending).
+    if (t < 128u) {
+        uint dd = t;
+        float ae[NP], ao[NP];
+        [[unroll]] for (uint pp = 0u; pp < NP; ++pp) { ae[pp] = 0.0; ao[pp] = 0.0; }
+        for (uint j = 0u; j < nk; j += 2u) {
+            uint key = k0 + j;
+            float v;
+            if (key < pos0) {
+                uint slot = p.ring != 0u ? key % p.ring_cells : key;
+                uint64_t vr = p.v + (uint64_t(slot) * 8u + g) * 136u;
+                float vs = unpackHalf2x16(uint(U16(vr + (dd >> 5u) * 34u).v[0])).x;
+                v = float(I8(vr + 2u + (dd >> 5u) * 34u + (dd & 31u)).v[0]) * vs;
+            } else {
+                uint br = key - pos0;
+                v = F32(p.vblk + (uint64_t(br) * 1024u + g * 128u + dd) * 4u).v[0];
+            }
+            [[unroll]] for (uint pp = 0u; pp < NP; ++pp) ae[pp] += score(pp, j) * v;
+        }
+        for (uint j = 1u; j < nk; j += 2u) {
+            uint key = k0 + j;
+            float v;
+            if (key < pos0) {
+                uint slot = p.ring != 0u ? key % p.ring_cells : key;
+                uint64_t vr = p.v + (uint64_t(slot) * 8u + g) * 136u;
+                float vs = unpackHalf2x16(uint(U16(vr + (dd >> 5u) * 34u).v[0])).x;
+                v = float(I8(vr + 2u + (dd >> 5u) * 34u + (dd & 31u)).v[0]) * vs;
+            } else {
+                uint br = key - pos0;
+                v = F32(p.vblk + (uint64_t(br) * 1024u + g * 128u + dd) * 4u).v[0];
+            }
+            [[unroll]] for (uint pp = 0u; pp < NP; ++pp) ao[pp] += score(pp, j) * v;
+        }
+        F32 dst = F32(p.part + ((uint64_t(c) * 8u + g) * NP * 130u) * 4u);
+        [[unroll]] for (uint pp = 0u; pp < NP; ++pp) dst.v[130u * pp + 2u + dd] = ae[pp] + ao[pp];
+    }
+}

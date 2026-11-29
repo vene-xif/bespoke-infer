@@ -1,0 +1,113 @@
+#version 460
+// bf16 (exact bf16, no scales), f16 (exact IEEE half, no scales - the KVarN in-flight batch cells), q8_0 as
+// ggml's quantize_row_q8_0 (d = amax/127, q = roundf(x/d)); q6_0 / q5_0 / q4_0 use llama.cpp's full signed-max
+// codebook (d = signed_max / -32 / -16 / -8, q in [-32,31] / [-16,15] / [-8,7], u = q + 32 / 16 / 8), q4_1
+// (u in [0,15] from the block min/max) and iq4_nl (nearest codebook entry of x/d, d = amax/127). Scales are
+// stored as f16; the quantization uses the f32 d.
+#include "kv.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P { uint64_t k, v, bkv, tick; uint nmax; } p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= tick_n(p.tick)) return;
+    uint t = gl_LocalInvocationID.x;
+    uint kv = t >> 5, kvh = (t >> 2) & 7u, blk = t & 3u;
+    F32 src = F32((kv == 0u ? p.k : p.v) + (uint64_t(r) * 1024u + kvh * 128u + blk * 32u) * 4u);
+    uint fmt = kv == 0u ? KVB : VVB;
+    uint64_t plane = batch_plane(p.bkv, p.nmax, kv);
+    uint64_t data = bat_data(plane, p.nmax, kv, kvh, r);
+    if (fmt == 0u || fmt == 7u) {
+        // bf16 / f16: pack the 32 dims as 16 half pairs, no scales. fmt 7 must be bit-identical to the
+        // f16 tail cell for the same row (spec=2 verify vs plain decode, 0.00e0 drift).
+        U32 dst = U32(data + blk * 64u);
+        for (uint wd = 0u; wd < 16u; ++wd) {
+            uint lo, hi;
+            if (fmt == 0u) {
+                lo = bf16_pack(src.v[wd * 2u]); hi = bf16_pack(src.v[wd * 2u + 1u]);
+            } else {
+                lo = f16_pack(src.v[wd * 2u]); hi = f16_pack(src.v[wd * 2u + 1u]);
+            }
+            dst.v[wd] = lo | (hi << 16);
+        }
+        return;
+    }
+    float amax = 0.0, amin = 0.0, maxv = 0.0;
+    if (fmt == 5u) {
+        amax = src.v[0]; amin = src.v[0];
+        for (uint i = 1u; i < 32u; ++i) { amax = max(amax, src.v[i]); amin = min(amin, src.v[i]); }
+    } else {
+        for (uint i = 0u; i < 32u; ++i) {
+            float a = abs(src.v[i]);
+            if (a > amax) { amax = a; maxv = src.v[i]; }   // signed element of largest magnitude (llama.cpp)
+        }
+    }
+    // quantize with the f32 d, store and dequantize with its f16 value; the signed max uses the full codebook
+    float d = fmt == 5u ? (amax - amin) / 15.0
+            : fmt == 2u ? maxv / -32.0
+            : fmt == 3u ? maxv / -16.0
+            : fmt == 4u ? maxv / -8.0
+            : amax / 127.0;                                  // q8_0 (1), iq4_nl (6)
+    float id = d != 0.0 ? 1.0 / d : 0.0;
+    if (fmt == 1u) {
+        U32 dst = U32(data + blk * 32u);
+        for (uint wd = 0u; wd < 8u; ++wd) {
+            uint packed = 0u;
+            for (uint b = 0u; b < 4u; ++b) {
+                float x = src.v[wd * 4u + b] * id;
+                int q = int(sign(x) * floor(abs(x) + 0.5));
+                packed |= (uint(q) & 255u) << (8u * b);
+            }
+            dst.v[wd] = packed;
+        }
+    } else {
+        uint hiw = 0u;
+        for (uint g = 0u; g < 4u; ++g) {
+            uint lo = 0u;
+            uint h16 = 0u, h8 = 0u;
+            for (uint e = 0u; e < 8u; ++e) {
+                float x = src.v[g * 8u + e];
+                uint u;
+                if (fmt == 2u) {
+                    int q = clamp(int(sign(x * id) * floor(abs(x * id) + 0.5)), -32, 31);
+                    u = uint(q + 32);
+                    h16 |= (u >> 4) << (2u * e);
+                } else if (fmt == 3u) {
+                    int q = clamp(int(sign(x * id) * floor(abs(x * id) + 0.5)), -16, 15);
+                    u = uint(q + 16);
+                    h8 |= (u >> 4) << e;
+                } else if (fmt == 4u) {
+                    int q = clamp(int(sign(x * id) * floor(abs(x * id) + 0.5)), -8, 7);
+                    u = uint(q + 8);
+                } else if (fmt == 5u) {
+                    int q = clamp(int(sign((x - amin) * id) * floor(abs((x - amin) * id) + 0.5)), 0, 15);
+                    u = uint(q);
+                } else {
+                    float y = x * id;
+                    // nearest of the 16 sorted IQ4NL entries: count the midpoints at or below y (ties round up)
+                    uint idx = 0u;
+                    for (uint j = 1u; j < 16u; ++j) {
+                        float mid = 0.5 * (IQ4NL[int(j)] + IQ4NL[int(j) - 1]);
+                        idx += y >= mid ? 1u : 0u;
+                    }
+                    u = idx;
+                }
+                lo |= (u & 15u) << (4u * e);
+            }
+            uint l = blk * 4u + g;
+            U32(data + l * 4u).v[0] = lo;
+            if (fmt == 2u) {
+                U16(data + 64u + l * 2u).v[0] = uint16_t(h16);
+            } else if (fmt == 3u) {
+                hiw |= h8 << (8u * g);
+            }
+        }
+        if (fmt == 3u) {
+            U32(data + 64u + blk * 4u).v[0] = hiw;
+        }
+    }
+    // scales: one f16 per 32 dims (q4_1: the mins follow at offset 8 B)
+    U16(bat_scale(plane, p.nmax, kv, kvh, r) + blk * 2u).v[0] = uint16_t(packHalf2x16(vec2(d, 0.0)) & 0xFFFFu);
+    if (fmt == 5u) {
+        U16(bat_scale(plane, p.nmax, kv, kvh, r) + 8u + blk * 2u).v[0] = uint16_t(packHalf2x16(vec2(amin, 0.0)) & 0xFFFFu);
+    }
+}

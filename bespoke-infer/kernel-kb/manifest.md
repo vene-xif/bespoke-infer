@@ -99,3 +99,52 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 
 - `kernel-kb/records/2026-11-26_mmv7-batched-decode-cherry_attempt01.md` (new, adopted)
 - `kernel-kb/index.md` (+1 line)
+
+## 2026-11-27 L-019b mmv7 MOE grid sweep (cherry, gfx1030)
+
+- `records/2026-11-27_mmv7-moe-waves-grid_attempt01.md` (new, adopted: waves=4 kept)
+- `index.md` (+1 line)
+- `deadends.md` (+1 line: in-process arm sweeps need AUX_NO_REPLAY=1)
+
+## 2026-11-27 L-020a KVarN prefill key-split + fast paths (cherry, gfx1030)
+
+- `records/2026-11-27_attn-pf-kvarn-prefill-key-split_attempt01.md` (new, adopted: grid.z key split + tile-axis LDS staging; 131k --chunk 512 prefill survives)
+- `index.md` (+1 line)
+- `deadends.md` (+1 line: unsplit KVarN attn_pf over the full key range wedges the ring)
+
+### 2026-11-28 - L-020a follow-through: speculation+KVarN refused (drift fenced)
+- `records/2026-11-28_spec-kvarn-verify-drift_attempt01.md` (new, open: full bisection evidence chain for the verify-vs-plain drift; next probes listed)
+- `index.md` (+1 line), `deadends.md` (+1 line: speculation on KVarN pools stays refused)
+
+## 2026-11-28 L-020a2 KVarN split bitplanes + attn3 axis hoist (cherry, gfx1030)
+
+- `records/2026-11-28_kvarn-split-bitplanes-axis-hoist_attempt01.md` (new, adopted: N==5/6 two-plane code layout + Q*Ak/Q*Bk/Cv hoists; 131k decode -2.3..-5.2 % on every KVarN arm, KL/SNR bit-identical)
+- `index.md` (+1 line), `deadends.md` (+1 line: fold per-tile subgroup partials only over the waves that stage the tile)
+
+### 2026-11-28 - L-020a4b: speculation unrefused on KVarN pools (seal-tile-capped verify rounds)
+- `records/2026-11-28_spec-kvarn-verify-drift_attempt01.md` (appended RESOLVED section: mechanism, direct observation, discriminator table, two falsified models, cost, gate table; status line + title updated)
+- `index.md` (that record's line: open -> resolved, resolution summary)
+- `deadends.md` (+2 lines: the `kv_tail` ghost-ring separation design ruled out by ring-window arithmetic; the L-020a3 "sealable tile" cap formulation)
+- code trail (not KB files): `cores/cherry-inkling2-vulkan/engine/src/engine.rs` (`Engine::spec_rows_cap` + `seal_grid`, `run_cb` refuses a straddling spec=2 batch, `spec_attach`'s KVarN `ensure!` and `kvarn_pool()` deleted), `cores/cherry-inkling2-vulkan/src/serve.rs` + `src/main.rs` (round width uses the cap), `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-020a4b entry)
+
+### 2026-11-28 - L-020a5: packed-FP16 LDS staging in gemm2 / attn_pf (rejected) + KVarN seal_lag default 256
+- `records/2026-11-28_gemm2-attn-pf_fp16-lds-staging_attempt01.md` (new, rejected: ISA gate - zero packed FP16 instructions from the GLSL pattern)
+- `index.md` (+1 line), `deadends.md` (+1 line: GLSL f16-vector tiles do not reach v_dot2_f32_f16 on ACO)
+- code trail (not KB files): `cores/cherry-inkling2-vulkan/engine/shaders/gemm2.comp` + `attn_pf.comp` (FP16 specialization constants + f16 mirror tiles, default off), `engine/src/gpu.rs` (shaderFloat16 query + enable), `engine/src/engine.rs` (`gemm2_f16`/`attn_pf_f16` toggles, spec sites, KVarN `seal_lag` default 256), `engine/src/vision.rs` + `engine/src/selftest.rs` (spec arrays), `engine/LOG.md` (L-020a5 entry)
+
+### 2026-11-28 - L-021c: QSA pos >= 2052 NaN / -3.402e38 hotfix (cherry, gfx1030)
+- `records/2026-11-28_qsa-depth-tail-exp-nan-fix_attempt01.md` (new, adopted: tail-quad lane guards, invalid-key V staging, exp score gate; two selftest regressions)
+- `index.md` (+1 line), `deadends.md` (+1 line: exact-zero |dlogit| cannot be reached by guard-only fixes because threshold-bin ties are atomic-order)
+- code trail (not KB files): `cores/cherry-inkling2-vulkan/engine/shaders/qsa_sel.comp`, `attn_qsa.comp`, `engine/src/selftest.rs`, `engine/LOG.md` (L-021c entry)
+
+### 2026-11-28 - L-024c: exact D-UNION QSA gather (rejected on speed)
+- `records/2026-11-28_l024c-dunion_attempt01.md` (new, rejected: correct/GPUVM-safe seven-format parity; serial metadata makes the union chain 3.63x slower)
+- `index.md` (+1 line), `deadends.md` (+1 line: serial full-capacity union bitmap scan)
+- code trail (not KB files): `cores/cherry-inkling2-vulkan/engine/shaders/qsa_union.comp`, `attn_qsa_u.comp`, `attn_qsa.comp`, `attn_qsa_merge.comp`, `engine/src/engine.rs`, `engine/src/dspark.rs`, `engine/src/selftest.rs`, `engine/SPEC.md`, `engine/LOG.md` (L-024c entry; default-off toggle, no deploy)
+
+### 2026-11-28 - L-025: unified decode polish (one adopted kernel, three rejected cells)
+- `records/2026-11-28_l025-mmv6-wgs-clamp_attempt01.md` (new, rejected: q win eaten by attn_gate/o regression)
+- `records/2026-11-28_l025-moe-pair-order_attempt01.md` (new, rejected: bit-exact but slower at 8/32 pairs)
+- `records/2026-11-28_l025-dspark-attn-lds_attempt01.md` (new, adopted AV removal / rejected F16S: LDS 49 -> 36 KiB bit-exact, 24 KiB f16 cell neutral)
+- `index.md` (+3 lines), `deadends.md` (+3 lines: WGS floor, pair order, f16 score matrix)
+- code trail (not KB files): `cores/cherry-inkling2-vulkan/engine/shaders/dspark_attn.comp`, `mmv6.comp`, new `moe_pair_order.comp`, `engine/src/{engine,gpu,kv,tune,dspark,selftest}.rs`, `src/serve.rs`, `engine/LOG.md` (L-025 entry); deployed via `deploy/install.sh`

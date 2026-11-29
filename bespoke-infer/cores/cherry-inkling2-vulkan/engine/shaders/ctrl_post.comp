@@ -1,0 +1,42 @@
+#version 460
+// Fused loop-control post stage (engine LOG L-004): one kernel does the ctrl_gain and ctrl_forget projections
+// ([64 -> D] F32 mat-vecs on the shared 64-float cgate vector) and the gate application
+// out[r] = (cur - tanh(forget) * cur) + tanh(gain) * msg, replacing ctrl_gain + ctrl_forget (2 mmv dispatches),
+// their barrier, and the single-workgroup ctrl mode-1 pass (which read cgain / cforget back from VRAM and applied
+// the 2,304 tanh pairs on one workgroup). 128 threads = 2 waves: a workgroup covers 64 output rows with 2 lanes
+// per row (lane ib dots W[row][ib*32 .. +32] against cgate staged in shared memory), the pair sums by one shuffle,
+// lane ib = 0 applies the gate. The following input RMS-norm (norm.is_some()) stays a separate rmsnorm dispatch.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t w_gain, w_forget, cgate, cur, msg, out_, tick;
+    uint D, ldc, ldm;
+} p;
+shared vec4 XS[16];   // the 64 floats of cgate[r]
+void main() {
+    uint r = gl_WorkGroupID.y;
+    if (r >= tick_n(p.tick)) return;
+    uint t = gl_LocalInvocationID.x;
+    if (t < 16u) XS[t] = V4(p.cgate + uint64_t(r) * 64u * 4u).v[t];
+    barrier();
+    uint row = gl_WorkGroupID.x * 64u + (t >> 1), ib = t & 1u;
+    float ga = 0.0, fo = 0.0;
+    if (row < p.D) {
+        V4 wg = V4(p.w_gain + (uint64_t(row) * 64u + ib * 32u) * 4u);
+        V4 wf = V4(p.w_forget + (uint64_t(row) * 64u + ib * 32u) * 4u);
+        uint xo = ib * 8u;
+        for (uint i = 0u; i < 8u; ++i) {
+            vec4 xv = XS[xo + i];
+            ga += dot(wg.v[i], xv);
+            fo += dot(wf.v[i], xv);
+        }
+    }
+    ga += subgroupShuffleXor(ga, 1u);
+    fo += subgroupShuffleXor(fo, 1u);
+    if (ib == 0u && row < p.D) {
+        float x = F32(p.cur + uint64_t(r) * p.ldc * 4u).v[row];
+        float m = F32(p.msg + uint64_t(r) * p.ldm * 4u).v[row];
+        float y = (x - tanh_s(fo) * x) + tanh_s(ga) * m;
+        F32(p.out_ + uint64_t(r) * p.ldc * 4u).v[row] = y;
+    }
+}

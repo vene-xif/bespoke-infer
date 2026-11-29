@@ -1,0 +1,135 @@
+#version 460
+// QSA indexer block scores (plan L-017), decode batch (rows <= 8), per full-attention slot visit:
+//   score[row][b] = invsqrt(128) * sum_h w_head[h] * relu(q[row][h] . kc[res,layer][b])  (b < nblk_g)
+// with nblk_g = min((pos+1)>>2, nblk): sink blocks (b < sink) and the last `local` blocks get the fixed
+// 1e6 (always kept; Strata semantics - the top-K selection then includes them); blocks at or past the
+// causal frontier are never scanned (ascending b, early return).
+// L-017b roofline rewrite: one wavefront scores FOUR blocks per iteration. The wave splits into 4
+// block-groups of 16 lanes; lane (bg, w) owns dims 8w..8w+7 of group bg's block: the dot loads that
+// 16 B slice as ONE vec4 (16 lanes x 16 B = a full 256 B block row; four adjacent block rows = 1 KiB
+// per wavefront, fully coalesced) and reduces with 3 xor-shuffles per head (12 shuffles per
+// wavefront-iteration for 4 blocks, vs L-017's 4 x 5 = 20 + scalar dword loads per SINGLE block).
+// Q is RAW (qsa_q skips the RMS - relu(c*x) = c*relu(x) folds it into w_head) and is staged into
+// registers once (8 dims x 4 heads, fixed lane slice): zero LDS traffic inside the block loop.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t qi;     // [8][512] f32 (this visit)
+    uint64_t kc;     // [res][layer][nblk][128] f16
+    uint64_t w;
+    uint64_t score;  // [8][nblk] f32 (this visit)
+    uint64_t tick;
+    uint nblk;
+    uint sink;
+    uint local;
+    uint ncap;
+} p;
+layout(constant_id = 0) const uint QLAYER = 0u;
+
+const uint LSTRIDE = 2950160u;
+const uint QN_OFF = 2949120u;   // q_norm_w f32[128]
+const uint WH_OFF = 2950144u;   // w_head f32[4] (post-softplus)
+const float INV_SQRT128 = 0.08838834764831845f;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer QU4 { uvec4 v[]; };   // 16 B f16x8 slice loads (U4 lives in kv.glsl, not included here)
+
+shared float Q[512];
+shared float SQR[16];   // [subgroup][head] partial squared sums
+
+void main() {
+    const uint r = gl_WorkGroupID.y;
+    if (r >= min(tick_n(p.tick), p.ncap)) return;
+    const uint t = gl_LocalInvocationID.x;
+    [[unroll]]
+    for (uint e = t; e < 512u; e += 256u) Q[e] = F32(p.qi + uint64_t(r) * (512u * 4ul)).v[e];
+    if (t < 4u) SQR[t] = 0.0;
+    barrier();
+    // L-017 roofline: qi is RAW (qsa_q skipped the RMS to stay a pure GEMV) - derive the
+    // per-(row,head) RMS scale here and fold it into w_head: relu(c*x) = c*relu(x) for c > 0.
+    float wh0 = F32(p.w + uint64_t(QLAYER) * LSTRIDE + WH_OFF).v[0];
+    float wh1 = F32(p.w + uint64_t(QLAYER) * LSTRIDE + WH_OFF + 4ul).v[0];
+    float wh2 = F32(p.w + uint64_t(QLAYER) * LSTRIDE + WH_OFF + 8ul).v[0];
+    float wh3 = F32(p.w + uint64_t(QLAYER) * LSTRIDE + WH_OFF + 12ul).v[0];
+    {
+        // the stride-256 loop already visits every dim once (e in {t, t + 256}) - one term per e
+        // (L-017's pair form also read Q[e + 256] past the 512-entry array: LDS garbage, NaN wh)
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (uint e = t; e < 512u; e += 256u) {
+            const float v = Q[e];
+            if (e < 128u) s0 += v * v; else if (e < 256u) s1 += v * v; else if (e < 384u) s2 += v * v; else s3 += v * v;
+        }
+        const uint lane = t & 63u;
+        s0 = subgroupAdd(s0); s1 = subgroupAdd(s1); s2 = subgroupAdd(s2); s3 = subgroupAdd(s3);
+        if (lane == 0u) {
+            // the four subgroups write their slots; summed below (no float shared atomics on this GLSL)
+            // NOTE the parens: '*' binds tighter than '>>' in GLSL - without them every wave writes 0..3
+            SQR[(t >> 6u) * 4u] = s0;
+            SQR[(t >> 6u) * 4u + 1u] = s1;
+            SQR[(t >> 6u) * 4u + 2u] = s2;
+            SQR[(t >> 6u) * 4u + 3u] = s3;
+        }
+        barrier();
+        wh0 *= inversesqrt((SQR[0] + SQR[4] + SQR[8] + SQR[12]) * (1.0f / 128.0f) + 1e-6f);
+        wh1 *= inversesqrt((SQR[1] + SQR[5] + SQR[9] + SQR[13]) * (1.0f / 128.0f) + 1e-6f);
+        wh2 *= inversesqrt((SQR[2] + SQR[6] + SQR[10] + SQR[14]) * (1.0f / 128.0f) + 1e-6f);
+        wh3 *= inversesqrt((SQR[3] + SQR[7] + SQR[11] + SQR[15]) * (1.0f / 128.0f) + 1e-6f);
+    }
+    // this lane's fixed Q slice (dims 8w..8w+7 of every head) into registers, with trained q_norm_w gain
+    const uint w16 = t & 15u;
+    float q0[8], q1[8], q2[8], q3[8];
+    [[unroll]]
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint d = w16 * 8u + j;
+        const float gn = F32(p.w + uint64_t(QLAYER) * LSTRIDE + QN_OFF + uint64_t(d) * 4ul).v[0];
+        q0[j] = Q[d] * gn;
+        q1[j] = Q[128u + d] * gn;
+        q2[j] = Q[256u + d] * gn;
+        q3[j] = Q[384u + d] * gn;
+    }
+    const uint pos = row_pos(p.tick, r);
+    const uint res = row_seq(p.tick, r);
+    // clamped to the cache/score capacity (p.nblk): blocks past it are unscorable; attn_qsa never reads
+    // them (they are absent from sel) - only reachable at bench depths past the cache
+    const uint nblk_g = min((pos + 1u) >> 2, p.nblk);
+    const uint bg = (t >> 4) & 3u, lane16 = t & 15u;
+    const uint64_t kcb = p.kc + uint64_t(res * 8u + QLAYER) * uint64_t(p.nblk) * 256ul;
+    // wave (t>>6) covers blocks base + 4i + bg, i < 16: 64 blocks per workgroup, 1 KiB per iteration
+    const uint base = gl_WorkGroupID.x * 256u + (t >> 6u) * 64u;
+    for (uint i = 0u; i < 16u; ++i) {
+        const uint b0 = base + 4u * i;
+        if (b0 >= nblk_g) return;   // ascending in b: everything past the frontier is unwritten
+        const uint b = b0 + bg;
+        const bool act = b < nblk_g;
+        float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+        if (act) {
+            uvec4 k = QU4(kcb + uint64_t(b) * 256ul + uint64_t(lane16) * 16ul).v[0];
+            [[unroll]]
+            for (uint j = 0u; j < 4u; ++j) {
+                const vec2 kv = unpackHalf2x16(k[j]);
+                d0 += q0[2u * j] * kv.x + q0[2u * j + 1u] * kv.y;
+                d1 += q1[2u * j] * kv.x + q1[2u * j + 1u] * kv.y;
+                d2 += q2[2u * j] * kv.x + q2[2u * j + 1u] * kv.y;
+                d3 += q3[2u * j] * kv.x + q3[2u * j + 1u] * kv.y;
+            }
+        }
+        // in-group butterfly (the 16 lanes of block-group bg): 3 xor shuffles per head dot
+        [[unroll]]
+        for (uint sh = 1u; sh <= 8u; sh <<= 1u) {
+            d0 += subgroupShuffleXor(d0, sh);
+            d1 += subgroupShuffleXor(d1, sh);
+            d2 += subgroupShuffleXor(d2, sh);
+            d3 += subgroupShuffleXor(d3, sh);
+        }
+        if (act && lane16 == 0u) {
+            float sc;
+            if (b < p.sink || b + p.local >= nblk_g) {
+                sc = 1e6f;
+            } else {
+                sc = (wh0 * max(d0, 0.0f) + wh1 * max(d1, 0.0f) + wh2 * max(d2, 0.0f) + wh3 * max(d3, 0.0f)) * INV_SQRT128;
+            }
+            F32(p.score + (uint64_t(r) * uint64_t(p.nblk) + b) * 4ul).v[0] = sc;
+        }
+    }
+}

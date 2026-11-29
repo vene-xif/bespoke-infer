@@ -1,0 +1,82 @@
+# `cherry-inkling2-vulkan`
+
+Custom Rust + Vulkan compute inference core for **Inkling 2 Mini** (MoE `UD-IQ3_XXS`, vision + tool calling + thinking) targeting **CHERRY** (`AMD Radeon RX 6900 XT`, `gfx1030`, 16 GiB VRAM, Mesa RADV).
+
+> **Maintenance note:** Update the **Best Known Default Config** section below whenever the production default changes (alongside `bespoke-infer/configs/shell-cherry-inkling2.toml` and `/mnt/dura/inkling/shell-cherry-inkling2.toml`).
+
+## Best Known Default Config
+
+- **Target weights**: `/mnt/dura/models/inkling2/Inkling-2-Mini-UD-IQ3_XXS.mainline.gguf`
+- **QSA indexer**: `/mnt/dura/models/inkling2/qsa-indexer/inkling2-qsa-indexer-v3t.bin` (`--ram-kv` pins full-layer KV pool in host RAM, freeing ~3.6 GiB VRAM)
+- **KV recipe (`kvarn_hi`)**:
+  `full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16`
+- **Speculative drafter**: **DFlash-2 `IQ4_NL-dyn-lite`** (`/mnt/dura/models/inkling2/dflash2-Inkling-2-Mini-IQ4_NL-dyn-lite.gguf`, **346 MiB**, −156 MiB vs `Q8_0`: 5-layer block-diffusion drafter quantized to `IQ4_NL` with on-policy + VENE `v3+ultrachat` imatrix, keeping the 6 high-outlier tensors `fc.weight`, `selector.hidden.weight`, `blk.0.attn_{q,k,v}.weight`, and `blk.4.ffn_down.weight` in `Q8_0`; fixed 21.9 MiB SWA rings, no 131k ctx ceiling).
+- **Draft width & adaptive gate**: `--draft-max 7` + `CHERRY_ADAPTIVE_W=0.45` (100% lossless; prunes low-confidence tail tokens using DFlash-2's calibrated T=1 cumulative confidence + exact `m`-row target verify). `CHERRY_DFLASH2_TOPK` defaults to 32 (full candidate set).
+- **Measured throughput (RX 6900 XT, 10,240 `T=1.0` tokens across 16×256 + 12×512 prompts, 0 mismatches)**:
+  - Live default `T=1.0` (`top_k=32, top_p=0.95, min_p=0.05`): **101.8 mean / 99.9 geo-mean** on 12×512 (exact parity with `Q8_0`'s `101.4 mean / 100.2 geo-mean`, `6/12` wins, 95% CI `[-3.58, +4.79]`) and **103.8 mean / 101.9 geo-mean** on 16×256 (vs `Q8_0`'s `103.7 / 101.9`), **~12.85 GiB / 16.37 GiB VRAM**.
+  - Greedy `T=0.0` (16×256): **100.9 geo-mean / 102.6 mean / 100.4 median tok/s** (within 1.0% of `Q8_0`'s `102.1`).
+
+### Direct Core Command
+
+```bash
+CHERRY_KV="full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16" \
+CHERRY_ADAPTIVE_W="0.45" \
+CHERRY_RESERVE_MIB="384" \
+/mnt/dura/inkling/bin/cherry-inkling2-vulkan \
+  --model /mnt/dura/models/inkling2/Inkling-2-Mini-UD-IQ3_XXS.mainline.gguf \
+  --device 03:00.0 \
+  --qsa /mnt/dura/models/inkling2/qsa-indexer/inkling2-qsa-indexer-v3t.bin \
+  --ram-kv \
+  serve \
+  --addr 127.0.0.1:8098 \
+  --name inkling-2-mini \
+  --hf /mnt/dura/models/inkling2/hf \
+  --slots 2 \
+  --ctx 262144 \
+  --kv "$CHERRY_KV" \
+  --state-slots 32 \
+  --host-pages 4096 \
+  --draft /mnt/dura/models/inkling2/dflash2-Inkling-2-Mini-IQ4_NL-dyn-lite.gguf \
+  --draft-max 7
+```
+
+## Key Knobs
+
+| Knob | Default | Notes |
+|---|---|---|
+| `--ctx` | `262144` | **Single source of truth** for context length: automatically derives QSA cache size, `--ram-kv` page count, and drafter floor. `--qsa` enforces `ctx <= 262144` (omit `--qsa` for >256k experiments). |
+| `CHERRY_KV` / `--kv` | `kvarn_hi` | KVarN v2 mixed-precision full-layer KV + `f16` SWA rings (`0.00118` deep32k KL vs f16). |
+| `CHERRY_ADAPTIVE_W` | `0.45` | DFlash-2 adaptive `W ∈ [1..draft_max]`: `0`/`off`/`false` = fixed width, `1`/`true` = threshold `0.45`, `util` = placeholder per-width ms curve, `util:c0,c1,...,c7` = calibrated curve (expected tokens / step cost), any other float in `(0,1]` = explicit threshold. |
+| `CHERRY_DFLASH2_TOPK` | `32` | Number of DFlash-2 selector candidates walked per slot (clamped `1..=32`); confidences stay at fixed `out_q[224..230]` so adaptive W is independent of topk. |
+| `CHERRY_RESERVE_MIB` | `384` | VRAM pool-sizing headroom required when combining QSA + drafter + `--ram-kv`. |
+| `--draft` | `dflash2-...-IQ4_NL-dyn-lite.gguf` | 346 MiB Dynamic `IQ4_NL` + imatrix (default, parity with `Q8_0` at `T=1.0`, −156 MiB VRAM). Alternatives: `dflash2-...-Q8_0.gguf` (502 MiB) or legacy `dspark-Inkling-2-Mini-intuit-Q8_0.gguf` (`--draft-max 3`, `CHERRY_ADAPTIVE_W=0`, 131k ctx cap). Disable with `--no-draft` or `CHERRY_NO_SPEC=1`. |
+| `--slots` / `--state-slots` / `--host-pages` | `2` / `32` / `4096` | Concurrent active sequences and lazy host-RAM KV parking pool (~12.6 GiB max RAM). |
+
+## Build, Verify & Deploy
+
+```bash
+# Build release binary
+cargo build --release --manifest-path bespoke-infer/cores/cherry-inkling2-vulkan/Cargo.toml
+
+# Verification (stop inkling2-bespoke.service first so VRAM is free!)
+BIN=/mnt/off/bespoke/target/bespoke-inkling/release/cherry-inkling2-vulkan
+$BIN --device 03:00.0 selftest --filter dflash2
+CHERRY_KV="$KV" CHERRY_ADAPTIVE_W=0.45 CHERRY_RESERVE_MIB=384 \
+  $BIN --model /mnt/dura/models/inkling2/Inkling-2-Mini-UD-IQ3_XXS.mainline.gguf \
+  --device 03:00.0 --qsa /mnt/dura/models/inkling2/qsa-indexer/inkling2-qsa-indexer-v3t.bin --ram-kv \
+  spec-check --draft /mnt/dura/models/inkling2/dflash2-Inkling-2-Mini-Q8_0.gguf --draft-max 7 --prompt 300 --gen 128
+
+# Live deploy (bespoke-shell serves Web UI + OpenAI API on :8088, core on :8098)
+systemctl --user stop inkling2-bespoke.service
+cp -f /mnt/off/bespoke/target/bespoke-inkling/release/cherry-inkling2-vulkan /mnt/dura/inkling/bin/cherry-inkling2-vulkan
+cp -f bespoke-infer/configs/shell-cherry-inkling2.toml /mnt/dura/inkling/shell-cherry-inkling2.toml
+systemd-run --user --unit=inkling2-bespoke --description="Inkling 2 Mini bespoke-shell" --collect /home/vene/.local/bin/inkling2_bespoke fg
+curl -s http://127.0.0.1:8088/health
+```
+
+**Rollback:** Known-good fallback lives in `/mnt/dura/inkling/lkg-L013/` (git tag `lkg-L013`). Never overwrite it.
+
+## Future Ideas / Research Backlog
+
+- **Shifter Quantization (SQ4/SQ8, [arXiv:2611.33080](https://arxiv.org/abs/2611.33080)) for compute-bound dense GEMMs**: RX 6900 XT (`gfx1030`) has no FP16 matrix cores (and RADV ACO does not emit `v_dot2_f32_f16`), but it does have native `v_dot4_i32_i8` (`dotPacked4x8EXT`, 2× FP32 rate) and `v_dot8_i32_i4` (4× FP32 rate). Re-quantizing dense attention projections (`Q/K/V/O`), `lm_head`, and/or the vision encoder to `SQ4`/`SQ8` with integer dot-product GEMM shaders could speed up long-context prefill and image encoding without touching the bandwidth-bound MoE `IQ3_XXS` experts.
+

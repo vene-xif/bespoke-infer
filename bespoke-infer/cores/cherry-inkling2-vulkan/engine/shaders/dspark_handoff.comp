@@ -1,0 +1,151 @@
+#version 460
+// L-027 Card A: device-side draft -> verify handoff.
+//   MODE 0 (H0): anchor row = gain * rmsnorm(dequant(token_embd[ctl.anchor])) into d.cur[0].
+//   MODE 1 (H1): dequant the 1+w verify-row embeddings into mb.emb (raw; the pass norms them itself).
+//   MODE 2 (H2): greedy accept check against cands/dids, publishing the 16-word hand block.
+//   MODE 3 (H3): DFlash-2 block prep: H0 into d.cur[0], rows 1..7 = the constant mask embedding (p.emb_rows).
+// Q4_K dequant mirrors sdk/weights/gguf_dequant.rs's Q4_K | Q5_K arm exactly (q5=false), with
+// `precise` on every mul and mul+sub so ACO cannot contract (x*s)*q - mn into an FMA.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0u;
+layout(push_constant, scalar) uniform P {
+    uint64_t emb_tab;    // pinned host token_embd table (BDA)
+    uint64_t cur;        // d.cur (H0)
+    uint64_t gain;       // token_embd_norm.weight (H0)
+    uint64_t emb_rows;   // mb[m].emb (H1) / mask_embd f32[D] (H3)
+    uint64_t dids;       // d.dids_dev (H1/H2)
+    uint64_t ctl;        // d.ctl (H0/H1/H2/H3)
+    uint64_t hand;       // mb[m].hand (H2)
+    uint64_t cands;      // mb[m].cands ids plane (H2)
+    uint64_t tick;       // per-microbatch tick (H1/H2 row counts)
+    uint vocab_used;
+    uint row_bytes;      // TensorInfo::row_bytes() (Q4_K: D/256 * 144 = 1296)
+    uint dctx;
+    float eps;
+} p;
+
+shared float xs[2304];
+shared float s_inv;
+
+
+// glslang rejects a coherent buffer reference with a non-constant index in this dialect; taking the
+// address explicitly keeps the coherent (glc) load/store and the exact same device address.
+uint gu(uint64_t base, uint i) { return GU32(base + uint64_t(i) * 4u).v[0]; }
+void stu(uint64_t base, uint i, uint v) { GU32(base + uint64_t(i) * 4u).v[0] = v; }
+uint u8at(uint64_t a) { return uint(U8(a).v[0]); }
+
+// 6-bit scale / min of sub-block j (0..7) of a 256-value Q4_K superblock (gguf_dequant.rs sm()).
+void sm4(uint64_t blk, uint j, out uint s, out uint m) {
+    if (j < 4u) {
+        s = u8at(blk + 4u + j) & 63u;
+        m = u8at(blk + 8u + j) & 63u;
+    } else {
+        uint hi = u8at(blk + 8u + j);
+        s = (hi & 15u) | ((u8at(blk + j) >> 6) << 4);
+        m = (hi >> 4) | ((u8at(blk + 4u + j) >> 6) << 4);
+    }
+}
+
+// element i of a 256-value superblock at `blk` (256 values = 4 chunks of 64, 128 quant bytes)
+float q4k(uint64_t blk, uint i) {
+    uint n = i >> 6;          // 0..3
+    uint l = i & 63u;
+    uint j1 = n << 1, j2 = j1 + 1u;
+    uint s1, m1, s2, m2;
+    sm4(blk, j1, s1, m1);
+    sm4(blk, j2, s2, m2);
+    float d = f16_at(blk);
+    float dmin = f16_at(blk + 2u);
+    precise float d1 = d * float(s1);
+    precise float mn1 = dmin * float(m1);
+    precise float d2 = d * float(s2);
+    precise float mn2 = dmin * float(m2);
+    uint qq = u8at(blk + 16u + 32u * n + (l & 31u));
+    precise float sc = l < 32u ? d1 : d2;
+    precise float mn = l < 32u ? mn1 : mn2;
+    precise float qv = l < 32u ? float(qq & 15u) : float(qq >> 4u);
+    precise float prod = sc * qv;
+    return prod - mn;
+}
+
+// The host path: sum of squares ascending, / D, inv = 1/sqrt(s2+eps), then (x*inv)*gain[i].
+void h0(uint t) {
+    uint anchor = GU32(p.ctl).v[0];
+    if (anchor >= p.vocab_used) {
+        for (uint i = t; i < 2304u; i += 256u) xs[i] = 0.0;
+    } else {
+        uint64_t row = p.emb_tab + uint64_t(anchor) * uint64_t(p.row_bytes);
+        for (uint i = t; i < 2304u; i += 256u) xs[i] = q4k(row + uint64_t((i >> 8) * 144u), i & 255u);
+    }
+    barrier();
+    if (t == 0u) {
+        precise float s2 = 0.0;
+        for (uint i = 0u; i < 2304u; ++i) {
+            precise float sq = xs[i] * xs[i];
+            s2 = s2 + sq;
+        }
+        s2 = s2 / 2304.0;
+        // v_sqrt_f32 on RDNA2 is approximate (1 ULP for some inputs); one Newton correction
+        // makes the root match Rust f32::sqrt's correctly rounded result before the reciprocal.
+        precise float x = s2 + p.eps;
+        precise float r0 = sqrt(x);
+        precise float q = x / r0;
+        precise float r1 = 0.5 * (r0 + q);
+        precise float inv = 1.0 / r1;
+        s_inv = inv;
+    }
+    barrier();
+    float inv = s_inv;
+    for (uint i = t; i < 2304u; i += 256u) {
+        precise float a = xs[i] * inv;
+        F32(p.cur).v[i] = a * F32(p.gain).v[i];
+    }
+}
+
+void h1(uint t, uint r) {
+    if (r >= tick_n(p.tick)) return;
+    uint id = r == 0u ? gu(p.ctl, 0u) : gu(p.dids, (r - 1u) * 32u);
+    uint64_t dst = p.emb_rows + uint64_t(r) * 2304u * 4u;
+    if (id >= p.vocab_used) {
+        for (uint i = t; i < 2304u; i += 256u) F32(dst).v[i] = 0.0;
+    } else {
+        uint64_t row = p.emb_tab + uint64_t(id) * uint64_t(p.row_bytes);
+        for (uint i = t; i < 2304u; i += 256u) F32(dst).v[i] = q4k(row + uint64_t((i >> 8) * 144u), i & 255u);
+    }
+}
+
+// serve.rs greedy accept loop, verbatim: accept while cands[j][0] == draft_j, then cands[acc][0].
+void h2() {
+    uint rows = tick_n(p.tick);
+    if (rows < 1u || tick_nout(p.tick) != rows) return;
+    uint w = rows - 1u;
+    uint acc = 0u;
+    for (uint j = 0u; j < w; ++j) {
+        if (gu(p.cands, j * 32u) == gu(p.dids, j * 32u)) acc = j + 1u; else break;
+    }
+    uint final = gu(p.cands, acc * 32u);
+    stu(p.hand, 0u, gu(p.hand, 15u));
+    stu(p.hand, 1u, acc);
+    stu(p.hand, 2u, final);
+    stu(p.hand, 3u, rows);
+    stu(p.hand, 4u, (acc + 1u < rows) ? 1u : 0u);
+    stu(p.hand, 5u, (gu(p.ctl, 2) + acc + 1u >= p.dctx) ? 1u : 0u);
+    for (uint j = 0u; j < w; ++j) stu(p.hand, 8u + j, gu(p.dids, j * 32u));
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (MODE == 0u) h0(t);
+    else if (MODE == 1u) h1(t, gl_WorkGroupID.x);
+    else if (MODE == 3u) {
+        h0(t); // writes cur[0]; h0's own barriers cover the anchor reduction
+        for (uint r = 1u; r < 8u; ++r) {
+            for (uint i = t; i < 2304u; i += 256u) {
+                F32(p.cur + (uint64_t(r) * 2304u + i) * 4u).v[0] = F32(p.emb_rows + uint64_t(i) * 4u).v[0];
+            }
+        }
+    }
+    else if (t == 0u) h2();
+}

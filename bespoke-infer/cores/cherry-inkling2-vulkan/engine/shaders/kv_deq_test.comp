@@ -1,0 +1,25 @@
+#version 460
+// L-020a4 bit-exact gate: the SAME cell bytes through kv_row8 (16 per-8-dim calls) and kv_row32
+// (4 block-32 calls) into two output buffers. The selftest compares both buffers against each other
+// and against the CPU dequant_cell oracle bit-for-bit (to_bits), covering the block-32 scale/plane
+// hoist: the q4_1 min scale, the q6_0 split low-nibble / high-2-bit planes and the q5_0 high-bit bytes.
+// Workgroup per row (16 threads, thread l loads dims 8l..8l+7 via the row8 path and 32*(l>>2).. via
+// the row32 path).
+#include "kv.glsl"
+layout(local_size_x = 16) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t src, out8, out32;
+} p;
+layout(constant_id = 4) const uint FMT = 1u;   // 0..6 (constants 0..3 are kv.glsl's KQ..VVB)
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint l = gl_LocalInvocationID.x;
+    uint64_t cell = p.src + uint64_t(row) * kv_cell(FMT);
+    uint64_t sc = cell + kv_db(FMT);
+    float v[8];
+    kv_row8(FMT, cell, sc, l, v);
+    for (uint e = 0u; e < 8u; ++e) F32(p.out8 + (uint64_t(row) * 128u + l * 8u + e) * 4u).v[0] = v[e];
+    float w[32];
+    kv_row32(FMT, cell, sc, l >> 2u, w);
+    for (uint e = 0u; e < 32u; ++e) F32(p.out32 + (uint64_t(row) * 128u + (l >> 2u) * 32u + e) * 4u).v[0] = w[e];
+}

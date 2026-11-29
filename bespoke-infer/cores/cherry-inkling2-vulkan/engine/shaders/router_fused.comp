@@ -1,0 +1,123 @@
+#version 460
+// L-027 Card B: one dispatch = the tuned F32 router GEMV (mmv body, VR=0) + router.comp's top-k tail.
+// All workgroups write rlog, fence it, and atomically count in; the single closing workgroup scans rlog
+// and writes ids/rw. No invocation ever waits on another workgroup (no grid sync / no polling).
+// The Vulkan memory model is required for the release/acquire edge carried by rdone's atomic RMW:
+// #pragma must precede the include; GL_KHR_memory_scope_semantics must precede it too (GLSL ordering).
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+#include "dq.glsl"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint NB = 1u;   // the nb bucket mmv_l would have dispatched
+layout(push_constant, scalar) uniform P {
+    uint64_t w;       // ffn_gate_inp.weight
+    uint64_t x;       // b.xn (router input activations)
+    uint64_t rlog;    // b.rlog (mmv output and router input)
+    uint64_t bias;    // exp_probs_b.bias
+    uint64_t ids;     // b.ids (routing ids out)
+    uint64_t rw;      // b.rw (routing weights out)
+    uint64_t rdone;   // one u32 counter, zeroed at boot / poison-fill
+    uint64_t tick;    // per-microbatch tick
+    uint64_t tabs;    // dq.glsl codebooks (unused at FMT=0, kept for layout stability)
+    uint row_bytes;   // w row stride (t.row_bytes; F32 = kdim*4)
+    uint m_exp;       // 128 expert rows = mmv grid.x
+    uint kdim;        // 2304
+    uint top_k;       // 8
+    float wscale;
+    float eps;        // router.comp's 1e-20
+    float alpha;      // mmv's 1.0 (acc=0)
+    uint grid_x;      // expected workgroup count: the release is the last increment
+} p;
+
+shared uint s_won;
+shared float sel[128];
+shared uint top_id[16];
+shared float top_pr[16];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint n = tick_n(p.tick);
+    uint units = p.kdim >> 3;
+    uint nb = min(NB, n);
+
+    // ---- Phase 1: mmv.comp's F32 body, verbatim operation order -------------------------------
+    // mmv: for u0 step 64, lane u = u0+t; w[8] = V4(W[row] + u*32); x[b] = V4(x + b*ldx*4 + u*32);
+    // acc[b] += w0*a.x + w1*a.y + ... + w7*b.w; then wg_sum(acc[b]); alpha*acc (no ACC here).
+    float acc[NB];
+    for (uint b = 0u; b < NB; ++b) acc[b] = 0.0;
+    for (uint u0 = 0u; u0 < units; u0 += 64u) {
+        uint u = u0 + t;
+        bool act = u < units;
+        float w[8];
+        vec4 a = vec4(0.0), c = vec4(0.0);
+        if (act) {
+            V4 wv = V4(p.w + uint64_t(row) * uint64_t(p.row_bytes) + uint64_t(u) * 32u);
+            vec4 wa = wv.v[0], wb = wv.v[1];
+            w[0] = wa.x; w[1] = wa.y; w[2] = wa.z; w[3] = wa.w;
+            w[4] = wb.x; w[5] = wb.y; w[6] = wb.z; w[7] = wb.w;
+        }
+        for (uint b = 0u; b < NB; ++b) {
+            if (b < nb && act) {
+                V4 xv = V4(p.x + uint64_t(b) * uint64_t(p.kdim * 4u) + uint64_t(u) * 32u);
+                a = xv.v[0]; c = xv.v[1];
+                acc[b] += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * c.x + w[5] * c.y + w[6] * c.z + w[7] * c.w;
+            }
+        }
+    }
+    for (uint b = 0u; b < NB; ++b) {
+        float s = wg_sum(acc[b]);
+        if (t == 0u && b < nb) GF32(p.rlog).v[b * p.m_exp + row] = p.alpha * s;
+    }
+
+    // ---- Phase 2: count-then-exit relay. Uniform control flow at every barrier -----------------
+    // Invocation-scoped device fence orders this WG's rlog stores; the workgroup barrier makes them
+    // visible-within-agent to the elected leader; the Device/AcquireRelease RMW makes them available
+    // to the one leader that observes the final count. No loser ever waits.
+    memoryBarrier();
+    barrier();
+    if (subgroupElect() && gl_SubgroupID == 0u) {
+        uint done = atomicAdd(GU32(p.rdone).v[0], 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+        s_won = (done == p.grid_x - 1u) ? 1u : 0u;
+    }
+    barrier();
+
+    // ---- Phase 3: the closing workgroup executes router.comp's body, per batch row ------------
+    if (s_won == 1u) {
+        for (uint b = 0u; b < nb; ++b) {
+            // two 64-lane rounds cover the 128 experts (router.comp's 128 lanes; e = t + 64*round)
+            for (uint round = 0u; round < 2u; ++round) {
+                uint e = t + 64u * round;
+                float pv = sigmoid(GF32(p.rlog).v[b * p.m_exp + e]);
+                float sv = pv + F32(p.bias).v[e];
+                sel[e] = isnan(sv) ? -3.0e38 : sv;
+                barrier();
+            }
+            for (uint round = 0u; round < 2u; ++round) {
+                uint e = t + 64u * round;
+                float me = sel[e];
+                uint rk = 0u;
+                for (uint o = 0u; o < p.m_exp; ++o) {
+                    float so = sel[o];
+                    rk += (so > me || (so == me && o < e)) ? 1u : 0u;
+                }
+                if (rk < p.top_k) {
+                    top_id[rk] = e;
+                    top_pr[rk] = sigmoid(GF32(p.rlog).v[b * p.m_exp + e]);
+                }
+                barrier();
+            }
+            if (t < p.top_k) {
+                float s = 0.0;
+                for (uint i = 0u; i < p.top_k; ++i) s += top_pr[i];
+                float inv = 1.0 / (s + p.eps);
+                U32(p.ids).v[b * p.top_k + t] = top_id[t];
+                F32(p.rw).v[b * p.top_k + t] = top_pr[t] * inv * p.wscale;
+            }
+            barrier();
+        }
+        if (subgroupElect() && gl_SubgroupID == 0u)
+            atomicExchange(GU32(p.rdone).v[0], 0u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+    }
+}
