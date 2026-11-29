@@ -7,12 +7,21 @@ Conventions are the load-bearing ones from todspark_gguf.py / todsd_gguf.py:
 GGUF dims are fastest-first ([in, out] for linears), Q8_0 rows are out-rows with
 in-contiguous blocks, norms/base kernels are F32, everything is 64-byte aligned.
 
-usage: todflash2_gguf.py <model dir> <out.gguf> [--quant q8_0|iq4_nl|q4_k|q5_k|q6_k] [--check] [--tol T] [--verify-quant]
+usage: todflash2_gguf.py <model dir> <out.gguf> [--quant q8_0|iq4_nl|q4_k|q5_k|q6_k]
+                         [--imatrix dflash2.imatrix.npz] [--keep-fc-q8]
+                         [--check] [--tol T] [--verify-quant]
 
 --quant applies to the 2D transformer linears (fc, attn_*, ffn_*,
 selector.hidden). The selector codebooks (`selector.predecessor` /
 `selector.successor`) are always Q8_0 because dflash2_select.comp reads them
 directly with deq8; norms, conv bases and mask embeddings stay F32.
+
+--imatrix weights IQ4_NL / Q4_K / Q5_K with the ggml importance-matrix formulas
+(mean(x^2) per input channel from dflash2_imatrix.py, +1e-8): per-element weight
+`(I[j]+1e-8)*sqrt(sigma2 + x^2)` for IQ4_NL, and the same weight inside
+make_qkx3 plus `make_qp_quants` for the Q4_K/Q5_K 6-bit scales/mins.
+--keep-fc-q8 keeps `fc.weight` Q8_0 regardless of --quant (it is only 2304 rows
+but every context tap flows through it).
 
 The encoders mirror ggml's reference quantizers (ggml-quants.c
 `quantize_row_{q4_K,q5_K,q6_K}_ref` and `quantize_row_iq4_nl_impl` ntry=7) and
@@ -206,8 +215,13 @@ def _iq4_best(t):
     return np.clip(np.searchsorted(_IQ4NL_MID, t, side='right'), 0, 15)
 
 
-def quant_iq4_nl(w):
-    """block_iq4_nl (value j = low nibble, 16+j = high nibble), ggml quantize_row_iq4_nl_impl ntry=7."""
+def quant_iq4_nl(w, quant_weights=None):
+    """block_iq4_nl (value j = low nibble, 16+j = high nibble), ggml quantize_row_iq4_nl_impl ntry=7.
+
+    With an importance matrix, ggml replaces the per-element |x|^2 weighting by
+    `(imatrix[j] + 1e-8) * sqrt(2*sum(x^2)/32 + x[j]^2)` (ggml-quants.c
+    quantize_row_iq4_nl_impl: `qw[j]*sqrtf(sigma2 + xb[j]*xb[j])`).
+    """
     w = np.ascontiguousarray(w, dtype=np.float32)
     rows, cols = w.shape
     assert cols % 32 == 0, (rows, cols)
@@ -219,7 +233,18 @@ def quant_iq4_nl(w):
     mx = x[ar, idx]
     zero = amax < np.float32(1e-15)
     mxs = np.where(zero, np.float32(1), mx)
-    w2 = x * x
+    if quant_weights is None:
+        w2 = x * x
+    else:
+        qw = np.asarray(quant_weights, dtype=np.float32)
+        assert qw.shape == (cols,), (qw.shape, cols)
+        qrow = (qw + np.float32(1e-8)).reshape(cols // 32, 32)
+        qb = qrow[np.arange(x.shape[0]) % (cols // 32)]
+        sum_x2 = np.zeros(x.shape[0], np.float32)
+        for j in range(32):
+            sum_x2 = sum_x2 + x[:, j] * x[:, j]
+        sigma2 = np.float32(2) * sum_x2 / np.float32(32)
+        w2 = qb * np.sqrt(sigma2[:, None] + x * x)
     d = np.where(zero, np.float32(0), mxs / np.float32(127))
     id0 = np.where(zero, np.float32(0), np.float32(1) / d)
     l = _iq4_best(id0[:, None] * x)
@@ -302,7 +327,238 @@ def _k_requant(x, ls, lm, d, dmin, nmax):
     return L
 
 
-def quant_q4_k(w):
+def _make_qkx3(x, weights, nmax, rmin, rdelta, nstep):
+    """ggml make_qkx3_quants (use_mad=false), vectorized over groups.
+
+    x, weights: (G, n). The imatrix path (ggml quantize_row_q4_K_impl /
+    quantize_row_q5_K_impl) differs from the plain ref path: it uses this
+    function with weights `qw*sqrtf(sigma2 + x^2)`, nstep 36, rmin -0.9,
+    rdelta 0.05, for both Q4_K and Q5_K.
+    """
+    n = x.shape[1]
+    min_v = x[:, 0].copy()
+    max_v = x[:, 0].copy()
+    sum_w = np.zeros(x.shape[0], np.float32)
+    sum_x = np.zeros(x.shape[0], np.float32)
+    for i in range(n):
+        xi, wi = x[:, i], weights[:, i]
+        if i:
+            np.minimum(min_v, xi, out=min_v)
+            np.maximum(max_v, xi, out=max_v)
+        sum_w = sum_w + wi
+        sum_x = sum_x + wi * xi
+    min_v = np.minimum(min_v, np.float32(0))
+    eq = max_v <= min_v
+    denom0 = np.where(eq, np.float32(1), max_v - min_v)
+    iscale = np.float32(nmax) / denom0
+    scale = np.float32(1) / iscale
+    L = np.clip(_rint(iscale[:, None] * (x - min_v[:, None])), 0, nmax)
+    best = np.zeros(x.shape[0], np.float32)
+    for i in range(n):
+        diff = scale * L[:, i] + min_v - x[:, i]
+        best = best + weights[:, i] * (diff * diff)
+    for is_ in range(nstep + 1):
+        # ggml divides by the *current* (max - min): min moves on every take.
+        denom = np.where(max_v > min_v, max_v - min_v, np.float32(1))
+        isc = (np.float32(rmin) + np.float32(rdelta) * np.float32(is_) + np.float32(nmax)) / denom
+        la = np.empty_like(L)
+        sl = np.zeros(x.shape[0], np.float32)
+        sl2 = np.zeros(x.shape[0], np.float32)
+        sxl = np.zeros(x.shape[0], np.float32)
+        for i in range(n):
+            v = isc * (x[:, i] - min_v)
+            la[:, i] = np.where(v > 0, _rint(np.minimum(v, np.float32(nmax))), np.float32(0))
+            w = weights[:, i]
+            sl = sl + w * la[:, i]
+            sl2 = sl2 + w * la[:, i] * la[:, i]
+            sxl = sxl + w * la[:, i] * x[:, i]
+        D = sum_w * sl2 - sl * sl
+        pos = D > 0
+        Ds = np.where(pos, D, np.float32(1))
+        ts = (sum_w * sxl - sum_x * sl) / Ds
+        tm = (sl2 * sum_x - sl * sxl) / Ds
+        posm = tm > 0
+        has = sl2 > 0
+        ts = np.where(posm, np.where(has, sxl / np.where(has, sl2, np.float32(1)), np.float32(0)), ts)
+        tm = np.where(posm, np.float32(0), tm)
+        cur = np.zeros(x.shape[0], np.float32)
+        for i in range(n):
+            diff = ts * la[:, i] + tm - x[:, i]
+            cur = cur + weights[:, i] * (diff * diff)
+        take = pos & (cur < best)
+        if take.any():
+            L[take] = la[take]
+            best = np.where(take, cur, best)
+            scale = np.where(take, ts, scale)
+            min_v = np.where(take, tm, min_v)
+    if eq.any():
+        L[eq] = 0
+        scale[eq] = 0
+        min_v[eq] = np.minimum(min_v[eq], np.float32(0))
+    return scale, -min_v, L.astype(np.uint8)
+
+
+def _make_qp_quants(x, sw, nmax):
+    """ggml make_qp_quants, vectorized over blocks. x, sw: (nb, 8)."""
+    nb, n = x.shape
+    max_v = x.max(axis=1)
+    zero = max_v < np.float32(1e-15)
+    ms = np.where(zero, np.float32(1), max_v)
+    iscale = np.float32(nmax) / ms
+    L = _rint(iscale[:, None] * x)
+    scale = np.float32(1) / iscale
+    best = np.zeros(nb, np.float32)
+    for i in range(n):
+        diff = x[:, i] - scale * L[:, i]
+        best = best + sw[:, i] * diff * diff
+    for is_ in range(-4, 5):
+        if is_ == 0:
+            continue
+        isc = (np.float32(0.1) * np.float32(is_) + np.float32(nmax)) / ms
+        sc = np.float32(1) / isc
+        l = np.minimum(_rint(isc[:, None] * x), np.float32(nmax))
+        mse = np.zeros(nb, np.float32)
+        for i in range(n):
+            diff = x[:, i] - sc * l[:, i]
+            mse = mse + sw[:, i] * diff * diff
+        take = mse < best
+        best = np.where(take, mse, best)
+        iscale = np.where(take, isc, iscale)
+    L = np.minimum(_rint(iscale[:, None] * x), np.float32(nmax))
+    sumlx = np.zeros(nb, np.float32)
+    suml2 = np.zeros(nb, np.float32)
+    for i in range(n):
+        sumlx = sumlx + sw[:, i] * x[:, i] * L[:, i]
+        suml2 = suml2 + sw[:, i] * L[:, i] * L[:, i]
+    for _ in range(5):
+        changed = np.zeros(nb, dtype=bool)
+        for i in range(n):
+            w = sw[:, i]
+            xi, Li = x[:, i], L[:, i]
+            slx = sumlx - w * xi * Li
+            sl2 = suml2 - w * Li * Li
+            ok = (slx > 0) & (sl2 > 0)
+            new_l = np.minimum(_rint(xi * sl2 / np.where(ok, slx, np.float32(1))), np.float32(nmax))
+            take = ok & (new_l != Li)
+            if take.any():
+                slx2 = slx + w * xi * new_l
+                sl2b = sl2 + w * new_l * new_l
+                take &= slx2 * slx2 * suml2 > sumlx * sumlx * sl2b
+                if take.any():
+                    L[take, i] = new_l[take]
+                    sumlx = np.where(take, slx2, sumlx)
+                    suml2 = np.where(take, sl2b, suml2)
+                    changed |= take
+        if not changed.any():
+            break
+    scale = np.where(suml2 > 0, sumlx / np.where(suml2 > 0, suml2, np.float32(1)), np.float32(0))
+    scale = np.where(zero, np.float32(0), scale)
+    L = np.where(zero[:, None], np.float32(0), L)
+    return scale, L
+
+
+def _k_imatrix_parts(x, qw, nmax, rmin, rdelta, nstep):
+    """Q4_K/Q5_K imatrix front half (ggml quantize_row_q{4,5}_K_impl)."""
+    nb = x.shape[0]
+    sum_x2 = np.zeros(nb, np.float32)
+    for l in range(256):
+        sum_x2 = sum_x2 + x[:, l] * x[:, l]
+    sigma2 = np.float32(2) * sum_x2 / np.float32(256)
+    w = qw * np.sqrt(sigma2[:, None] + x * x)
+    sc, mn, L = _make_qkx3(x.reshape(-1, 32), w.reshape(-1, 32), nmax, rmin, rdelta, nstep)
+    sw = np.zeros((nb, 8), np.float32)
+    for g in range(8):
+        s = np.zeros(nb, np.float32)
+        for l in range(32):
+            s = s + w[:, g * 32 + l]
+        sw[:, g] = s
+    d, Ls = _make_qp_quants(sc.reshape(nb, 8), sw, 63)
+    dmin, Lm = _make_qp_quants(mn.reshape(nb, 8), sw, 63)
+    return Ls.astype(np.uint8), Lm.astype(np.uint8), d, dmin, L.reshape(nb, 256)
+
+
+def _k_requant_imatrix(x, L, ls, lm, d, dmin, nmax):
+    """Re-quantize with the stored f16 d/dmin; groups with d==0 keep the qkx3 L."""
+    L = np.array(L, dtype=np.uint8, copy=True)
+    d16 = np.float16(d).astype(np.float32)
+    dm16 = np.float16(dmin).astype(np.float32)
+    for g in range(8):
+        ds = d16 * ls[:, g].astype(np.float32)
+        dm = dm16 * lm[:, g].astype(np.float32)
+        nz = ds != 0
+        if nz.any():
+            q = _rint((x[nz, g * 32:(g + 1) * 32] + dm[nz, None]) / ds[nz, None])
+            L[nz, g * 32:(g + 1) * 32] = np.clip(q, 0, nmax).astype(np.uint8)
+    return L
+
+
+def _quant_q4_k_imatrix(w, quant_weights):
+    w = np.ascontiguousarray(w, dtype=np.float32)
+    rows, cols = w.shape
+    assert cols % 256 == 0, (rows, cols)
+    qw = np.asarray(quant_weights, dtype=np.float32)
+    assert qw.shape == (cols,), (qw.shape, cols)
+    qw = qw + np.float32(1e-8)
+    nb = rows * cols // 256
+    x = w.reshape(nb, 256)
+    out = np.empty((nb, 144), dtype=np.uint8)
+    for a, b in _chunks(nb):
+        xc = x[a:b]
+        n = b - a
+        qrow = qw.reshape(cols // 256, 256)
+        qcw = qrow[(np.arange(a, b) % (cols // 256))]
+        ls, lm, d, dmin, L = _k_imatrix_parts(xc, qcw, 15, -0.9, 0.05, 36)
+        L = _k_requant_imatrix(xc, L, ls, lm, d, dmin, 15)
+        qs = np.empty((n, 128), dtype=np.uint8)
+        for k in range(4):
+            qs[:, 32 * k:32 * k + 32] = L[:, 64 * k:64 * k + 32] | (L[:, 64 * k + 32:64 * k + 64] << 4)
+        out[a:b, 0:2] = _f16_pairs(d)
+        out[a:b, 2:4] = _f16_pairs(dmin)
+        out[a:b, 4:16] = _pack_scales(ls, lm)
+        out[a:b, 16:144] = qs
+    return out.tobytes()
+
+
+def _quant_q5_k_imatrix(w, quant_weights):
+    w = np.ascontiguousarray(w, dtype=np.float32)
+    rows, cols = w.shape
+    assert cols % 256 == 0, (rows, cols)
+    qw = np.asarray(quant_weights, dtype=np.float32)
+    assert qw.shape == (cols,), (qw.shape, cols)
+    qw = qw + np.float32(1e-8)
+    nb = rows * cols // 256
+    x = w.reshape(nb, 256)
+    out = np.empty((nb, 176), dtype=np.uint8)
+    for a, b in _chunks(nb):
+        xc = x[a:b]
+        n = b - a
+        qrow = qw.reshape(cols // 256, 256)
+        qcw = qrow[(np.arange(a, b) % (cols // 256))]
+        ls, lm, d, dmin, L = _k_imatrix_parts(xc, qcw, 31, -0.9, 0.05, 36)
+        ls = np.minimum(ls, 63)
+        lm = np.minimum(lm, 63)
+        L = _k_requant_imatrix(xc, L, ls, lm, d, dmin, 31)
+        qh = np.zeros((n, 32), dtype=np.uint8)
+        qs = np.empty((n, 128), dtype=np.uint8)
+        for k in range(4):
+            l1 = L[:, 64 * k:64 * k + 32]
+            l2 = L[:, 64 * k + 32:64 * k + 64]
+            h1 = l1 > 15
+            h2 = l2 > 15
+            qh |= h1.astype(np.uint8) << (2 * k)
+            qh |= h2.astype(np.uint8) << (2 * k + 1)
+            qs[:, 32 * k:32 * k + 32] = np.where(h1, l1 - 16, l1) | (np.where(h2, l2 - 16, l2) << 4)
+        out[a:b, 0:2] = _f16_pairs(d)
+        out[a:b, 2:4] = _f16_pairs(dmin)
+        out[a:b, 4:16] = _pack_scales(ls, lm)
+        out[a:b, 16:48] = qh
+        out[a:b, 48:176] = qs
+    return out.tobytes()
+
+
+def quant_q4_k(w, quant_weights=None):
+    if quant_weights is not None:
+        return _quant_q4_k_imatrix(w, quant_weights)
     w = np.ascontiguousarray(w, dtype=np.float32)
     rows, cols = w.shape
     assert cols % 256 == 0, (rows, cols)
@@ -323,7 +579,9 @@ def quant_q4_k(w):
     return out.tobytes()
 
 
-def quant_q5_k(w):
+def quant_q5_k(w, quant_weights=None):
+    if quant_weights is not None:
+        return _quant_q5_k_imatrix(w, quant_weights)
     w = np.ascontiguousarray(w, dtype=np.float32)
     rows, cols = w.shape
     assert cols % 256 == 0, (rows, cols)
@@ -485,6 +743,21 @@ ENC = {VQ8_0: quant_q8_0, VIQ4_NL: quant_iq4_nl, VQ4_K: quant_q4_k,
        VQ5_K: quant_q5_k, VQ6_K: quant_q6_k}
 DEC = {VQ8_0: dequant_q8_0, VIQ4_NL: dequant_iq4_nl, VQ4_K: dequant_q4_k,
        VQ5_K: dequant_q5_k, VQ6_K: dequant_q6_k}
+IMATRIX_DT = (VIQ4_NL, VQ4_K, VQ5_K)
+
+
+def encode(dt, w, quant_weights=None):
+    if quant_weights is not None and dt in IMATRIX_DT:
+        return ENC[dt](w, quant_weights)
+    return ENC[dt](w)
+
+
+def load_imatrix(path):
+    """npz of per-tensor mean(x^2) vectors keyed by GGUF tensor name."""
+    with np.load(path) as z:
+        return {k: np.asarray(z[k], dtype=np.float32) for k in z.files}
+
+
 # Per-tensor relative-L2 gates at the formats' measured floors on this checkpoint.
 FORMAT_TOL = {VF32: 0.0, VF16: 3e-3, VQ8_0: 8e-3, VIQ4_NL: 9e-2,
               VQ4_K: 8.5e-2, VQ5_K: 5e-2, VQ6_K: 2.2e-2}
@@ -512,15 +785,16 @@ class SafeTensors:
         self.f.close()
 
 
-def tensor_spec(quant):
+def tensor_spec(quant, keep_fc_q8=False):
     """(gguf name, safetensors name, gguf dims, gguf dtype, source shape)."""
     spec = []
     qdt = QUANT_DT[quant]
+    fc_dt = VQ8_0 if keep_fc_q8 else qdt
 
     def add(name, src, dims, dt, shape):
         spec.append((name, src, tuple(dims), dt, tuple(shape)))
 
-    add('fc.weight', 'fc.weight', (9216, D), qdt, (D, 9216))
+    add('fc.weight', 'fc.weight', (9216, D), fc_dt, (D, 9216))
     add('hidden_norm.weight', 'hidden_norm.weight', (D,), VF32, (D,))
     add('output_norm.weight', 'norm.weight', (D,), VF32, (D,))
     add('selector.hidden.weight', 'candidate_selector.hidden_projection.weight',
@@ -763,11 +1037,16 @@ def quant_selftest():
     the convention the format gates below were chosen for; plain L2 is printed too.
     """
     rng = np.random.default_rng(0x1F4)
-    cases = [('q8_0', VQ8_0, 512), ('iq4_nl', VIQ4_NL, 512),
-             ('q4_k', VQ4_K, 512), ('q5_k', VQ5_K, 512), ('q6_k', VQ6_K, 512)]
+    cases = [('q8_0', VQ8_0, 512, False), ('iq4_nl', VIQ4_NL, 512, False),
+             ('q4_k', VQ4_K, 512, False), ('q5_k', VQ5_K, 512, False),
+             ('q6_k', VQ6_K, 512, False),
+             ('iq4_nl+im', VIQ4_NL, 512, True), ('q4_k+im', VQ4_K, 512, True),
+             ('q5_k+im', VQ5_K, 512, True)]
     ok = True
-    for label, dt, cols in cases:
+    for label, dt, cols, use_im in cases:
         block = BLOCK[dt][0]
+        gate = SELFTEST_GATE[label.split('+')[0]]
+        imat = rng.uniform(0.05, 2.0, cols).astype(np.float32) if use_im else None
         worst = 0.0
         worst_l2 = 0.0
         worst_rmse = 0.0
@@ -778,17 +1057,16 @@ def quant_selftest():
             elif kind == 2:
                 w *= rng.uniform(0.2, 1.0, size=(9, 1))
             w = (w * rng.uniform(0.005, 0.08, size=(9, 1))).astype(np.float32)
-            raw = ENC[dt](w)
+            raw = encode(dt, w, imat)
             deq = DEC[dt](raw, w.shape[0], cols)
             if not np.isfinite(deq).all():
                 raise SystemExit(f'verify-quant {label}: non-finite dequant')
             worst = max(worst, rel_rmse_block(deq, w, block))
             worst_l2 = max(worst_l2, rel_err(deq, w))
             worst_rmse = max(worst_rmse, float(np.sqrt(np.mean((deq.astype(np.float64) - w) ** 2))))
-        gate = SELFTEST_GATE[label]
         good = worst < gate
         ok &= good
-        print(f'verify-quant {label:7s}: block-relative RMSE {worst:.3%} < {gate:.2%}  '
+        print(f'verify-quant {label:9s}: block-relative RMSE {worst:.3%} < {gate:.2%}  '
               f'(abs {worst_rmse:.2e}, rel L2 {worst_l2:.3%})  {"ok" if good else "FAIL"}')
     if not ok:
         raise SystemExit('verify-quant FAILED')
@@ -805,20 +1083,34 @@ def main():
     ap.add_argument('--verify-quant', action='store_true',
                     help='run the encoder/decoder round-trip self-test')
     ap.add_argument('--check', action='store_true', help='verify the written GGUF against the checkpoint')
+    ap.add_argument('--imatrix', default=None,
+                    help='npz of per-tensor mean(x^2) vectors (dflash2_imatrix.py output)')
+    ap.add_argument('--keep-fc-q8', action='store_true',
+                    help='keep fc.weight as Q8_0 even when --quant selects a 4-bit format')
     args = ap.parse_args()
 
     if args.verify_quant:
         quant_selftest()
 
-    spec = tensor_spec(args.quant)
+    imat = load_imatrix(args.imatrix) if args.imatrix else None
+    spec = tensor_spec(args.quant, args.keep_fc_q8)
     st = SafeTensors(os.path.join(args.src, 'model.safetensors'))
     out = {}
+    weighted = 0
     for name, sname, dims, dt, shape in spec:
         w = st.f32(sname)
         if w.shape != shape:
             raise SystemExit(f'{sname}: shape {w.shape}, want {shape}')
+        qw = None
+        if imat is not None and dt in IMATRIX_DT and name in imat:
+            qw = imat[name]
+            if qw.shape != (shape[1],):
+                raise SystemExit(f'{name}: imatrix shape {qw.shape}, want ({shape[1]},)')
+            if not np.isfinite(qw).all() or (qw < 0).any():
+                raise SystemExit(f'{name}: imatrix has non-finite or negative entries')
+            weighted += 1
         if dt in ENC:
-            data = ENC[dt](w)
+            data = encode(dt, w, qw)
         elif dt == VF16:
             data = np.ascontiguousarray(w, dtype=np.float16).tobytes()
         else:
@@ -851,8 +1143,11 @@ def main():
         f.write(body)
     os.replace(tmp, args.dst)
     size = os.path.getsize(args.dst)
+    extra = f', imatrix={weighted} tensors' if imat is not None else ''
+    if args.keep_fc_q8 and args.quant != 'q8_0':
+        extra += ', fc=Q8_0'
     print(f'wrote {args.dst}: {len(out)} tensors, {size} bytes '
-          f'({size / 1048576:.1f} MiB), quant={args.quant}')
+          f'({size / 1048576:.1f} MiB), quant={args.quant}{extra}')
     if args.check:
         check(args.src, args.dst, spec, metadata(), args.tol)
 

@@ -2479,3 +2479,27 @@ the GPU oracle). Changes:
 
 GPU correctness (greedy spec-check bit-exactness, adaptive acceptance, tok/s) is **not yet run**; verdict PENDING
 the coordinator's GPU oracle.
+
+## L-030 · SiTU epilogue fused into ungrouped mmv6 MoE gate_up (compile gates only)
+
+2026-11-29 (UTC). No GPU runs in this worker (the live service owns :8088); no commit.
+
+- `situ.glsl` holds the exact SiTU math, included by both `situ.comp` and `mmv6.comp` (bit-identical expression).
+- `mmv6.comp` gains `SITU` (constant_id 12) and two appended push floats (beta, lb): 104 -> 112 B, LDS unchanged.
+  With SITU=1 the low/high 32 lanes of each wave64 subgroup decode gate row r / up row ff+r, swap the f32 dot via
+  `subgroupShuffleXor(acc, 32)`, apply SiTU and write `b.act`; grid and weight traffic are unchanged. The old
+  gfx803 dead-end (fusing into the *down* stage) multiplied transcendental work; this fusion computes each element once.
+- `mmv_moe_situ` is wired only into the ungrouped gate_up path; `gemm_moe`, `mmv7_moe` and the down projection keep
+  their separate situ dispatch. Default on, `CHERRY_NO_SITU_FUSE=1` restores the old pair in the same binary.
+- Selftest case `--filter situ_fuse` compares unfused (mmv6 + situ) against fused on real k=2304 / ff=1152 /
+  8-pair gate_up weights, bit-for-bit.
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3` + `spirv-val` on `situ.comp`, `mmv6.comp` SITU=0 and SITU=1 | PASS, 0 errors |
+| `cargo test --lib` / `cargo build --release` | 7 passed / 0 failed; build clean |
+| static row coverage (RPW 8/16/32 x waves 1/2/4/8, ff=1152) | gate and up rows each covered exactly once |
+
+GPU bit-parity, decode/prefill speed and the A/B toggle remain PENDING the coordinator's oracle; verdict PENDING.

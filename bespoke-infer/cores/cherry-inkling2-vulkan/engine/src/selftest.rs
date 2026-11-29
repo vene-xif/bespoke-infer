@@ -91,6 +91,75 @@ fn mmv6_plain(g: &Gpu, arena: &mut Arena, tabs: &crate::gpu::Slice, seed: u64) -
     Ok(fails)
 }
 
+/// SiTU epilogue fusion (L-030): unfused mmv6 + situ vs fused mmv6 (SITU=1) on real MoE gate_up weights,
+/// k=2304, ff=1152, 8 routed pairs. Both paths must agree bit-for-bit on b.act.
+fn situ_fuse_check(g: &Gpu, arena: &mut Arena, tabs: &crate::gpu::Slice, model: &Model) -> Result<usize> {
+    const TOP_K: usize = 8;
+    const WAVES: u32 = 4;
+    let name = "blk.0.ffn_gate_up_exps.weight";
+    let info = model.gguf.info(name)?.clone();
+    let fmt = fmt_of(info.ty)?;
+    let k = info.dims[0];
+    let rows = info.dims[1];
+    ensure!(k == 2304 && rows == 2304, "situ_fuse: expected gate_up k=2304 rows=2304, got {k}x{rows}");
+    ensure!(gpu::mmv6_fmt(fmt) && g.wave64, "situ_fuse: needs an mmv6 format and wave64 subgroups");
+    let ff = rows / 2;
+    let rb = info.row_bytes();
+    let eb = rb * rows;
+    let nexp = 4;
+    let all = model.gguf.bytes(name)?;
+    let w = arena.alloc(g, eb * nexp + 64)?;
+    w.write(0, &all[..eb * nexp]);
+    let mut seed = 907u64;
+    let x: Vec<f32> = (0..k).map(|_| lcg(&mut seed)).collect();
+    let xs = arena.alloc(g, k * 4)?;
+    xs.write(0, &x);
+    let ids: Vec<u32> = (0..TOP_K as u32).map(|i| i % nexp as u32).collect();
+    let idb = arena.alloc(g, 64)?;
+    idb.write(0, &ids);
+    let sc: Vec<f32> = (0..128).map(|i| 1.0 + i as f32 * 0.01).collect();
+    let scale = arena.alloc(g, 512)?;
+    scale.write(0, &sc);
+    let tick = arena.alloc(g, 256)?;
+    tick.write(0, &[1u32, 0, 1, 0]);
+    let gu = arena.alloc(g, TOP_K * rows * 4)?;
+    let wantb = arena.alloc(g, TOP_K * ff * 4)?;
+    let gotb = arena.alloc(g, TOP_K * ff * 4)?;
+    let mut spec = gpu::mmv6_spec(fmt, true, k, WAVES);
+    let grid = (rows.div_ceil(gpu::mmv6_rpw(fmt, k) * WAVES as usize) as u32, 1, TOP_K as u32);
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let p = g.pipe("mmv6", &spec)?;
+    let push = Push::new()
+        .p(w.addr).p(xs.addr).p(gu.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+        .u(rb as u32).u(k as u32).u(rows as u32).u(TOP_K as u32).u(k as u32).u(rows as u32)
+        .u(TOP_K as u32).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr);
+    rec.dispatch(g, &p, &push, grid);
+    let ps = g.pipe("situ", &[])?;
+    let push = Push::new().p(gu.addr).p(wantb.addr).p(tick.addr).u(ff as u32).u(TOP_K as u32).f(model.hp.situ_beta).f(model.hp.situ_lb);
+    rec.dispatch(g, &ps, &push, (ff.div_ceil(256) as u32, TOP_K as u32, 1));
+    spec[gpu::MMV6_SITU_IDX] = 1;
+    let pf = g.pipe("mmv6", &spec)?;
+    let push = Push::new()
+        .p(w.addr).p(xs.addr).p(gotb.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+        .u(rb as u32).u(k as u32).u(ff as u32).u(TOP_K as u32).u(k as u32).u(ff as u32)
+        .u(TOP_K as u32).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr)
+        .f(model.hp.situ_beta).f(model.hp.situ_lb);
+    rec.dispatch(g, &pf, &push, grid);
+    rec.end(g)?;
+    let f = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, f)?;
+    gpu::wait(g, f, 0)?;
+    let want: Vec<f32> = wantb.read(0, TOP_K * ff);
+    let got: Vec<f32> = gotb.read(0, TOP_K * ff);
+    let bad = want.iter().zip(&got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let nonzero = want.iter().filter(|v| v.is_finite() && **v != 0.0).count();
+    let ok = bad == 0 && nonzero >= TOP_K * ff / 2 && got.iter().all(|v| v.is_finite());
+    eprintln!("situ-fuse gate_up {k}x{rows} ff {ff} pairs {TOP_K}: {bad} bit-different, {nonzero} finite nonzero {}", if ok { "ok" } else { "FAIL" });
+    unsafe { g.device.destroy_fence(f, None) };
+    Ok(!ok as usize)
+}
+
 /// topk.comp (L-005): the two-stage exact top-32 per output row against a CPU reference (value desc, ties by lower
 /// id, NaN last), on synthetic vocab-shaped rows: a tie-dense row (all top-32 places are equal-valued ties, two
 /// clusters landing in different stage-1 slices) and a row whose highest values are NaN.
@@ -345,6 +414,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     // mmv6 F32 / BF16 synthetic cases (the GGUF has no BF16 tensors; L-003)
     if filter.is_empty() || filter == "mmv6" {
         fails += mmv6_plain(&g, &mut arena, &tabs, 13)?;
+    }
+    // SiTU epilogue fusion: unfused mmv6 + situ vs fused mmv6 SITU=1 (filter: situ_fuse)
+    if filter.is_empty() || filter == "situ_fuse" {
+        fails += situ_fuse_check(&g, &mut arena, &tabs, model)?;
     }
     // top-32 candidate reduction (L-005)
     if filter.is_empty() || filter == "topk" {

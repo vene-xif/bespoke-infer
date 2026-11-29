@@ -611,7 +611,9 @@ pub fn mmv7_spec(fmt: u32, nb: u32, k: usize, waves: u32) -> Vec<u32> {
     vec![fmt, nb, (k / 32) as u32, waves, 64 * waves]
 }
 
-/// mmv6 specialization: [fmt, moe, groups, tables in LDS, waves, workgroup size, unroll, sign mode, x layout, knock-out, rows per wave, sorted pairs]
+/// Index of the SITU flag in mmv6 specialization vectors (shader constant_id 12).
+pub const MMV6_SITU_IDX: usize = 12;
+/// mmv6 specialization: [fmt, moe, groups, tables in LDS, waves, workgroup size, unroll, sign mode, x layout, knock-out, rows per wave, sorted pairs, situ]
 pub fn mmv6_spec(fmt: u32, moe: bool, k: usize, waves: u32) -> Vec<u32> {
     mmv6_spec_tl(fmt, moe, k, waves, None, false)
 }
@@ -632,6 +634,7 @@ pub fn mmv6_spec_tl(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bool
         0,
         mmv6_rpw(fmt, k) as u32,
         if moe && sorted { 1 } else { 0 },
+        0, // SITU (constant_id 12); fused MoE gate_up pipelines flip this to 1
     ]
 }
 

@@ -6,10 +6,10 @@
 # QSA (L-017/L-017b): the trained v3t indexer and pinned host-RAM KV pool free ~3.7 GiB of VRAM. Two-level KV
 # residency (L-011) detaches/parks idle state and pages into 32 host state slots +
 # 4096 lazily allocated host page slots (~12.6 GiB of the 31 GiB RAM).
-# Speculation (DFlash-2 + Adaptive W): incoai/Inkling-2-Mini-DFlash2 5-layer Q8_0 block-diffusion drafter
-# (converted by engine/tools/todflash2_gguf.py, fixed 21.9 MiB SWA rings, no 131k ctx ceiling) with
-# exact m-row target verify and calibrated T=1 cumulative-confidence adaptive W (CHERRY_ADAPTIVE_W=0.45,
-# tuned on RX 6900 XT across code/math/json/chat: 114.8 MED / 111.7 GEO tok/s vs 87.3 / 88.1 for Intuit W=3).
+# Speculation (DFlash-2 IQ4_NL-imatrix + Adaptive W): incoai/Inkling-2-Mini-DFlash2 5-layer block-diffusion
+# drafter quantized to IQ4_NL with an on-policy + VENE v3+ultrachat block-diffusion imatrix (321 MiB vs 502 MiB
+# Q8_0, fixed 21.9 MiB SWA rings, no 131k ctx ceiling), top_k=32 single-row selector, exact m-row verify, and
+# CHERRY_ADAPTIVE_W=0.45 (109.9 GEO at T=0, 110.2 MED / 109.6 GEO at T=1 — beats Q8_0 at T=1 and saves 180 MiB VRAM).
 # Web UI and API on :8088 (the shell starts the core on 127.0.0.1:8098).
 
 [shell]
@@ -28,7 +28,7 @@ command = ["/mnt/dura/inkling/bin/cherry-inkling2-vulkan",
            "serve", "--addr", "127.0.0.1:{port}", "--name", "{name}", "--hf", "/mnt/dura/models/inkling2/hf",
            "--slots", "2", "--ctx", "262144", "--kv", "full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16",
            "--state-slots", "32", "--host-pages", "4096",
-           "--draft", "/mnt/dura/models/inkling2/dflash2-Inkling-2-Mini-Q8_0.gguf", "--draft-max", "7"]
+           "--draft", "/mnt/dura/models/inkling2/dflash2-Inkling-2-Mini-IQ4_NL-imatrix.gguf", "--draft-max", "7"]
 port = 8098
 load_timeout_s = 600
 [core.env]

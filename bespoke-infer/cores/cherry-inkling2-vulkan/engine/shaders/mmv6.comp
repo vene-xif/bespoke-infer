@@ -6,6 +6,7 @@
 // Small K (LOG L-003): with only G = 2 or 4 groups per row, 8 lanes per row would idle most lanes; then a wave covers
 // 32 or 16 rows with 2 or 4 lanes per row (RPW rows per wave, LPR lanes per row).
 #include "dq.glsl"
+#include "situ.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x_id = 5) in;
 layout(constant_id = 0) const uint FMT = 8u;
@@ -21,6 +22,7 @@ layout(constant_id = 8) const uint XLDS = 0u;    // 1: activations in shared mem
 layout(constant_id = 9) const uint KO = 0u;      // bench knock-out: 1 = loads only (no decode math), 2 = no codebook lookups, 3 = no x reads     // 1: sign applied to the grid value (shift + insert) instead of to x
 layout(constant_id = 10) const uint RPIO = 0u;   // rows per wave: host-side choice (must match gpu::mmv6_rpw); 0 = derive from G below
 layout(constant_id = 11) const uint SORTED = 0u;  // L-025: 1 = ids[64 + grid.z] holds the stable pair permutation
+layout(constant_id = 12) const uint SITU = 0u;  // 1: MoE gate_up epilogue, paired gate/up rows -> SiTU into b.act (wave64 only)
 // IQ2/IQ3: codebook (+ ksigns at KS_OFF); IQ4_NL / NVFP4: the 16 iq4nl values, the 16 fp4 values, 256 ue4m3 scales
 const uint GRID_N = FMT == 6u ? 512u : FMT == 7u ? 1024u : FMT == 8u ? 2048u : FMT == 9u ? 256u : 288u;
 const uint KS_OFF = GRID_N;
@@ -38,6 +40,7 @@ layout(push_constant, scalar) uniform P {
     float alpha;
     uint nmul;
     uint64_t tabs;
+    float beta, lb; // SITU = 1 only; appended so all existing 104 B push sites stay valid
 } p;
 
 
@@ -281,6 +284,10 @@ void main() {
     // lanes idle on the 5th iteration at LPR = 8, exact 9-iteration rounds at LPR = 4); the derivation is the fallback.
     const uint RPW = RPIO != 0u ? RPIO : (G == 2u ? 32u : G == 4u ? 16u : 8u);
     const uint LPR = 64u / RPW;
+    // SITU: the low/high 32 lanes of a wave64 subgroup hold the gate/up rows of the same output row. One wave
+    // covers RPW/2 row pairs, so the grid sized for 2*ff rows is unchanged and every weight byte is read once.
+    const bool PAIRED = SITU != 0u;
+    const uint RPP = PAIRED ? RPW / 2u : RPW;
     uint n = p.n;
     if (p.nmul == 0x80000000u) n = tick_nout(p.tick); else if (p.nmul != 0u) n = tick_n(p.tick) * p.nmul;
     uint pair = 0u, xr = p.b0;
@@ -297,7 +304,7 @@ void main() {
     } else if (p.b0 >= n) {
         return;
     }
-    uint row0 = ((gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * WAVES + wave) * RPW;
+    uint row0 = ((gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * WAVES + wave) * RPP;
     g_tlo = FMT == 6u ? T_IQ2XXS : FMT == 7u ? T_IQ2XS : FMT == 8u ? T_IQ2S : T_IQ3XXS;
     g_x = p.x + uint64_t(xr) * p.ldx * 4u;
     if (XLDS == 1u) {
@@ -332,10 +339,11 @@ void main() {
         }
     }
     if (TLDS != 0u || XLDS != 0u || SGN == 2u || KQ) barrier();
-    uint row = row0 + (lane / LPR), ib = lane & (LPR - 1u);
+    uint upper = PAIRED ? lane >> 5 : 0u;       // 0 = gate, 1 = up
+    uint row = row0 + (PAIRED ? lane & 31u : lane) / LPR, ib = (PAIRED ? lane & 31u : lane) & (LPR - 1u);
     float acc = 0.0;
     if (row < p.M) {
-        uint64_t wr = wbase + uint64_t(row) * p.row_bytes;
+        uint64_t wr = wbase + uint64_t(PAIRED ? row + upper * p.M : row) * p.row_bytes;
         if (UNR != 0u) {
             for (uint g = ib; g < G; g += LPR) acc += group_dot(wr, g);
         } else {
@@ -345,12 +353,20 @@ void main() {
     if (LPR >= 8u) acc += subgroupShuffleXor(acc, 4u);
     if (LPR >= 4u) acc += subgroupShuffleXor(acc, 2u);
     if (LPR >= 2u) acc += subgroupShuffleXor(acc, 1u);
+    float mate = PAIRED ? subgroupShuffleXor(acc, 32u) : 0.0;  // wave64: swap the paired gate/up partial (all lanes participate)
     if (ib == 0u && row < p.M) {
         uint yr = MOE != 0u ? pair : p.b0;
         uint64_t ya = p.y + (uint64_t(yr) * p.ldy + row) * 4u;
-        // acc: 0 none, 1 add y, 2 softcap (alpha = the cap; the head's final logit cap, fused in the engine)
-        float o = p.acc == 2u ? p.alpha * tanh_s(acc * escale / p.alpha) : p.alpha * acc * escale;
-        if (p.acc == 1u) o += F32(ya).v[0];
-        F32(ya).v[0] = o;
+        if (PAIRED) {
+            // gate/up are already f32 (the separate situ stage reads them back as f32), so the math is bit-identical
+            float o = p.acc == 2u ? p.alpha * tanh_s(acc * escale / p.alpha) : p.alpha * acc * escale;
+            float om = p.acc == 2u ? p.alpha * tanh_s(mate * escale / p.alpha) : p.alpha * mate * escale;
+            F32(ya).v[0] = situ_act(upper == 0u ? o : om, upper == 0u ? om : o, p.beta, p.lb);
+        } else {
+            // acc: 0 none, 1 add y, 2 softcap (alpha = the cap; the head's final logit cap, fused in the engine)
+            float o = p.acc == 2u ? p.alpha * tanh_s(acc * escale / p.alpha) : p.alpha * acc * escale;
+            if (p.acc == 1u) o += F32(ya).v[0];
+            F32(ya).v[0] = o;
+        }
     }
 }

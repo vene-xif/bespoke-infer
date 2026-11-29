@@ -48,6 +48,14 @@ fn moe_sorted() -> bool {
     *ON
 }
 
+/// L-030: fused mmv6 MoE gate_up SiTU epilogue. Default on; `CHERRY_NO_SITU_FUSE=1` opts out so the same
+/// binary can A/B the old mmv6 + situ pair.
+fn situ_fuse_on() -> bool {
+    static OFF: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("CHERRY_NO_SITU_FUSE").is_ok_and(|v| v == "1"));
+    !*OFF
+}
+
 /// (keys per chunk, chunks) for `n` rows over up to `maxkeys` keys: the partials of all rows fit PART_BYTES
 fn attn_chunk(n: usize, maxkeys: usize, min: usize) -> (usize, usize) {
     let nch_max = (PART_BYTES / (n * 8 * 392 * 4)).max(1);
@@ -751,10 +759,14 @@ pub struct Card {
     pub nres: usize,
     pub recs: Vec<std::cell::RefCell<Rec>>,
     /// replayed command buffers by (microbatch slot, row bucket, output bucket, multi-row sequence, candidate path,
-    /// speculation mode, shallow context, sparse attention)
-    pub cache: std::cell::RefCell<std::collections::HashMap<((usize, usize, usize, bool, bool, u8, bool, bool, bool, bool), (usize, bool, bool, u8, bool)), Rec>>,
+    /// speculation mode, shallow context, sparse attention, tap-dump capture)
+    pub cache: std::cell::RefCell<std::collections::HashMap<((usize, usize, usize, bool, bool, u8, bool, bool, bool, bool, bool), (usize, bool, bool, u8, bool)), Rec>>,
     /// speculative drafter (LOG L-006) and its replayed draft command buffers, keyed by draft width W
     pub draft: Option<crate::dspark::Draft>,
+    /// `prefill_dump_taps` staging: [4][NMAX][D] f32 on device + host readback, allocated on first use
+    pub tap_dump: Option<(Slice, Slice)>,
+    /// adds the tap-copy dispatches to the recorded pass; part of the replay key
+    pub tap_dump_on: std::cell::Cell<bool>,
     pub dcache: std::cell::RefCell<std::collections::HashMap<(usize, u8), Rec>>,
     pub tune: std::cell::RefCell<crate::tune::Tune>,
     pub fences: Vec<vk::Fence>,
@@ -1224,7 +1236,7 @@ impl Card {
             fences.push(g.fence()?);
         }
         let tune = std::cell::RefCell::new(crate::tune::Tune::load(&g.pci));
-        Ok(Card { kvf, page_bytes, slot_off, tail, tail_cap, sealed, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default(), draft, dcache: Default::default(), sparse, sparse_on: std::cell::Cell::new(sp_on), sparse_ctx,
+        Ok(Card { kvf, page_bytes, slot_off, tail, tail_cap, sealed, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default(), draft, tap_dump: None, tap_dump_on: std::cell::Cell::new(false), dcache: Default::default(), sparse, sparse_on: std::cell::Cell::new(sp_on), sparse_ctx,
             qsa, qsa_on: std::cell::Cell::new(true), ram: std::cell::Cell::new(if ram_kv { pool.addr } else { 0 }), ram_host: Default::default(), qsa_frontier: (0..nres).map(|_| std::cell::Cell::new(0)).collect(), qsa_disarmed: (0..nres).map(|_| std::cell::Cell::new(false)).collect(), vision, emb_tab: None, embarena: None, cb_retire: vec![], emb_row_bytes: 0 })
 }
 
@@ -1589,6 +1601,52 @@ impl K<'_> {
         rec.dispatch(self.g(), &p, &push, grid);
         rec.tag = None;
         Ok(())
+    }
+
+    /// Fused ungrouped MoE gate_up: mmv6's wave64 lane halves decode paired gate/up rows and finish SiTU into
+    /// `y` (= b.act), removing the separate situ dispatch and the gu round trip. Returns false without dispatching
+    /// when the tuned choice is not mmv6 (caller then runs mmv_moe + situ). Down / grouped / prefill paths never call this.
+    pub fn mmv_moe_situ(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, beta: f32, lb: f32) -> Result<bool> {
+        if !self.g().wave64 || !crate::gpu::mmv6_fmt(t.fmt) {
+            return Ok(false);
+        }
+        let pairs = (self.n * self.hp.top_k) as u32;
+        let ch = self.choice(t, true, 1)?;
+        let ch = if ch >= 3000 { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
+        if !(3000..4000).contains(&ch) {
+            return Ok(false);
+        }
+        let sorted = pairs <= 64 && moe_sorted();
+        let (mut spec, grid) = crate::tune::mmv6_choice(t, true, ch, pairs, sorted);
+        spec[crate::gpu::MMV6_SITU_IDX] = 1;
+        let p = self.g().pipe("mmv6", &spec)?;
+        let ff = (t.rows() / 2) as u32;
+        let push = Push::new()
+            .p(t.addr)
+            .p(x)
+            .p(y)
+            .p(self.tick)
+            .p(self.c.bufs.ids.addr)
+            .p(scale.map_or(self.c.bufs.ones.addr, |s| s.addr))
+            .u(t.row_bytes as u32)
+            .u(t.k() as u32)
+            .u(ff)             // M: gate rows per expert (up row = row + p.M)
+            .u(pairs)
+            .u(t.k() as u32)
+            .u(ff)             // ldy: act row stride
+            .u(xdiv)
+            .u(t.expert_bytes as u32)
+            .u(0)
+            .u(0)
+            .f(1.0)
+            .u(self.hp.top_k as u32)
+            .p(self.c.bufs.tabs.addr)
+            .f(beta)
+            .f(lb);
+        rec.tag = Some("moe_gate_up_situ");
+        rec.dispatch(self.g(), &p, &push, grid);
+        rec.tag = None;
+        Ok(true)
     }
 
     pub fn rmsnorm(&self, rec: &mut Rec, x: u64, y: u64, w: Option<&Tensor>, d: usize) -> Result<()> {
@@ -2488,6 +2546,13 @@ impl Engine {
             rec.dispatch(g, &po, &push, (1, 1, 1));
             rec.tag = None;
         }
+        // L-030: only the ungrouped mmv6 MoE gate_up path fuses SiTU; prefill (gemm_moe), grouped decode
+        // (mmv7_moe) and the down projection keep their current dispatches. Opt out with CHERRY_NO_SITU_FUSE=1.
+        let mut situ_fused = false;
+        if !prefill && !grouped && !self.emu && situ_fuse_on() {
+            situ_fused = k.mmv_moe_situ(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.act.addr, hp.situ_beta, hp.situ_lb)?;
+        }
+        if !situ_fused {
         if prefill {
             k.moe_route(rec, (D.div_ceil(gu_rm() as usize * moe_gu().1 as usize)) as u32)?;
             k.gemm_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
@@ -2504,6 +2569,7 @@ impl Engine {
         let p = g.pipe("situ", &[])?;
         let push = Push::new().p(b.gu.addr).p(b.act.addr).p(k.tick).u(hp.ff as u32).u(hp.top_k as u32).f(hp.situ_beta).f(hp.situ_lb);
         rec.dispatch(g, &p, &push, (hp.ff.div_ceil(256) as u32, (k.n * hp.top_k) as u32, 1));
+        }
         if prefill {
             k.gemm_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr)?;
         } else if g_dn {
@@ -2764,6 +2830,7 @@ impl Engine {
     }
     fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool, qsa_chain: bool, qsa_union: bool, runs1: bool, dev: bool, has_img: bool) -> Result<vk::CommandBuffer> {
         let c = &self.card;
+        let dump = c.tap_dump_on.get();
         // L-007: the attn3 arrays are sized per command buffer by the deepest row of the batch, so the replay
         // cache keeps shallow batches (all rows < 256 keys: the depth-0 decode hot path) apart from deep ones
         let shallow = maxkeys.0 <= 256;
@@ -2800,7 +2867,7 @@ impl Engine {
             1
         };
         let pfz = (pf_chunks << 1) | (pf_split as usize);
-        let key = ((m, nb, ob, multi, cands, spec, shallow, sparse, qsa, qsa_chain), (pfz, qsa_union, dev, arms, runs1));
+        let key = ((m, nb, ob, multi, cands, spec, shallow, sparse, qsa, qsa_chain, dump), (pfz, qsa_union, dev, arms, runs1));
         if let Some(r) = c.cache.borrow().get(&key) {
             return Ok(r.cb);
         }
@@ -2814,6 +2881,7 @@ impl Engine {
     fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool, qsa_chain: bool, qsa_union: bool, arms: u8, runs1: bool, dev: bool, has_img: bool) -> Result<()> {
         let c = &self.card;
         let g = &c.g;
+        let dump = c.tap_dump_on.get();
         let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1 };
         rec.begin(g, self.prof)?;
         if std::env::var("AUX_POISON_SCRATCH").is_ok() {
@@ -2926,16 +2994,24 @@ impl Engine {
                 d.rewind(c, rec, g)?;
             }
         }
-        // tap capture: pre-visit copy of the residual stream at the drafter's feature slots (LOG L-006)
+        // tap capture: pre-visit copy of the residual stream at the drafter's feature slots (LOG L-006).
+        // DFlash-2 slots: chronological visits 5 / 23 / 41 -> physical 5 / 29 / 47 (dspark::v2s); plane 3
+        // is the final-norm output. `prefill_dump_taps` uses the same planes without a drafter attached.
+        const DUMP_SLOTS: [usize; 3] = [5, 29, 47];
         let tap_cap = |rec: &mut Rec, slot: usize| {
-            if spec == 0 {
+            if spec == 0 && !dump {
                 return;
             }
-            if let Some(d) = &c.draft {
-                for (ti, &ts) in d.tap_slots.iter().enumerate() {
-                    if slot == ts {
-                        rec.copy(g, &b.x, &d.taps.sub(ti * NMAX * D * 4, n * D * 4), n * D * 4);
-                    }
+            let taps = if dump {
+                Some(&c.tap_dump.as_ref().expect("tap dump buffer").0)
+            } else {
+                c.draft.as_ref().map(|d| &d.taps)
+            };
+            let Some(taps) = taps else { return };
+            let slots: &[usize] = if dump { &DUMP_SLOTS } else { &c.draft.as_ref().unwrap().tap_slots };
+            for (ti, &ts) in slots.iter().enumerate() {
+                if slot == ts {
+                    rec.copy(g, &b.x, &taps.sub(ti * NMAX * D * 4, n * D * 4), n * D * 4);
                 }
             }
         };
@@ -2991,10 +3067,13 @@ impl Engine {
                 let blocks: Vec<u64> = (0..4).map(|j| mbb.b[j].addr).chain([b.x.addr]).collect();
                 let onw = c.w.globals["output_norm.weight"].addr;
                 k.mix(rec, &blocks, c.w.globals["output_res_query.weight"].addr, 1, b.hn.addr, NMAX * D, Some(([onw; 3], self.hp.eps)))?;
-                if spec != 0 {
-                    if let Some(d) = &c.draft {
-                        // drafter tap 48 = the final-norm output (inkling2_reference.py: `48` = `b.hn`); the
-                        // 2DSD variant uses five raw taps only and has no f_rnn (plane 3 is a real tap there).
+                if spec != 0 || dump {
+                    // drafter tap 48 = the final-norm output (inkling2_reference.py: `48` = `b.hn`); the
+                    // 2DSD variant uses five raw taps only and has no f_rnn (plane 3 is a real tap there).
+                    if dump {
+                        let (taps, _) = c.tap_dump.as_ref().expect("tap dump buffer");
+                        rec.copy(g, &b.hn, &taps.sub(3 * NMAX * D * 4, n * D * 4), n * D * 4);
+                    } else if let Some(d) = &c.draft {
                         if d.hp.kind != crate::dspark::DraftKind::TwoDsd {
                             rec.copy(g, &b.hn, &d.taps.sub(3 * NMAX * D * 4, n * D * 4), n * D * 4);
                         }
@@ -3126,6 +3205,37 @@ impl Engine {
             })
             .collect();
         c.tune.borrow_mut().save();
+        Ok(out)
+    }
+    /// The four DFlash-2 `fc.weight` tap planes of a committed prefill pass, in row order:
+    /// `out[(row * 4 + p) * D ..][..D]` is the pre-visit residual at physical slot 5 / 29 / 47
+    /// for p = 0..2 and the final-norm `b.hn` for p = 3. No drafter is loaded: the ordinary
+    /// prefill pass is recorded with tap copies into a dedicated buffer.
+    /// The caller owns the KV pages / conv state of `seq`; `pos0` is `toks[0]`'s position.
+    pub fn prefill_dump_taps(&mut self, seq: usize, pos0: usize, toks: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!toks.is_empty() && toks.len() <= NMAX && seq < self.card.nres, "tap dump batch of {} rows in slot {seq} / {}", toks.len(), self.card.nres);
+        ensure!(pos0 + toks.len() <= u32::MAX as usize, "tap dump position overflow at {pos0}");
+        if self.card.tap_dump.is_none() {
+            let bytes = 4 * NMAX * D * 4;
+            let dev = self.card.scratch.alloc(&self.card.g, bytes)?;
+            let host = self.host_alloc(bytes)?;
+            self.card.tap_dump = Some((dev, host));
+        }
+        let n = toks.len();
+        let b = Batch { rows: toks.iter().enumerate().map(|(i, &t)| (seq, (pos0 + i) as u32, t)).collect(), outs: vec![], img_rows: vec![] };
+        self.card.tap_dump_on.set(true);
+        let ran = self.run(&b);
+        self.card.tap_dump_on.set(false);
+        ran?;
+        let (dev, host) = self.card.tap_dump.as_ref().expect("tap dump buffer");
+        self.read_back(dev, host, dev.bytes)?;
+        let mut out = vec![0.0f32; n * 4 * D];
+        for p in 0..4 {
+            let plane = host.read::<f32>(p * NMAX * D, n * D);
+            for r in 0..n {
+                out[(r * 4 + p) * D..(r * 4 + p + 1) * D].copy_from_slice(&plane[r * D..(r + 1) * D]);
+            }
+        }
         Ok(out)
     }
 

@@ -3,7 +3,7 @@
 mod serve;
 
 use anyhow::{Context, Result};
-use bespoke_cherry_inkling2::engine::{Batch, Engine, NOUT, TOPK};
+use bespoke_cherry_inkling2::engine::{Batch, Engine, NMAX, NOUT, TOPK};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -229,6 +229,20 @@ enum Cmd {
         /// keep only every Nth position's logits (disk-safe KL runs on deep contexts)
         #[arg(long, default_value_t = 1)]
         stride: usize,
+    },
+    /// Inkling 2 Mini prefill taps for DFlash-2 `fc.weight`: write a DF2T file with u32 token ids
+    /// and [n_tokens, 9216] f32 rows (physical slots 5 / 29 / 47 + final norm), for imatrix calibration.
+    DumpTaps {
+        /// whitespace-separated u32 token ids (raw u32-LE .tokens files also accepted)
+        tokens: PathBuf,
+        /// output DF2T file
+        out: PathBuf,
+        /// keep only the first N tokens (0 = all)
+        #[arg(long, default_value_t = 0)]
+        max_tokens: usize,
+        /// tokens per independent segment (KV / conv state resets; passes are capped at 1024 rows)
+        #[arg(long, default_value_t = 2048)]
+        chunk: usize,
     },
     /// L-009 sparse-attention probe: one deep sequence, `steps` teacher-forced decode steps replayed for each
     /// mode. The dense pass fixes the token stream (and optionally dumps the exact per-block log-mass with
@@ -975,6 +989,47 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::DumpTaps { tokens, out, max_tokens, chunk } => {
+            use std::io::Write;
+            anyhow::ensure!(chunk > 0, "--chunk must be > 0");
+            let all = read_tokens(&tokens)?;
+            let toks = if max_tokens > 0 { &all[..all.len().min(max_tokens)] } else { &all[..] };
+            anyhow::ensure!(!toks.is_empty(), "token file {} has no tokens", tokens.display());
+            let nt = u32::try_from(toks.len()).context("token count exceeds u32")?;
+            const TAP_DIM: usize = 4 * 2304;
+            let t0 = std::time::Instant::now();
+            let mut e = Engine::new(&cli.model, &cli.device, 1, cli.pool_pages)?;
+            eprintln!("loaded in {:.1}s, {} KV pages", t0.elapsed().as_secs_f64(), e.npages());
+            let mut f = std::fs::File::create(&out).with_context(|| format!("create {}", out.display()))?;
+            let mut hdr = Vec::with_capacity(16);
+            hdr.extend_from_slice(b"DF2T");
+            hdr.extend_from_slice(&1u32.to_le_bytes());
+            hdr.extend_from_slice(&nt.to_le_bytes());
+            hdr.extend_from_slice(&(TAP_DIM as u32).to_le_bytes());
+            f.write_all(&hdr)?;
+            for &t in toks {
+                f.write_all(&t.to_le_bytes())?;
+            }
+            for (si, seg) in toks.chunks(chunk).enumerate() {
+                let npages = seg.len().div_ceil(256) as u32;
+                anyhow::ensure!(npages as usize <= e.npages(), "segment {si} needs {npages} KV pages (pool {})", e.npages());
+                e.reset_res(0)?;
+                e.set_pages(0, &(0..npages).collect::<Vec<_>>());
+                let mut pos = 0usize;
+                for part in seg.chunks(NMAX) {
+                    let taps = e.prefill_dump_taps(0, pos, part)?;
+                    anyhow::ensure!(taps.len() == part.len() * TAP_DIM, "tap capture size mismatch");
+                    for row in taps.chunks_exact(TAP_DIM) {
+                        let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        f.write_all(&bytes)?;
+                    }
+                    pos += part.len();
+                }
+                eprintln!("dump-taps segment {si}: {} tokens", seg.len());
+            }
+            f.flush()?;
+            eprintln!("dumped {nt} tokens x {TAP_DIM} f32 to {} in {:.1}s", out.display(), t0.elapsed().as_secs_f64());
+        }
         Cmd::BenchRam { depth, steps, warm } => {
             anyhow::ensure!(warm < steps, "--warm {warm} must be < --steps {steps}");
             let mut e = Engine::new(&cli.model, &cli.device, 2, cli.pool_pages)?;
@@ -1176,6 +1231,18 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+/// Token input for `dump-taps`: whitespace-separated decimal u32 ids, or the raw u32-LE
+/// `.tokens` files used by `forward` / `spec-check`.
+fn read_tokens(path: &std::path::Path) -> Result<Vec<u32>> {
+    let raw = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    if let Ok(s) = std::str::from_utf8(&raw) {
+        if let Ok(v) = s.split_whitespace().map(|w| w.parse::<u32>()).collect::<Result<Vec<u32>, _>>() {
+            return Ok(v);
+        }
+    }
+    anyhow::ensure!(raw.len() % 4 == 0, "{}: expected whitespace-separated u32 ids or raw u32-LE ({} bytes)", path.display(), raw.len());
+    Ok(raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
 }
 
 /// L-009: the oracle mask for one decode step: for every (slot, kv head), keep the 32-key blocks with the
