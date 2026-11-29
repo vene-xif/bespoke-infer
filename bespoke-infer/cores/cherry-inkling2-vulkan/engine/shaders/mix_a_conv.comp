@@ -1,0 +1,153 @@
+#version 460
+// Depth mix, phase 1 (see mix_b.comp) with the preceding short convolution folded in (decode P0/P2, plan rank 1).
+// Same 60 products as mix_a.comp: per row and 256-wide slice of D, partial sums of the state Gram matrix
+// G[s][s'] (s <= s', at s * 6 + s') and of the query dots <state s, query qi> (at 36 + s * 4 + qi): part[r][slice][60].
+//
+// The workgroup already owns the channel slice i = sl * 256 + t, the same 256-channel partition conv.comp uses, so it
+// first computes the convolution's output for those channels exactly as conv.comp's mode 2 does (same 4-tap
+// accumulation order, same residual / routed-expert-combine inputs), writes it to `cy` (the residual b.x), commits
+// the 3-tap state in the same slot / channel offset, and then uses that output as the `cy` state in the Gram / query
+// partials. That removes the separate conv dispatch (and its barrier epoch) without moving a single bit.
+//
+// Two shapes, both with grid.x == 1 and static taps (hd == 0):
+//   n == 1: one row per sequence; single fused row, as before.
+//   n in 2..8: one sequence of `row_nseq(tick, 0)` consecutive rows (speculative verify, conv.comp mode 2's
+//   `runs1` dispatch). Each channel lane loops r = r0..r0+nseq-1: conv output + b.x write + mix partials per row,
+//   then one state commit at the end (exact conv.comp mode 2 order). `chist` (L-006) captures the 3 past taps and
+//   the batch inputs [seq][3+nseq][totC] before the commit, exactly as conv.comp mode 2 does.
+// Every other shape keeps conv.comp + mix_a.comp.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    // mix_a.comp prefix (same offsets as mix_a.comp: 0..84)
+    uint64_t st[6];   // state base addresses, [rows][ld] each
+    uint64_t q;       // queries [nq][D]
+    uint64_t part;    // [rows][slices][60]
+    uint64_t tick;
+    uint ns, nq, D;
+    // conv mode-2 fold (offset 88 on; host Push aligns the first u64 to 8)
+    uint64_t cx;      // conv input x (post-attn: b.opre; post-FFN: unused, routed combine reads cdn/crw)
+    uint64_t cy;      // conv output y / residual b.x (also the state consumed by the mix)
+    uint64_t cw;      // conv weight, [C][4] f32
+    uint64_t cstate;  // per-slot conv state [seq][3][CONV_C], channel offset ccoff
+    uint64_t cdn;     // routed-expert down outputs, [row * k + e][ld]
+    uint64_t crw;     // routed-expert weights, [row * k + e]
+    uint cC, ccoff, csstride, cld;
+    float cnorm;
+    uint cflags, ck;
+    uint64_t chist;   // 0 = off; else [seq][3 + nseq][totC] tap history (L-006)
+} p;
+shared float red[4][60];
+
+// Verbatim copy of conv.comp's input / state helpers (static taps, hd == 0).
+float xin(uint row, uint c) {
+    if ((p.cflags & 2u) != 0u) {
+        float s = 0.0;
+        for (uint e = 0u; e < p.ck; ++e)
+            s += GF32(p.crw).v[row * p.ck + e] * ldf(p.cdn, uint64_t((uint64_t(row) * p.ck + e) * p.cld + c));
+        return s;
+    }
+    return ldf(p.cx, uint64_t(row) * p.cld + c);
+}
+float past(uint seq, uint tap, uint c) {
+    // tap 0 = oldest (t-3), 2 = newest (t-1); layout [3][totC]
+    uint totc = p.csstride / 3u;
+    return ldf(p.cstate, uint64_t(uint64_t(seq) * p.csstride + tap * totc + p.ccoff + c));
+}
+// conv.comp conv_out for one row `r` (relative index i in its sequence), returning the value stored in cy.
+float conv_row(uint r, uint r0, uint seq, int i, uint c) {
+    float xs[4];   // xs[k] = x[t-k]
+    for (int k = 0; k < 4; ++k) {
+        int j = i - k;
+        if (j >= 0) xs[k] = xin(r0 + uint(j), c);
+        else xs[k] = past(seq, uint(3 + j), c);
+    }
+    float o = 0.0;
+    for (uint j = 0u; j < 4u; ++j) o += xs[3u - j] * F32(p.cw).v[c * 4u + j];
+    uint64_t yi = uint64_t(r) * p.cld + c;
+    float res = (xs[0] + o) * p.cnorm;
+    if ((p.cflags & 1u) != 0u) res = ldf(p.cy, yi) + res;
+    stf(p.cy, yi, res);
+    return res;
+}
+// conv.comp mode-2 state commit, one invocation per (sequence, channel) at the sequence's last batch row.
+void commit(uint r0, uint seq, uint nseq, uint c) {
+    float h[3];
+    for (uint k = 0u; k < 3u; ++k) {
+        // new tap k holds x at relative index nseq - 3 + k
+        int j = int(nseq) - 3 + int(k);
+        if (j >= 0) h[k] = xin(r0 + uint(j), c);
+        else h[k] = past(seq, uint(int(k) + int(nseq)), c);
+    }
+    uint totc = p.csstride / 3u;
+    for (uint k = 0u; k < 3u; ++k)
+        stf(p.cstate, uint64_t(uint64_t(seq) * p.csstride + k * totc + p.ccoff + c), h[k]);
+}
+// conv.comp mode-2 L-006 history: 3 pre-batch taps then the batch inputs [seq][3 + nseq][totC].
+void capture(uint seq, uint r0, uint nseq, uint c) {
+    uint totc = p.csstride / 3u;
+    uint64_t hb = p.chist + uint64_t(seq) * 11u * totc * 4u;
+    for (uint k = 0u; k < 3u; ++k) stf(hb, k * totc + p.ccoff + c, past(seq, k, c));
+    for (uint j = 0u; j < nseq; ++j) stf(hb, (3u + j) * totc + p.ccoff + c, xin(r0 + j, c));
+}
+
+// mix_a.comp body for one row. `xout` replaces the b.x state slot (p.st[s] == p.cy) when `fused`.
+void mix_row(uint r, uint i, bool in_, float xout, bool fused) {
+    uint t = gl_LocalInvocationID.x;
+    float v[6], qv[4];
+    for (uint s = 0u; s < 6u; ++s)
+        v[s] = in_ && s < p.ns ? (fused && p.st[s] == p.cy ? xout : ldf(p.st[s], uint64_t(uint64_t(r) * p.D + i))) : 0.0;
+    for (uint qi = 0u; qi < 4u; ++qi) qv[qi] = in_ && qi < p.nq ? F32(p.q).v[qi * p.D + i] : 0.0;
+    float a[60];
+    for (uint s = 0u; s < 6u; ++s) {
+        for (uint s2 = 0u; s2 < 6u; ++s2) a[s * 6u + s2] = s2 >= s ? v[s] * v[s2] : 0.0;
+        for (uint qi = 0u; qi < 4u; ++qi) a[36u + s * 4u + qi] = v[s] * qv[qi];
+    }
+    for (uint k = 0u; k < 60u; ++k) a[k] = subgroupAdd(a[k]);
+    if (subgroupElect()) for (uint k = 0u; k < 60u; ++k) red[gl_SubgroupID][k] = a[k];
+    barrier();
+    if (t < 60u) {
+        float s = 0.0;
+        for (uint w = 0u; w < gl_NumSubgroups; ++w) s += red[w][t];
+        stf(p.part, uint64_t((uint64_t(r) * gl_NumWorkGroups.y + gl_WorkGroupID.y) * 60u + t), s);
+    }
+}
+
+void main() {
+    uint sl = gl_WorkGroupID.y;
+    uint t = gl_LocalInvocationID.x;
+    uint i = sl * 256u + t;
+    bool in_ = i < p.D;
+    uint nrows = tick_n(p.tick);
+    // grid.x == 1: one channel tile workgroup handles the whole (single) sequence run.
+    if (gl_WorkGroupID.x != 0u || nrows == 0u) return;
+    uint seq = row_seq(p.tick, 0u), r0 = row_r0(p.tick, 0u), nseq = row_nseq(p.tick, 0u);
+    if (nrows == 1u) {
+        // n == 1 fast path: one row per sequence.
+        float xout = 0.0;
+        bool fused = false;
+        if (in_ && nseq == 1u) {
+            if (p.chist != 0u) capture(seq, r0, nseq, i);
+            xout = conv_row(0u, 0u, seq, 0, i);
+            commit(0u, seq, 1u, i);
+            fused = true;
+        }
+        mix_row(0u, i, in_, xout, fused);
+    } else {
+        // n in 2..8, one sequence of `nseq` rows (speculative verify). conv.comp mode 2 order: capture, all
+        // outputs, one commit; the per-row mix partials interleave because their inputs are row-local.
+        if (in_ && p.chist != 0u && nseq <= 8u) capture(seq, r0, nseq, i);
+        for (uint j = 0u; j < nseq; ++j) {
+            float xout = 0.0;
+            bool fused = false;
+            if (in_) {
+                xout = conv_row(r0 + j, r0, seq, int(j), i);
+                fused = true;
+            }
+            mix_row(r0 + j, i, in_, xout, fused);
+            // red[][] is reused by the next row: keep a slow subgroup from overwriting it under a fast reader.
+            barrier();
+        }
+        if (in_) commit(r0, seq, nseq, i);
+    }
+}
