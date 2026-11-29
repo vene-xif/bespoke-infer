@@ -138,9 +138,15 @@ pub struct Gpu {
     ext_host: ash::ext::external_memory_host::Device,
     ext_fd: ash::khr::external_memory_fd::Device,
     pipes: std::cell::RefCell<HashMap<(&'static str, Vec<u32>), Arc<Pipe>>>,
+    /// wave32 pipelines (P2.3 mix): separate cache so (name, spec) never collides with the wave64 pipeline
+    pipes32: std::cell::RefCell<HashMap<(&'static str, Vec<u32>), Arc<Pipe>>>,
     pub ts_period: f64,
     /// the device can run wave64 (GCN); otherwise its native subgroup size is used
     pub wave64: bool,
+    /// the device can run wave32 (requiredSubgroupSize = 32 pipelines; mix-only, decode P2.3)
+    pub wave32: bool,
+    /// maxComputeWorkGroupSize[0]: the autotuner skips workgroup sizes the device cannot run (WAVES = 16 needs 1024)
+    pub max_wg: u32,
 }
 
 /// Allocation-only clone: shares the device / queues / instance, gets a fresh (unused) pipeline cache.
@@ -163,8 +169,11 @@ impl Clone for Gpu {
             ext_host: self.ext_host.clone(),
             ext_fd: self.ext_fd.clone(),
             pipes: std::cell::RefCell::new(HashMap::new()),
+            pipes32: std::cell::RefCell::new(HashMap::new()),
             ts_period: self.ts_period,
             wave64: self.wave64,
+            wave32: self.wave32,
+            max_wg: self.max_wg,
         }
     }
 }
@@ -257,11 +266,14 @@ impl Gpu {
         let mem_props = unsafe { ii.get_physical_device_memory_properties(pdev) };
         let ext_host = ash::ext::external_memory_host::Device::new(ii, &device);
         let ext_fd = ash::khr::external_memory_fd::Device::new(ii, &device);
-        let ts_period = unsafe { ii.get_physical_device_properties(pdev) }.limits.timestamp_period as f64;
+        let props = unsafe { ii.get_physical_device_properties(pdev) };
+        let ts_period = props.limits.timestamp_period as f64;
+        let max_wg = props.limits.max_compute_work_group_size[0];
         let mut sgp = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sgp);
         unsafe { ii.get_physical_device_properties2(pdev, &mut p2) };
         let wave64 = sgp.min_subgroup_size <= 64 && sgp.max_subgroup_size >= 64;
+        let wave32 = sgp.min_subgroup_size <= 32 && sgp.max_subgroup_size >= 32;
         Ok(Gpu {
             inst: inst.clone(),
             idx,
@@ -278,8 +290,11 @@ impl Gpu {
             ext_host,
             ext_fd,
             pipes: Default::default(),
+            pipes32: Default::default(),
             ts_period,
             wave64,
+            wave32,
+            max_wg,
         })
     }
 
@@ -434,6 +449,49 @@ impl Gpu {
         unsafe { d.destroy_shader_module(module, None) };
         let p = Arc::new(Pipe { pipeline, layout, push_bytes, name });
         self.pipes.borrow_mut().insert(key, p.clone());
+        Ok(p)
+    }
+
+    /// Device runs a 32-lane wave (or a native size the wave32 shaders accept): `Gpu::pipe_w32` is usable.
+    pub fn supports_w32(&self) -> bool {
+        self.wave32
+    }
+
+    /// Pipeline for shader `name` with the subgroup forced to 32 (`requiredSubgroupSize = 32`), specialization
+    /// constants as in `Gpu::pipe`. Only for shaders written for a wave32 reduction tree (mix_a_32 / mix_b_32,
+    /// decode P2.3); every other shader keeps `Gpu::pipe` and wave64. Cached apart from `pipe` so the same
+    /// (name, spec) never collides with the wave64 pipeline. Errors when the device has no 32-lane subgroup,
+    /// which is why callers must gate on `supports_w32()`.
+    pub fn pipe_w32(&self, name: &'static str, spec: &[u32]) -> Result<Arc<Pipe>> {
+        ensure!(self.wave32, "{}: device cannot force a 32-lane subgroup", self.name);
+        let key = (name, spec.to_vec());
+        if let Some(p) = self.pipes32.borrow().get(&key) {
+            return Ok(p.clone());
+        }
+        let spirv = crate::spirv::get(name);
+        let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let d = &self.device;
+        let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)? };
+        let push_bytes = 256u32;
+        let ranges = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(push_bytes)];
+        let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None)? };
+        let entries: Vec<vk::SpecializationMapEntry> =
+            (0..spec.len()).map(|i| vk::SpecializationMapEntry::default().constant_id(i as u32).offset(4 * i as u32).size(4)).collect();
+        let data: Vec<u8> = spec.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
+        let mut sg = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main")
+            .specialization_info(&si)
+            .push_next(&mut sg);
+        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+        let pipeline = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &info, None) }
+            .map_err(|(_, e)| anyhow!("pipeline {name} (wave32) {spec:?}: {e}"))?[0];
+        unsafe { d.destroy_shader_module(module, None) };
+        let p = Arc::new(Pipe { pipeline, layout, push_bytes, name });
+        self.pipes32.borrow_mut().insert(key, p.clone());
         Ok(p)
     }
 
@@ -629,9 +687,12 @@ pub fn mmv6_spec(fmt: u32, moe: bool, k: usize, waves: u32) -> Vec<u32> {
     mmv6_spec_tl(fmt, moe, k, waves, None, false)
 }
 
-/// mmv6 specialization with an explicit codebook-in-LDS choice (autotune explores both for the IQ formats).
-/// `sorted`: ids[64 + z] holds moe_pair_order's stable permutation (only for MoE pipelines with <= 64 pairs).
-pub fn mmv6_spec_tl(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bool>, sorted: bool) -> Vec<u32> {
+/// mmv6 specialization with the full autotune axis (decode wave 1): `waves` up to 16 (workgroup size 64 * waves must
+/// fit `Gpu::max_wg`), `unr` 0 = rolled superblock loop ([[dont_unroll]]) / 1 = compiler-unrolled, `xlds` 2 = x padded
+/// in LDS / 0 = global reads, `situ` = fused MoE gate_up SiTU epilogue (wave64; a wave covers RPW/2 gate/up pairs, so
+/// the grid sized for the full 2*ff rows is unchanged). Every (waves, tlds, unr, xlds) combination keeps the exact
+/// per-row FMA reduction order: all variants are bit-identical.
+pub fn mmv6_spec_full(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bool>, unr: u32, xlds: u32, sorted: bool, situ: bool) -> Vec<u32> {
     vec![
         fmt,
         moe as u32,
@@ -639,14 +700,21 @@ pub fn mmv6_spec_tl(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bool
         tlds.unwrap_or((6..=11).contains(&fmt)) as u32,
         waves,
         64 * waves,
+        unr,
         0,
-        0,
-        2,
+        xlds,
         0,
         mmv6_rpw(fmt, k) as u32,
         if moe && sorted { 1 } else { 0 },
-        0, // SITU (constant_id 12); fused MoE gate_up pipelines flip this to 1
+        situ as u32, // SITU (constant_id 12); fused MoE gate_up pipelines set this to 1
     ]
+}
+
+/// mmv6 specialization with an explicit codebook-in-LDS choice (autotune explores both for the IQ formats).
+/// `sorted`: ids[64 + z] holds moe_pair_order's stable permutation (only for MoE pipelines with <= 64 pairs).
+/// The pre-wave-1 defaults: UNR = 0 (rolled loop), XLDS = 2 (x padded in LDS), no SiTU.
+pub fn mmv6_spec_tl(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bool>, sorted: bool) -> Vec<u32> {
+    mmv6_spec_full(fmt, moe, k, waves, tlds, 0, 2, sorted, false)
 }
 
 /// Little-endian push constants with scalar layout (u64 aligned to 8, 32-bit to 4).
@@ -690,7 +758,8 @@ pub struct Rec {
     pub on_step: Option<Box<dyn FnMut(&'static str) -> Result<()>>>,
     prof: Option<(vk::QueryPool, Vec<&'static str>)>,
     pub tag: Option<&'static str>,
-    /// inside a group, dispatches are independent: no barrier between them (one at group_end)
+    /// inside a group, dispatches AND copies are independent: no barrier between them (one at group_end).
+    /// P1 (decode wave 1): a copy in a group must not read what a same-group dispatch writes, and vice versa.
     pub grouped: bool,
     /// a barrier is owed before the next command; writes since the last barrier came from (compute, transfer)
     pending: bool,
@@ -880,7 +949,11 @@ impl Rec {
         self.wrote.1 = true;
         let region = [vk::BufferCopy::default().src_offset((src.off + src_byte) as u64).dst_offset((dst.off + dst_byte) as u64).size(bytes as u64)];
         unsafe { g.device.cmd_copy_buffer(self.cb, src.buf, dst.buf, &region) };
-        self.barrier(g);
+        // P1 (decode wave 1): inside a group consecutive independent copies share the barrier at group_end
+        // (same rule as dispatch); the next command outside the group still syncs.
+        if !self.grouped || self.step.is_some() {
+            self.barrier(g);
+        }
         self.stamp(g, "copy");
         self.dispatches += 1;
         self.maybe_step(g, "copy");

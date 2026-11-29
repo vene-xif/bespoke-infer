@@ -9,11 +9,14 @@ use std::collections::BTreeMap;
 
 /// Kernel choice for a mat-vec: 0 = mmv (one row per wave, global loads), 1..=64 = mmv3 with that many rows per
 /// workgroup, 100 + r = mmv4 (batch 1, x reused across r rows), 1000 + 10 r + i = persistent mmv4 with
-/// PERSIST_WGS[i] workgroups looping over the (row block, pair) items; 3000 + waves = mmv6 (batch 1, F32 / BF16 / expert
+/// PERSIST_WGS[i] workgroups looping over the (row block, pair) items; 3000 + 100 * flags + waves = mmv6 (batch 1,
+/// F32 / BF16 / expert
 /// formats IQ2_* / IQ3_XXS / IQ4_NL / NVFP4: 8 lanes
 /// per row, a lane per 32-weight group, x padded in shared memory; 2 or 4 lanes per row at K = 64 / 128, and at
-/// K % 256 != 0 multiples of 128 (L-004, K = 1152 experts)) with `waves` waves per workgroup; 3100 + waves = the
-/// same with the codebook read through the cache instead of copied to LDS (L-004).
+/// K % 256 != 0 multiples of 128 (L-004, K = 1152 experts)) with `waves` (1 / 2 / 4 / 8 / 16, decode wave 1) waves
+/// per workgroup and specialization flags (decode wave 1): bit 0 = codebook read through the cache instead of copied
+/// to LDS (L-004; the legacy `3100 + waves` is exactly flags = 1), bit 1 = x read globally instead of from padded LDS
+/// (XLDS = 0), bit 2 = compiler-unrolled superblock loop (UNR = 1; default rolled). 4000 + waves = mmv7.
 pub type Choice = u32;
 
 pub const PERSIST_WGS: [u32; 3] = [72, 144, 288];
@@ -31,26 +34,50 @@ pub fn mmv6_min_wgs(t: &Tensor, ch: Choice, pairs: u32, min_wgs: u32) -> Choice 
     if min_wgs == 0 || !(3000..4000).contains(&ch) {
         return ch;
     }
-    let base = if ch >= 3100 { 3100 } else { 3000 };
-    let wv = ch - base;
+    // decode wave 1 encoding: ch = 3000 + flags * 100 + waves; keep the flags, lower the waves digit
+    let wv = ch % 100;
+    let keep = ch - wv;
     let rpw = gpu::mmv6_rpw(t.fmt, t.k()) as u32;
+    // the SITU=1 grid is identical (a wave covers RPW/2 row pairs, so a grid sized for the full rows still fits)
     let wgs = |w: u32| (t.rows().div_ceil((rpw * w) as usize) as u32).saturating_mul(pairs);
     if wgs(wv) >= min_wgs {
         return ch;
     }
     for w in 1..wv {
         if wgs(w) >= min_wgs {
-            return base + w;
+            return keep + w;
         }
     }
-    base + 1
+    keep + 1
 }
 
-/// (pipeline spec, grid) of an mmv6 choice
+/// (pipeline spec, grid) of an mmv6 choice (`c = 3000 + flags * 100 + waves`, see `Choice`)
 pub fn mmv6_choice(t: &Tensor, moe: bool, c: Choice, pairs: u32, sorted: bool) -> (Vec<u32>, (u32, u32, u32)) {
-    let (wv, tlds) = if c >= 3100 { (c - 3100, Some(false)) } else { (c - 3000, None) };
+    mmv6_choice_s(t, moe, c, pairs, sorted, false)
+}
+
+/// (pipeline spec, grid) of an mmv6 choice for the fused SiTU epilogue (SITU = 1, MoE gate_up only): the caller
+/// pushes the gate row count (`rows / 2`) as M / ldy; the grid is the same as unfused (a wave covers RPW/2 pairs).
+pub fn mmv6_choice_situ(t: &Tensor, c: Choice, pairs: u32, sorted: bool) -> (Vec<u32>, (u32, u32, u32)) {
+    mmv6_choice_s(t, true, c, pairs, sorted, true)
+}
+
+fn mmv6_choice_s(t: &Tensor, moe: bool, c: Choice, pairs: u32, sorted: bool, situ: bool) -> (Vec<u32>, (u32, u32, u32)) {
+    let wv = c % 100;
+    let flags = (c - 3000) / 100;
     let wgs = t.rows().div_ceil(gpu::mmv6_rpw(t.fmt, t.k()) * wv as usize) as u32;
-    (gpu::mmv6_spec_tl(t.fmt, moe, t.k(), wv, tlds, sorted), (wgs.min(32768), wgs.div_ceil(32768), if moe { pairs } else { 1 }))
+    let spec = gpu::mmv6_spec_full(
+        t.fmt,
+        moe,
+        t.k(),
+        wv,
+        if flags & 1 != 0 { Some(false) } else { None },
+        if flags & 4 != 0 { 1 } else { 0 },
+        if flags & 2 != 0 { 0 } else { 2 },
+        sorted,
+        situ,
+    );
+    (spec, (wgs.min(32768), wgs.div_ceil(32768), if moe { pairs } else { 1 }))
 }
 
 /// (pipeline spec, workgroup grid) of an mmv4 choice for `items` (row blocks x pairs) work items
@@ -97,10 +124,14 @@ fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crat
 }
 
 /// Bump when the candidate set changes, so cached choices are re-tuned.
-const CANDIDATES_VERSION: u32 = 19;
+/// 20: decode wave 1 - mmv6 flags (XLDS / UNR) and WAVES = 16 in the candidate set; `situ` keys for the fused
+/// gate_up epilogue get their own tuned choice.
+const CANDIDATES_VERSION: u32 = 20;
 
-pub fn key(t: &Tensor, moe: bool, nb: u32) -> String {
-    format!("v{CANDIDATES_VERSION}-f{}-k{}-m{}-rb{}-{}-nb{}", t.fmt, t.k(), t.rows(), t.row_bytes, if moe { "moe" } else { "dense" }, nb)
+/// Tune key; `situ` = the fused MoE gate_up SiTU choice (mmv6 SITU = 1 only, so it tunes separately:
+/// a non-SITU best choice need not be best with the fused epilogue).
+pub fn key(t: &Tensor, moe: bool, nb: u32, situ: bool) -> String {
+    format!("v{CANDIDATES_VERSION}-f{}-k{}-m{}-rb{}-{}-nb{}{}", t.fmt, t.k(), t.rows(), t.row_bytes, if moe { "moe" } else { "dense" }, nb, if situ { "-situ" } else { "" })
 }
 
 impl Tune {
@@ -129,7 +160,9 @@ impl Tune {
 }
 
 /// Time candidates for tensor `t` (dense with `nb` rows, or expert mode with 8 pairs) and return the fastest choice.
-pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -> Result<Choice> {
+/// `situ` (decode wave 1): only mmv6 candidates, dispatched with SITU = 1 (`M` = gate rows, like the engine's fused
+/// gate_up push). An mmv6-ineligible situ tensor returns 0, which makes the engine fall back to mmv_moe + situ.
+pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, situ: bool) -> Result<Choice> {
     let mut a = Arena::new(Place::DeviceOnly, 0);
     let mut h = Arena::new(Place::Device, 0);
     let k = t.k();
@@ -156,20 +189,30 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -
     // because tune_one's 8 back-to-back dispatches run the tensor warm in the 128 MB Infinity Cache and flatter the
     // LDS-staging kernels. It measured 0.2-0.3 ms/step SLOWER in the engine than the open candidate set (the k / v
     // projection asymmetry that motivated it is not a kernel-choice effect: both shapes share one tune key).
-    let mut cands: Vec<Choice> = vec![0];
-    for r in [4u32, 8, 16] {
-        if r as usize * ((t.row_bytes + 7) / 4) <= 8192 {
-            cands.push(r);
+    let mut cands: Vec<Choice> = if situ { Vec::new() } else { vec![0] };
+    if !situ {
+        for r in [4u32, 8, 16] {
+            if r as usize * ((t.row_bytes + 7) / 4) <= 8192 {
+                cands.push(r);
+            }
         }
     }
     if mmv6_cand {
-        for wv in [1u32, 2, 4, 8] {
-            cands.push(3000 + wv);
-        }
-        // IQ2/IQ3 formats default to the codebook copied into LDS; explore reading it through the cache (3100 + wv)
-        if (6..=9).contains(&t.fmt) {
-            for wv in [1u32, 2, 4, 8] {
-                cands.push(3100 + wv);
+        // decode wave 1: waves up to 16 (needs workgroup size 64 * waves <= maxComputeWorkGroupSize[0], 1024 on the
+        // RX 6900 XT) x XLDS (padded-LDS x vs global reads) x UNR (rolled vs unrolled superblock loop) x, for the
+        // IQ2/IQ3 formats, TLDS (codebook copied into LDS vs read through the cache, L-004). All bit-identical.
+        let tlds_bits: &[u32] = if (6..=9).contains(&t.fmt) { &[0, 1] } else { &[0] };
+        for wv in [1u32, 2, 4, 8, 16] {
+            if 64 * wv > g.max_wg {
+                continue;
+            }
+            for xbit in [0u32, 2] {
+                // flags bits: 1 = TLDS off, 2 = XLDS 0, 4 = UNR 1
+                for ubit in [0u32, 4] {
+                    for tb in tlds_bits {
+                        cands.push(3000 + (xbit | ubit | tb) * 100 + wv);
+                    }
+                }
             }
         }
     }
@@ -177,14 +220,14 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -
     // all shapes) is deterministic and bit-clean here, and the tuner only ever keeps it when it times faster.
     // `CHERRY_MMV7=0` (or the old `AUX_MMV7=0`) opts out; on aux1 the kernel was nondeterministic in-engine
     // (run-to-run different logits on 2+ row batches although bitwise stable alone; cause open - aux LOG L-021).
-    if nb > 1 && !moe && gpu::mmv7_fmt(t.fmt) && t.k() % 256 == 0
+    if !situ && nb > 1 && !moe && gpu::mmv7_fmt(t.fmt) && t.k() % 256 == 0
         && [std::env::var("CHERRY_MMV7"), std::env::var("AUX_MMV7")].iter().flatten().all(|v| v != "0")
     {
         for wv in [1u32, 2, 4, 8, 16] {
             cands.push(4000 + wv);
         }
     }
-    if nb == 1 || moe {
+    if !situ && (nb == 1 || moe) {
         for r in [4u32, 8, 16] {
             let sp = gpu::mmv4_spec(t.row_bytes, k, r as usize);
             if (sp[0] * sp[1]) as usize * 4 <= 28 * 1024 && sp[2] <= 4 {
@@ -200,12 +243,18 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64) -
                 mmv7_choice(t, nb, c)
             } else if c >= 3000 {
                 // tune_one's synthetic ids hold 64 routing entries with no ids[64+] permutation scratch.
-                mmv6_choice(t, moe, c, pairs, false)
+                if situ {
+                    mmv6_choice_situ(t, c, pairs, false)
+                } else {
+                    mmv6_choice(t, moe, c, pairs, false)
+                }
             } else {
                 mmv4_choice(t, moe, c, pairs)
             };
             let p = g.pipe(if c >= 4000 { "mmv7" } else if c >= 3000 { "mmv6" } else { "mmv4" }, &spec)?;
-            let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, m, if moe { pairs } else { nb });
+            // situ: M / ldy = the gate row count (rows / 2), like the engine's fused push; beta / lb ride last
+            let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, if situ { m / 2 } else { m }, if moe { pairs } else { nb });
+            let push = if situ { push.f(1.0).f(0.0) } else { push };
             let mut rec = Rec::new(g, false)?;
             rec.begin(g, true)?;
             for _ in 0..8 {

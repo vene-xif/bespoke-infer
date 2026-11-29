@@ -1,0 +1,245 @@
+#version 460
+// Bit-exact MoE weight dedup for speculative verify (P5, playbook §5.3).
+//
+// One workgroup = (row tile, unique-expert item). The item's expert weight bytes are loaded and decoded ONCE
+// per lane/group; the resulting raw fields / codebook vectors feed all pairs in the item's list. Every pair
+// keeps its own activation rows and its own accumulator, so the per-pair FP operation sequence is exactly
+// mmv6.comp's: group_dot's internal order, the 4/2/1 subgroup Xor reductions, expert scale and SiTU.
+// No addition ever crosses pairs: dedup writes each original pair's row at its original index.
+// Pair loops are bounded by the workgroup-uniform `pair_count`, not by MAXR: inactive pair slots
+// execute zero dequant/dot work and zero subgroup reductions (no lane divergence inside a WG).
+//
+// Dispatch: indirect via items[1..3] = (row_tiles, n_items, 1); gl_WorkGroupID.y selects the item.
+//   items[0]       = number of items (built by moe_route / router tail)
+//   items[4+3*it]  = expert id
+//   items[5+3*it]  = offset into pair_list
+//   items[6+3*it]  = pair count, 1 .. MAXR (host splits larger experts into chunks)
+//   pair_list[off+p] = original routed pair index (0 .. n*top_k-1)
+//
+// Push constants: mmv6's 112-byte layout with `ids` unused (items supersede it), plus items/list addresses:
+//   u64 w, x, y, tick, ids(unused), scale; u32 row_bytes, K, M, n, ldx, ldy, xdiv, expert_bytes, b0, acc;
+//   f32 alpha; u32 nmul; u64 tabs; f32 beta, lb; u64 items, list.
+// Only w, x, y, scale, tabs, row_bytes, M, ldx, ldy, xdiv, expert_bytes, acc, alpha, beta, lb, items, list
+// are read; the other fields stay for push-layout parity with mmv6.
+//
+// Specialization: [FMT, G, TLDS, WAVES, WG, RPW, SITU, MAXR, UNR] where WG = 64*WAVES.
+// SITU=1 consumes wave64 lane halves as gate (0..31) / up (32..63) for the same output row pair; RPW=8.
+// SITU=0 is the down projection; RPW=16. Codebook staging (TLDS) mirrors mmv6, except FMT 10/11 always stage TF
+#include "dq.glsl"
+#include "situ.glsl"
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x_id = 4) in;
+layout(constant_id = 0) const uint FMT = 9u;   // IQ3_XXS; 2 Q8_0, 3 Q4_K, 4 Q5_K, 5 Q6_K, 6/7/8 IQ2, 10 IQ4_NL, 11 NVFP4
+layout(constant_id = 1) const uint G = 72u;    // K / 32
+layout(constant_id = 2) const uint TLDS = 1u;  // codebook in LDS (IQ formats)
+layout(constant_id = 3) const uint WAVES = 4u;
+layout(constant_id = 4) const uint WG = 256u;  // = 64 * WAVES, host sets both
+layout(constant_id = 5) const uint RPW = 8u;   // 8 gate_up (SITU=1), 16 down (SITU=0)
+layout(constant_id = 6) const uint SITU = 1u;  // 1: fused gate_up + SiTU, 0: down / unfused
+layout(constant_id = 7) const uint MAXR = 4u;  // max pairs per item: 2, 4 or 8
+layout(constant_id = 8) const uint UNR = 1u;  // 0: keep the superblock loop rolled (instruction cache), as in mmv6
+
+const uint GRID_N = FMT == 6u ? 512u : FMT == 7u ? 1024u : FMT == 8u ? 2048u : FMT == 9u ? 256u : 288u;
+const uint KS_OFF = GRID_N;
+// NVFP4 / IQ4_NL always stage TF: with TLDS = 0, RADV contracts ue4m3's FMA differently at MAXR = 8 than in
+// mmv6, giving 1-4 ULP output differences. The staged values are bit-identical to both mmv6 TLDS choices.
+const bool CTLDS = TLDS != 0u || FMT >= 10u;
+shared uint WT[CTLDS ? GRID_N + 128u : 1u];
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16b { uint16_t v[]; };
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, y, tick, ids, scale;
+    uint row_bytes, K, M, n, ldx, ldy, xdiv, expert_bytes, b0, acc;
+    float alpha;
+    uint nmul;
+    uint64_t tabs;
+    float beta, lb;
+    uint64_t items, list;
+} p;
+
+uint64_t g_x;
+uint g_tlo;
+// Per-invocation state: one accumulator and one activation row index per routed pair of this item.
+// Sized for the largest pair-count specialization, not just this pipeline's MAXR: functions 1..8
+// are all present in SPIR-V, so acc[]/xrow[] must cover every compile-time instance.
+float acc[8];
+uint xrow[8];
+
+vec4 xvAt(uint64_t base, uint i) { return V4(base).v[i]; }
+vec4 cvb(uint q) { return vec4(float(q & 255u), float((q >> 8) & 255u), float((q >> 16) & 255u), float(q >> 24)); }
+vec4 cvs(uint q) { return vec4(float(bitfieldExtract(int(q), 0, 8)), float(bitfieldExtract(int(q), 8, 8)), float(bitfieldExtract(int(q), 16, 8)), float(int(q) >> 24)); }
+float TF(uint i) {
+    if (CTLDS) return uintBitsToFloat(WT[i]);
+    return i < 32u ? uintBitsToFloat(U32(p.tabs).v[T_IQ4NL + i]) : ue4m3(i - 32u);
+}
+uint TB(uint i) {
+    if (CTLDS) return WT[i];
+    return i < GRID_N ? U32(p.tabs).v[g_tlo + i] : U32(p.tabs).v[T_KSIGNS + (i - KS_OFF)];
+}
+uint u8a(uint64_t a) { return uint(U8(a).v[0]); }
+uint u16a(uint64_t a) { return uint(U16b(a).v[0]); }
+uint u32h(uint64_t a) { return u16a(a) | (u16a(a + 2u) << 16); }
+float h16(uint64_t a) { return unpackHalf2x16(u16a(a)).x; }
+uvec2 kscale(uint S0, uint S1, uint S2, uint is) {
+    uint q[3] = uint[](S0, S1, S2);
+    #define KB(i) ((q[(i) >> 2] >> (8u * ((i) & 3u))) & 255u)
+    if (is < 4u) return uvec2(KB(is) & 63u, KB(is + 4u) & 63u);
+    return uvec2((KB(is + 4u) & 15u) | ((KB(is - 4u) >> 6) << 4), (KB(is + 4u) >> 4) | ((KB(is) >> 6) << 4));
+    #undef KB
+}
+uvec2 ld8(uint64_t a) {
+    uint mis = uint(a & 3ul);
+    U32 w = U32(a - mis);
+    uint w0 = w.v[0], w1 = w.v[1], w2 = w.v[2];
+    return mis == 0u ? uvec2(w0, w1) : uvec2((w0 >> 16) | (w1 << 16), (w1 >> 16) | (w2 << 16));
+}
+uvec2 ld8e(uint64_t a) {
+    uint mis = uint(a & 3ul);
+    U32 w = U32(a - mis);
+    uint w0 = w.v[0], w1 = w.v[1];
+    if (mis == 0u) return uvec2(w0, w1);
+    uint w2 = w.v[2];
+    return uvec2((w0 >> 16) | (w1 << 16), (w1 >> 16) | (w2 << 16));
+}
+
+// mmv6's gd() with SGN = 0 and KO = 0: sign masks go on x, then the same two dot() calls.
+float gd(uint lo, uint hi, uint s, vec4 a, vec4 b) {
+    vec4 sa = uintBitsToFloat(floatBitsToUint(a) ^ (uvec4(s << 31, s << 30, s << 29, s << 28) & 0x80000000u));
+    vec4 sb = uintBitsToFloat(floatBitsToUint(b) ^ (uvec4(s << 27, s << 26, s << 25, s << 24) & 0x80000000u));
+    return dot(vec4(float(lo & 255u), float((lo >> 8) & 255u), float((lo >> 16) & 255u), float(lo >> 24)), sa)
+         + dot(vec4(float(hi & 255u), float((hi >> 8) & 255u), float((hi >> 16) & 255u), float(hi >> 24)), sb);
+}
+
+// Decode group g of `row` once, then add mmv6's group_dot result to each pair's accumulator in pair order.
+// Raw fields, codebook words and dequant vectors are hoisted out of the pair loop; the FP expression for
+// each pair (`rp`) is character-for-character mmv6's `r`, and `acc[p] += rp` is mmv6's `acc += group_dot`.
+// Pair-count specialization: a runtime pair loop or a branch inside the dot loop changes RADV's
+// FMA contraction and breaks bit-identity. PAIR_N is therefore a preprocessor constant per instance.
+#define PAIR_N 1u
+void group_dot_shared_1(uint64_t row, uint g) {
+#include "mmv6_moe_dedup_body.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 2u
+void group_dot_shared_2(uint64_t row, uint g) {
+#include "mmv6_moe_dedup_body.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 3u
+void group_dot_shared_3(uint64_t row, uint g) {
+#include "mmv6_moe_dedup_body.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 4u
+void group_dot_shared_4(uint64_t row, uint g) {
+#include "mmv6_moe_dedup_body.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 5u
+void group_dot_shared_5(uint64_t row, uint g) {
+#include "mmv6_moe_dedup_body.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 6u
+void group_dot_shared_6(uint64_t row, uint g) {
+#include "mmv6_moe_dedup_body.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 7u
+void group_dot_shared_7(uint64_t row, uint g) {
+#include "mmv6_moe_dedup_body.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 8u
+void group_dot_shared_8(uint64_t row, uint g) {
+#include "mmv6_moe_dedup_body.glsl"
+}
+#undef PAIR_N
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t & 63u, wave = t >> 6;
+    const uint LPR = 64u / RPW;
+    const bool PAIRED = SITU != 0u;
+    const uint RPP = PAIRED ? RPW / 2u : RPW;
+    uint it = gl_WorkGroupID.y;
+    GU32 its = GU32(p.items);
+    if (it >= its.v[0]) return;                    // workgroup-uniform; before any barrier
+    uint e = its.v[4u + 3u * it];
+    uint off = its.v[5u + 3u * it];
+    uint pair_count = its.v[6u + 3u * it];
+    uint row0 = (gl_WorkGroupID.x * WAVES + wave) * RPP;
+
+    g_tlo = FMT == 6u ? T_IQ2XXS : FMT == 7u ? T_IQ2XS : FMT == 8u ? T_IQ2S : T_IQ3XXS;
+    if (CTLDS) {
+        if (FMT <= 9u) {
+            for (uint i = t; i < GRID_N; i += WG) WT[i] = U32(p.tabs).v[g_tlo + i];
+            if (t < 128u) WT[KS_OFF + t] = U32(p.tabs).v[T_KSIGNS + t];
+        } else {
+            for (uint i = t; i < 32u; i += WG) WT[i] = U32(p.tabs).v[T_IQ4NL + i];
+            for (uint i = t; i < 256u; i += WG) WT[32u + i] = floatBitsToUint(ue4m3(i));
+        }
+        barrier();
+    }
+
+    uint upper = PAIRED ? lane >> 5 : 0u;          // 0 = gate, 1 = up (wave64 only)
+    uint rr = PAIRED ? lane & 31u : lane;
+    uint row = row0 + rr / LPR, ib = rr & (LPR - 1u);
+    uint64_t wbase = p.w + uint64_t(e) * p.expert_bytes;
+    float escale = F32(p.scale).v[e];
+    uint xd = p.xdiv > 1u ? p.xdiv : 1u;
+    for (uint q = 0u; q < MAXR; ++q) {
+        uint pi = q < pair_count ? GU32(p.list).v[off + q] : 0u;
+        xrow[q] = pi / xd;                          // pair -> activation row (8 experts per token in gate_up)
+        acc[q] = 0.0;
+    }
+
+    if (row < p.M) {
+        uint64_t wr = wbase + uint64_t(PAIRED ? row + upper * p.M : row) * p.row_bytes;
+        // Same g = ib; g < G; g += LPR order as mmv6, with the same UNR toggle.
+        // Workgroup-uniform pair_count picks one compile-time-unrolled dot body: inactive slots
+        // execute ZERO dots while every active pair keeps mmv6's exact FP operation sequence.
+        if (UNR != 0u) {
+            if      (pair_count == 1u) for (uint g = ib; g < G; g += LPR) group_dot_shared_1(wr, g);
+            else if (pair_count == 2u) for (uint g = ib; g < G; g += LPR) group_dot_shared_2(wr, g);
+            else if (pair_count == 3u && MAXR >= 3u) for (uint g = ib; g < G; g += LPR) group_dot_shared_3(wr, g);
+            else if (pair_count == 4u && MAXR >= 4u) for (uint g = ib; g < G; g += LPR) group_dot_shared_4(wr, g);
+            else if (pair_count == 5u && MAXR >= 5u) for (uint g = ib; g < G; g += LPR) group_dot_shared_5(wr, g);
+            else if (pair_count == 6u && MAXR >= 6u) for (uint g = ib; g < G; g += LPR) group_dot_shared_6(wr, g);
+            else if (pair_count == 7u && MAXR >= 7u) for (uint g = ib; g < G; g += LPR) group_dot_shared_7(wr, g);
+            else if (pair_count == 8u && MAXR >= 8u) for (uint g = ib; g < G; g += LPR) group_dot_shared_8(wr, g);
+        } else {
+            if      (pair_count == 1u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_1(wr, g);
+            else if (pair_count == 2u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_2(wr, g);
+            else if (pair_count == 3u && MAXR >= 3u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_3(wr, g);
+            else if (pair_count == 4u && MAXR >= 4u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_4(wr, g);
+            else if (pair_count == 5u && MAXR >= 5u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_5(wr, g);
+            else if (pair_count == 6u && MAXR >= 6u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_6(wr, g);
+            else if (pair_count == 7u && MAXR >= 7u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_7(wr, g);
+            else if (pair_count == 8u && MAXR >= 8u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_8(wr, g);
+        }
+    }
+    // Identical 4/2/1 reduction per pair; each Xor consumes the result of the previous one.
+    if (LPR >= 8u) for (uint q = 0u; q < MAXR; ++q) acc[q] += subgroupShuffleXor(acc[q], 4u);
+    if (LPR >= 4u) for (uint q = 0u; q < MAXR; ++q) acc[q] += subgroupShuffleXor(acc[q], 2u);
+    if (LPR >= 2u) for (uint q = 0u; q < MAXR; ++q) acc[q] += subgroupShuffleXor(acc[q], 1u);
+
+    for (uint q = 0u; q < MAXR; ++q) {
+        // Called for every q in uniform control flow (all lanes, including inactive pairs).
+        float mate = PAIRED ? subgroupShuffleXor(acc[q], 32u) : 0.0;
+        if (q >= pair_count || ib != 0u || row >= p.M) continue;
+        uint pi = GU32(p.list).v[off + q];
+        uint64_t ya = p.y + (uint64_t(pi) * p.ldy + row) * 4u;
+        if (PAIRED) {
+            // Same post-scale and situ_act expression as mmv6; both lane halves write the identical value.
+            float o = p.acc == 2u ? p.alpha * tanh_s(acc[q] * escale / p.alpha) : p.alpha * acc[q] * escale;
+            float om = p.acc == 2u ? p.alpha * tanh_s(mate * escale / p.alpha) : p.alpha * mate * escale;
+            F32(ya).v[0] = situ_act(upper == 0u ? o : om, upper == 0u ? om : o, p.beta, p.lb);
+        } else {
+            float o = p.acc == 2u ? p.alpha * tanh_s(acc[q] * escale / p.alpha) : p.alpha * acc[q] * escale;
+            if (p.acc == 1u) o += F32(ya).v[0];
+            F32(ya).v[0] = o;
+        }
+    }
+}

@@ -1,0 +1,558 @@
+#version 460
+// v6: v5 numerics and push-constant ABI, byte-packed FP4 tables, and TK=32/64 two-block staging.
+// RM=4,RN=8 is the 64x128 wide tile; RM=8,RN=4 is the 128x64 MoE tile.
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "dq.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint FMT = 0u;
+layout(constant_id = 1) const uint MOE = 0u;
+layout(constant_id = 2) const uint TX = 16u;
+layout(constant_id = 3) const uint RN = 4u;
+layout(constant_id = 4) const uint TK = 64u;
+layout(constant_id = 5) const uint KS = 1u;
+layout(constant_id = 6) const uint WSKIP = 1u;
+layout(constant_id = 7) const uint RAW = 0u;
+layout(constant_id = 8) const uint KO = 0u;
+layout(constant_id = 9) const uint XQ = 1u;
+layout(constant_id = 10) const uint RM = 8u;
+const uint TY = 256u / TX;
+const uint TM = RM * TX;
+const uint TN = RN * TY;
+const bool HALF_SCALE = (FMT == FMT_Q6_K) || (FMT == FMT_NVFP4);
+const uint NK = TK / 32u;
+const uint K4 = 8u * NK;
+// TK=64 RAW needs one buffer to stay below 32 KiB; dense formats keep stage/dot overlap.
+const uint BUF = RAW != 0u ? (RN > 4u ? 1u : (TK > 32u ? 1u : 2u)) : 2u;
+
+shared int   Wi[BUF][K4][TM];
+shared float Ws[BUF][HALF_SCALE ? 2u * NK : NK][TM];
+shared float Wm[FMT == FMT_Q4_K ? BUF : 1u][FMT == FMT_Q4_K ? NK * TM : 1u];
+shared int   Xi[BUF][K4][TN];
+shared float Xs[BUF][NK * TN];
+shared float Xsum[FMT == FMT_Q4_K ? BUF : 1u][FMT == FMT_Q4_K ? NK * TN : 1u];
+shared uint  WT[FMT == FMT_IQ3_XXS ? 384u : 1u];
+// Each table maps byte b to {low-nibble value, high-nibble value} in the low 16 bits.
+// LO indexes the first byte of a pair; HI indexes the second.
+shared int   FP4_LO[FMT == FMT_NVFP4 ? 256u : 1u];
+shared int   FP4_HI[FMT == FMT_NVFP4 ? 256u : 1u];
+
+const uint SBB = 98u;
+const uint RWW = ((SBB + 2u + 3u) / 4u) | 1u;
+shared uint RW[RAW != 0u ? TM * RWW : 1u];
+shared uint RMIS[RAW != 0u ? TM : 1u];
+uint rb8(uint r, uint o) { return (RW[r * RWW + (o >> 2)] >> (8u * (o & 3u))) & 255u; }
+uint rb16(uint r, uint o) { return (RW[r * RWW + (o >> 2)] >> (8u * (o & 2u))) & 0xFFFFu; }
+uint rb32(uint r, uint o) { return rb16(r, o) | (rb16(r, o + 2u) << 16); }
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, y, tick, list, items, scale, tabs;
+    uint row_bytes, K, M, n, ldx, ldy, expert_bytes;
+    uint xdiv, acc;
+} p;
+
+uint g_n_tok, g_off, g_m0, g_t;
+uint64_t g_wbase;
+uint64_t g_xa[TN / 64u];
+bool g_xok[TN / 64u];
+float g_acc[RM][RN];
+
+uint x_row(uint tok) {
+    return MOE != 0u ? GU32(p.list).v[g_off + tok] / p.xdiv : g_off + tok;
+}
+
+uint pack4(int a, int b, int c, int d) {
+    return (uint(a) & 255u) | ((uint(b) & 255u) << 8u) | ((uint(c) & 255u) << 16u) | ((uint(d) & 255u) << 24u);
+}
+
+int apply_signs4(uint w, uint s4) {
+    uint m = ((s4 & 1u) != 0u ? 0x000000FFu : 0u)
+           | ((s4 & 2u) != 0u ? 0x0000FF00u : 0u)
+           | ((s4 & 4u) != 0u ? 0x00FF0000u : 0u)
+           | ((s4 & 8u) != 0u ? 0xFF000000u : 0u);
+    return int((w ^ m) + (m & 0x01010101u));
+}
+
+int fp4_value(uint x) {
+    uint m = x & 7u;
+    int v = int(m <= 4u ? m : (m == 5u ? 6u : (m == 6u ? 8u : 12u)));
+    return (x & 8u) != 0u ? -v : v;
+}
+
+// Two byte lookups produce four FP4 weights: {low(b0), high(b0), low(b1), high(b1)}.
+// X is permuted to the same order, so the integer dot sum is unchanged.
+int fp4_packed4(uint q, uint pair) {
+    uint sh = 16u * pair;
+    uint b0 = (q >> sh) & 255u, b1 = (q >> (sh + 8u)) & 255u;
+    return FP4_LO[b0] | (FP4_HI[b1] << 16);
+}
+
+uvec2 permute_fp4_x(uint q0, uint q1) {
+    uint a = (q0 & 255u) | ((q1 & 255u) << 8u) | ((q0 & 0xFF00u) << 8u) | ((q1 & 0xFF00u) << 16u);
+    uint b = ((q0 >> 16u) & 255u) | (((q1 >> 16u) & 255u) << 8u)
+          | ((q0 & 0xFF000000u) >> 8u) | (q1 & 0xFF000000u);
+    return uvec2(a, b);
+}
+
+const uint RPS = RAW != 0u ? (TM * RWW + 255u) / 256u : 1u;
+uint rpre[RPS];
+uint rmis;
+void raw_load(uint sb) {
+    for (uint s2 = 0u; s2 < RPS; ++s2) {
+        uint idx = g_t + 256u * s2;
+        uint r = idx / RWW, j = idx - r * RWW;
+        uint v = 0u;
+        if (idx < TM * RWW && g_m0 + r < p.M) {
+            uint64_t a = g_wbase + uint64_t(g_m0 + r) * p.row_bytes + uint64_t(sb) * SBB;
+            uint mis = uint(a & 3ul);
+            uint64_t a0 = a - mis;
+            uint nb = mis + SBB, nw = (nb + 3u) / 4u;
+            if (j < nw) v = (j == nw - 1u && (nb & 3u) == 2u) ? b16(a0 + 4u * j) : U32(a0 + 4u * j).v[0];
+        }
+        rpre[s2] = v;
+    }
+    if (g_t < TM) {
+        uint64_t a = g_wbase + uint64_t(g_m0 + g_t) * p.row_bytes + uint64_t(sb) * SBB;
+        rmis = uint(a & 3u);
+    }
+}
+
+void raw_commit() {
+    [[unroll]] for (uint s2 = 0u; s2 < RPS; ++s2) {
+        uint idx = g_t + 256u * s2;
+        if (idx < TM * RWW) RW[idx] = rpre[s2];
+    }
+    if (g_t < TM) RMIS[g_t] = rmis;
+}
+
+void stage_x_q(uint k0, uint b, uint q) {
+    uint t = gl_LocalInvocationID.x;
+    uint kb = k0 >> 5u;
+    uint xo = q * TN;
+    if (FMT == FMT_NVFP4) {
+        uint tok = t >> 1u;
+        if (tok < TN) {
+            uint h = t & 1u;
+            bool ok = tok < g_n_tok;
+            uint xr = ok ? x_row(tok) : 0u;
+            uint64_t xbase = p.x + uint64_t(xr) * uint64_t(p.K >> 5u) * 40ul;
+            uint64_t xb = xbase + uint64_t(kb) * 40ul + uint64_t(h) * 16u;
+            uvec4 xv = uvec4(U32(xb).v[0], U32(xb + 4u).v[0], U32(xb + 8u).v[0], U32(xb + 12u).v[0]);
+            uvec2 v0 = permute_fp4_x(xv.x, xv.z), v1 = permute_fp4_x(xv.y, xv.w);
+            Xi[b][8u * q + 4u * h][tok] = int(v0.x);
+            Xi[b][8u * q + 4u * h + 1u][tok] = int(v0.y);
+            Xi[b][8u * q + 4u * h + 2u][tok] = int(v1.x);
+            Xi[b][8u * q + 4u * h + 3u][tok] = int(v1.y);
+            if (h == 0u) {
+                Xs[b][xo + tok] = ok ? F32(xbase + uint64_t(kb) * 40ul + 32ul).v[0] : 0.0;
+                if (FMT == FMT_Q4_K) Xsum[b][xo + tok] = 0.0;
+            }
+        }
+        return;
+    }
+    [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass) {
+        uint tok = pass * 64u + (t >> 2u);
+        uint part = t & 3u;
+        uint64_t xb = g_xa[pass] + uint64_t(kb) * 40ul;
+        uvec2 xv = uvec2(U32(xb + uint64_t(2u * part) * 4ul).v[0], U32(xb + uint64_t(2u * part + 1u) * 4ul).v[0]);
+        Xi[b][8u * q + 2u * part][tok] = int(xv.x);
+        Xi[b][8u * q + 2u * part + 1u][tok] = int(xv.y);
+        if (part == 0u) {
+            Xs[b][xo + tok] = g_xok[pass] ? F32(xb + 32ul).v[0] : 0.0;
+            if (FMT == FMT_Q4_K) Xsum[b][xo + tok] = g_xok[pass] ? F32(xb + 36ul).v[0] : 0.0;
+        }
+    }
+}
+
+void stage_x(uint k0, uint b, uint q) {
+    if (XQ != 0u) { stage_x_q(k0, b, q); return; }
+    uint t = gl_LocalInvocationID.x;
+    uint xo = q * TN;
+    [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass) {
+        uint tok = pass * 64u + (t >> 2u);
+        uint part = t & 3u;
+        uint64_t xa = g_xa[pass] + uint64_t(k0 + 8u * part) * 4u;
+        vec4 va = V4(xa).v[0], vb = V4(xa).v[1];
+        float v[8] = { va.x, va.y, va.z, va.w, vb.x, vb.y, vb.z, vb.w };
+        float mx = 0.0, sum = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            mx = max(mx, abs(v[j]));
+            sum += v[j];
+        }
+        mx = max(mx, subgroupShuffleXor(mx, 1u));
+        mx = max(mx, subgroupShuffleXor(mx, 2u));
+        sum += subgroupShuffleXor(sum, 1u);
+        sum += subgroupShuffleXor(sum, 2u);
+        float dx = mx / 127.0, inv = dx > 0.0 ? 1.0 / dx : 0.0;
+        int qq[8];
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) qq[j] = clamp(int(round(v[j] * inv)), -127, 127);
+        uvec2 xv = uvec2(pack4(qq[0], qq[1], qq[2], qq[3]), pack4(qq[4], qq[5], qq[6], qq[7]));
+        if (FMT == FMT_NVFP4) {
+            uint n0 = subgroupShuffleXor(xv.x, 1u), n1 = subgroupShuffleXor(xv.y, 1u);
+            if ((part & 1u) == 0u) xv = permute_fp4_x(xv.x, n0);
+            else xv = permute_fp4_x(n1, xv.y);
+        }
+        Xi[b][8u * q + 2u * part][tok] = int(xv.x);
+        Xi[b][8u * q + 2u * part + 1u][tok] = int(xv.y);
+        Xs[b][xo + tok] = dx;
+        if (FMT == FMT_Q4_K) Xsum[b][xo + tok] = g_xok[pass] ? sum : 0.0;
+    }
+}
+
+// Global-load ownership is independent of Wi's [k4][row] layout. Q8 uses four lanes/row,
+// Q6 four lanes/row across both bit planes, NVFP4 two lanes/row per sub-block pass.
+void stage32(uint k0, uint b, uint blk32) {
+    if (KO == 1u) return;
+    uint t = gl_LocalInvocationID.x;
+    uint kb = k0 >> 5u;
+    if (FMT == FMT_Q8_0) {
+        [[unroll]] for (uint pass = 0u; pass < TM / 64u; ++pass) {
+            uint r = pass * 64u + (t >> 2u), part = t & 3u;
+            if (r < TM && g_m0 + r < p.M) {
+                uint64_t blk = g_wbase + uint64_t(g_m0 + r) * p.row_bytes + uint64_t(kb) * 34u;
+                uint64_t q = blk + 2u + 8u * part;
+                uint q0 = b32h(q), q1 = b32h(q + 4u);
+                Wi[b][8u * blk32 + 2u * part][r] = int(q0);
+                Wi[b][8u * blk32 + 2u * part + 1u][r] = int(q1);
+                if (part == 0u) Ws[b][blk32][r] = f16_at(blk);
+            }
+        }
+    } else if (FMT == FMT_Q6_K) {
+        uint n = (kb >> 2u) & 1u, quarter = kb & 3u;
+        [[unroll]] for (uint pass = 0u; pass < TM / 64u; ++pass) {
+            uint r = pass * 64u + (t >> 2u), part = t & 3u, h = part >> 1u;
+            if (r < TM && g_m0 + r < p.M) {
+                uint64_t blk = g_wbase + uint64_t(g_m0 + r) * p.row_bytes + uint64_t(kb >> 3u) * 210u;
+                float d = f16_at(blk + 208u);
+                Ws[b][2u * blk32 + h][r] = d * float(I8(blk + 192u + 8u * n + 2u * quarter + h).v[0]);
+                uint64_t ql = blk + 64u * n + ((quarter & 1u) != 0u ? 32u : 0u) + 8u * part;
+                uint64_t qh = blk + 128u + 32u * n + 8u * part;
+                uint shl = quarter >= 2u ? 4u : 0u, hish = 2u * quarter;
+                [[unroll]] for (uint k4 = 0u; k4 < 2u; ++k4) {
+                    uint q0 = (b32h(ql + 4u * k4) >> shl) & 0x0F0F0F0Fu;
+                    uint q1 = (b32h(qh + 4u * k4) >> hish) & 0x03030303u;
+                    uint q = q0 | (q1 << 4u);
+                    uint is_neg = (q & 0x20202020u) ^ 0x20202020u;
+                    Wi[b][8u * blk32 + 4u * h + 2u * (part & 1u) + k4][r] = int((q & 0x1F1F1F1Fu) | ((is_neg << 2u) | (is_neg << 1u) | is_neg));
+                }
+            }
+        }
+    } else if (FMT == FMT_NVFP4) {
+        uint64_t blk_row = g_wbase;
+        uint r = t >> 1u;
+        if (r < TM && g_m0 + r < p.M) {
+            uint h = t & 1u;
+            uint s = 2u * (kb & 1u) + h;
+            uint64_t blk = blk_row + uint64_t(g_m0 + r) * p.row_bytes + uint64_t(kb >> 1u) * 36u;
+            Ws[b][2u * blk32 + h][r] = ue4m3(b8(blk + s));
+            uint64_t q = blk + 4u + uint64_t(s) * 8u;
+            uint q0 = U32(q).v[0], q1 = U32(q + 4u).v[0];
+            Wi[b][8u * blk32 + 4u * h][r] = fp4_packed4(q0, 0u);
+            Wi[b][8u * blk32 + 4u * h + 1u][r] = fp4_packed4(q0, 1u);
+            Wi[b][8u * blk32 + 4u * h + 2u][r] = fp4_packed4(q1, 0u);
+            Wi[b][8u * blk32 + 4u * h + 3u][r] = fp4_packed4(q1, 1u);
+        }
+    } else {
+        // Q4_K and IQ3_XXS have two 16-value halves per row. RM=4 leaves half the lanes idle here.
+        uint r = t & (TM - 1u), hh = t / TM;
+        int wp[4] = { 0, 0, 0, 0 };
+        float wsc = 0.0, wmn = 0.0;
+        if (t < 2u * TM && g_m0 + r < p.M) {
+            uint64_t row = g_wbase + uint64_t(g_m0 + r) * p.row_bytes;
+            if (FMT == FMT_Q4_K) {
+                uint g4 = (kb >> 1u) & 3u, hi = kb & 1u;
+                uint64_t blk = row + uint64_t(kb >> 3u) * 144u;
+                float d = f16_at(blk), dmin = f16_at(blk + 2u);
+                float sc, mn;
+                scale_min_k4(2u * g4 + hi, blk + 4u, sc, mn);
+                wsc = d * sc;
+                wmn = -dmin * mn;
+                uint64_t q = blk + 16u + 32u * g4 + 16u * hh;
+                uint sh = 4u * hi;
+                [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4)
+                    wp[k4] = int((U32(q + 4u * k4).v[0] >> sh) & 0x0F0F0F0Fu);
+            } else {
+                uint ib = kb & 7u;
+                uint o = 0u;
+                uint64_t blk = RAW != 0u ? 0ul : row + uint64_t(kb >> 3u) * 98u;
+                float d;
+                uint aux;
+                if (RAW != 0u) {
+                    o = RMIS[r];
+                    d = unpackHalf2x16(rb16(r, o)).x;
+                    aux = rb32(r, o + 66u + 4u * ib);
+                } else {
+                    d = f16_at(blk);
+                    aux = b32h(blk + 66u + 4u * ib);
+                }
+                wsc = d * (0.5 + float(aux >> 28)) * 0.5;
+                [[unroll]] for (uint l2 = 0u; l2 < 2u; ++l2) {
+                    uint l = 2u * hh + l2;
+                    uint qq = RAW != 0u ? rb16(r, o + 2u + 8u * ib + 2u * l)
+                                        : b16(blk + 2u + 8u * ib + 2u * l);
+                    uint signs = WT[256u + ((aux >> (7u * l)) & 127u)];
+                    uint w1 = WT[qq & 255u], w2 = WT[qq >> 8u];
+                    wp[2u * l2] = apply_signs4(w1, signs & 15u);
+                    wp[2u * l2 + 1u] = apply_signs4(w2, (signs >> 4u) & 15u);
+                }
+            }
+        }
+        if (t < 2u * TM) {
+            [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) Wi[b][8u * blk32 + 4u * hh + k4][r] = wp[k4];
+            Ws[b][HALF_SCALE ? 2u * blk32 + hh : blk32][r] = wsc;
+            if (FMT == FMT_Q4_K && hh == 0u) Wm[b][blk32 * TM + r] = wmn;
+        }
+    }
+    stage_x(k0, b, blk32);
+}
+
+void stage(uint k0, uint b) {
+    [[unroll]] for (uint q = 0u; q < NK; ++q) stage32(k0 + 32u * q, b, q);
+}
+
+uint tile_row(uint tx, uint i) { return (i >> 2u) * 4u * TX + tx * 4u + (i & 3u); }
+
+// Statically named operands: prefetch k4+1 into wn/xn before issuing any current-fragment dot.
+// Declare the optional upper half separately so RM=4 has neither loads nor dead registers.
+#define DECL_WV(v) \
+    int v##0; int v##1; int v##2; int v##3; \
+    int v##4; int v##5; int v##6; int v##7;
+#define LOAD_WV(v, kk) \
+    v##0 = Wi[b][8u * blk32 + kk][rbase0]; \
+    v##1 = Wi[b][8u * blk32 + kk][rbase0 + 1u]; \
+    v##2 = Wi[b][8u * blk32 + kk][rbase0 + 2u]; \
+    v##3 = Wi[b][8u * blk32 + kk][rbase0 + 3u]; \
+    if (RM > 4u) { \
+        v##4 = Wi[b][8u * blk32 + kk][rbase1]; \
+        v##5 = Wi[b][8u * blk32 + kk][rbase1 + 1u]; \
+        v##6 = Wi[b][8u * blk32 + kk][rbase1 + 2u]; \
+        v##7 = Wi[b][8u * blk32 + kk][rbase1 + 3u]; \
+    }
+#define LOAD_XV(v, kk) \
+    int v##0 = Xi[b][8u * blk32 + kk][tbase]; \
+    int v##1 = Xi[b][8u * blk32 + kk][tbase + 1u]; \
+    int v##2 = Xi[b][8u * blk32 + kk][tbase + 2u]; \
+    int v##3 = Xi[b][8u * blk32 + kk][tbase + 3u];
+#define XIP(kk, j) Xi[b][8u * blk32 + kk][tbase + j]
+#define ADVANCE_WV(v, n) \
+    v##0 = n##0; v##1 = n##1; v##2 = n##2; v##3 = n##3; \
+    if (RM > 4u) { v##4 = n##4; v##5 = n##5; v##6 = n##6; v##7 = n##7; }
+#define ADVANCE_XV(v, n) \
+    v##0 = n##0; v##1 = n##1; v##2 = n##2; v##3 = n##3;
+#define DOT_ROW(v, x, I) \
+    iacc[I][0] += dotPacked4x8EXT(v##I, x##0); \
+    iacc[I][1] += dotPacked4x8EXT(v##I, x##1); \
+    iacc[I][2] += dotPacked4x8EXT(v##I, x##2); \
+    iacc[I][3] += dotPacked4x8EXT(v##I, x##3);
+#define DOT_WV(v, x) \
+    DOT_ROW(v, x, 0) DOT_ROW(v, x, 1) DOT_ROW(v, x, 2) DOT_ROW(v, x, 3) \
+    if (RM > 4u) { DOT_ROW(v, x, 4) DOT_ROW(v, x, 5) DOT_ROW(v, x, 6) DOT_ROW(v, x, 7) }
+
+void dots_jg(uint b, uint jg, uint blk32) {
+    uint t = gl_LocalInvocationID.x;
+    uint tx = t % TX, ty = t / TX;
+    uint rbase0 = tx * 4u, rbase1 = RM > 4u ? 4u * TX + tx * 4u : 0u;
+    {
+        uint tbase = jg * 4u * TY + ty * 4u;
+        uint xo = blk32 * TN;
+        float xs[4], xsum[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            xs[j] = Xs[b][xo + tbase + j];
+            if (FMT == FMT_Q4_K) xsum[j] = Xsum[b][xo + tbase + j];
+        }
+        if (HALF_SCALE) {
+            [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                int iacc[RM][4];
+                [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j) iacc[i][j] = 0;
+                {
+                    DECL_WV(wc) DECL_WV(wn)
+                    int xn0, xn1, xn2, xn3;
+                    LOAD_WV(wc, 4u * h) LOAD_XV(xc, 4u * h)
+                    LOAD_WV(wn, 4u * h + 1u)
+                    xn0 = XIP(4u * h + 1u, 0u); xn1 = XIP(4u * h + 1u, 1u);
+                    xn2 = XIP(4u * h + 1u, 2u); xn3 = XIP(4u * h + 1u, 3u);
+                    DOT_WV(wc, xc)
+                    ADVANCE_WV(wc, wn) ADVANCE_XV(xc, xn)
+                    LOAD_WV(wn, 4u * h + 2u)
+                    xn0 = XIP(4u * h + 2u, 0u); xn1 = XIP(4u * h + 2u, 1u);
+                    xn2 = XIP(4u * h + 2u, 2u); xn3 = XIP(4u * h + 2u, 3u);
+                    DOT_WV(wc, xc)
+                    ADVANCE_WV(wc, wn) ADVANCE_XV(xc, xn)
+                    LOAD_WV(wn, 4u * h + 3u)
+                    xn0 = XIP(4u * h + 3u, 0u); xn1 = XIP(4u * h + 3u, 1u);
+                    xn2 = XIP(4u * h + 3u, 2u); xn3 = XIP(4u * h + 3u, 3u);
+                    DOT_WV(wc, xc)
+                    ADVANCE_WV(wc, wn) ADVANCE_XV(xc, xn)
+                    DOT_WV(wc, xc)
+                }
+                float ws[RM];
+                [[unroll]] for (uint i = 0u; i < RM; ++i) ws[i] = Ws[b][2u * blk32 + h][tile_row(tx, i)];
+                [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j)
+                    g_acc[i][4u * jg + j] += float(iacc[i][j]) * (ws[i] * xs[j]);
+            }
+        } else {
+            int iacc[RM][4];
+            [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j) iacc[i][j] = 0;
+            {
+                DECL_WV(wc) DECL_WV(wn)
+                int xn0, xn1, xn2, xn3;
+                LOAD_WV(wc, 0u) LOAD_XV(xc, 0u)
+                LOAD_WV(wn, 1u)
+                xn0 = XIP(1u, 0u); xn1 = XIP(1u, 1u); xn2 = XIP(1u, 2u); xn3 = XIP(1u, 3u);
+                DOT_WV(wc, xc)
+                ADVANCE_WV(wc, wn) ADVANCE_XV(xc, xn)
+                LOAD_WV(wn, 2u)
+                xn0 = XIP(2u, 0u); xn1 = XIP(2u, 1u); xn2 = XIP(2u, 2u); xn3 = XIP(2u, 3u);
+                DOT_WV(wc, xc)
+                ADVANCE_WV(wc, wn) ADVANCE_XV(xc, xn)
+                LOAD_WV(wn, 3u)
+                xn0 = XIP(3u, 0u); xn1 = XIP(3u, 1u); xn2 = XIP(3u, 2u); xn3 = XIP(3u, 3u);
+                DOT_WV(wc, xc)
+                ADVANCE_WV(wc, wn) ADVANCE_XV(xc, xn)
+                LOAD_WV(wn, 4u)
+                xn0 = XIP(4u, 0u); xn1 = XIP(4u, 1u); xn2 = XIP(4u, 2u); xn3 = XIP(4u, 3u);
+                DOT_WV(wc, xc)
+                ADVANCE_WV(wc, wn) ADVANCE_XV(xc, xn)
+                LOAD_WV(wn, 5u)
+                xn0 = XIP(5u, 0u); xn1 = XIP(5u, 1u); xn2 = XIP(5u, 2u); xn3 = XIP(5u, 3u);
+                DOT_WV(wc, xc)
+                ADVANCE_WV(wc, wn) ADVANCE_XV(xc, xn)
+                LOAD_WV(wn, 6u)
+                xn0 = XIP(6u, 0u); xn1 = XIP(6u, 1u); xn2 = XIP(6u, 2u); xn3 = XIP(6u, 3u);
+                DOT_WV(wc, xc)
+                ADVANCE_WV(wc, wn) ADVANCE_XV(xc, xn)
+                LOAD_WV(wn, 7u)
+                xn0 = XIP(7u, 0u); xn1 = XIP(7u, 1u); xn2 = XIP(7u, 2u); xn3 = XIP(7u, 3u);
+                DOT_WV(wc, xc)
+                ADVANCE_WV(wc, wn) ADVANCE_XV(xc, xn)
+                DOT_WV(wc, xc)
+            }
+            float ws[RM];
+            [[unroll]] for (uint i = 0u; i < RM; ++i) ws[i] = Ws[b][blk32][tile_row(tx, i)];
+            [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j)
+                g_acc[i][4u * jg + j] += float(iacc[i][j]) * (ws[i] * xs[j]);
+        }
+        if (FMT == FMT_Q4_K) {
+            float wm[RM];
+            [[unroll]] for (uint i = 0u; i < RM; ++i) wm[i] = Wm[b][blk32 * TM + tile_row(tx, i)];
+            [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j)
+                g_acc[i][4u * jg + j] += wm[i] * xsum[j];
+        }
+    }
+}
+
+void dots(uint b) {
+    [[unroll]] for (uint q = 0u; q < NK; ++q) {
+        dots_jg(b, 0u, q);
+        if (RN > 4u) dots_jg(b, 1u, q);
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint gx = gl_WorkGroupID.x, gy = gl_WorkGroupID.y;
+    uint tx = t % TX, ty = t / TX;
+    uint m0 = gx * TM;
+    uint64_t wbase = p.w;
+    float sc = 1.0;
+    if (MOE != 0u) {
+        uint it = gy;
+        if (it >= GU32(p.items).v[0]) return;
+        uint e = GU32(p.items).v[4u + 3u * it];
+        g_off = GU32(p.items).v[5u + 3u * it];
+        g_n_tok = GU32(p.items).v[6u + 3u * it];
+        wbase += uint64_t(e) * p.expert_bytes;
+        sc = F32(p.scale).v[e];
+    } else {
+        uint n = p.n != 0u ? p.n : tick_n(p.tick);
+        g_off = gy * TN;
+        if (g_off >= n) return;
+        g_n_tok = min(TN, n - g_off);
+    }
+    if (m0 >= p.M) return;
+    uint wave_tok0 = subgroupBroadcastFirst(((t & ~63u) / TX) * 4u);
+    uint kspan = p.K / KS, kb = gl_WorkGroupID.z * kspan;
+    uint64_t ybase = p.y + (KS > 1u ? uint64_t(gl_WorkGroupID.z) * p.expert_bytes * 4u : 0ul);
+    g_wbase = wbase;
+    g_m0 = m0;
+    g_t = t;
+    [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass) {
+        uint tok = pass * 64u + (t >> 2u);
+        g_xok[pass] = tok < g_n_tok;
+        uint xr = g_xok[pass] ? x_row(tok) : 0u;
+        g_xa[pass] = XQ != 0u ? p.x + uint64_t(xr) * uint64_t(p.K >> 5u) * 40ul : p.x + uint64_t(xr) * p.ldx * 4u;
+    }
+    if (FMT == FMT_IQ3_XXS) {
+        for (uint i = t; i < 256u; i += 256u) WT[i] = U32(p.tabs).v[T_IQ3XXS + i];
+        for (uint i = t; i < 128u; i += 256u) WT[256u + i] = U32(p.tabs).v[T_KSIGNS + i];
+    }
+    if (FMT == FMT_NVFP4 && t < 256u) {
+        uint lo = fp4_value(t & 15u), hi = fp4_value(t >> 4u);
+        FP4_LO[t] = int((uint(lo) & 255u) | ((uint(hi) & 255u) << 8u));
+        FP4_HI[t] = FP4_LO[t];
+    }
+    if (RAW != 0u) raw_load(kb >> 8u);
+    for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < RN; ++j) g_acc[i][j] = 0.0;
+    uint end = kb + kspan;
+    if (RAW != 0u) {
+        raw_commit();
+        barrier();
+        stage(kb, 0u);
+        barrier();
+        if (BUF == 1u) {
+            for (uint k0 = kb; k0 < end; k0 += TK) {
+                if ((k0 & 255u) == 0u && k0 + 256u < end) raw_load((k0 >> 8u) + 1u);
+                if (KO != 2u && (WSKIP == 0u || wave_tok0 < g_n_tok)) dots(0u);
+                barrier();
+                if ((k0 & 255u) == 256u - TK && k0 + TK < end) {
+                    raw_commit();
+                    barrier();
+                }
+                if (k0 + TK < end) stage(k0 + TK, 0u);
+                barrier();
+            }
+        } else {
+            for (uint k0 = kb; k0 < end; k0 += TK) {
+                uint b = uint(((k0 - kb) / TK) & 1u), nb = b ^ 1u;
+                if ((k0 & 255u) == 0u && k0 + 256u < end) raw_load((k0 >> 8u) + 1u);
+                if (k0 + TK < end && (k0 & 255u) != 256u - TK) stage(k0 + TK, nb);
+                if (KO != 2u && (WSKIP == 0u || wave_tok0 < g_n_tok)) dots(b);
+                barrier();
+                if ((k0 & 255u) == 256u - TK && k0 + TK < end) {
+                    raw_commit();
+                    barrier();
+                    stage(k0 + TK, nb);
+                    barrier();
+                }
+            }
+        }
+    } else {
+        barrier();
+        stage(kb, 0u);
+        barrier();
+        for (uint k0 = kb; k0 < end; k0 += TK) {
+            uint b = uint(((k0 - kb) / TK) & 1u), nb = b ^ 1u;
+            if (k0 + TK < end) stage(k0 + TK, nb);
+            if (KO != 2u && (WSKIP == 0u || wave_tok0 < g_n_tok)) dots(b);
+            barrier();
+        }
+    }
+    [[unroll]] for (uint jg = 0u; jg < RN / 4u; ++jg) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint tok = jg * 4u * TY + ty * 4u + j;
+            if (tok >= g_n_tok) continue;
+            uint yr = MOE != 0u ? GU32(p.list).v[g_off + tok] : g_off + tok;
+            [[unroll]] for (uint i = 0u; i < RM; ++i) {
+                uint m = m0 + tile_row(tx, i);
+                if (m < p.M) {
+                    uint64_t ya = ybase + (uint64_t(yr) * p.ldy + m) * 4u;
+                    float v = g_acc[i][4u * jg + j] * sc;
+                    if (p.acc != 0u) v += F32(ya).v[0];
+                    F32(ya).v[0] = v;
+                }
+            }
+        }
+    }
+}

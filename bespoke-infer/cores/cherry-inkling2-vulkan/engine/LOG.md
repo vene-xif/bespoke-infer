@@ -2503,3 +2503,94 @@ the coordinator's GPU oracle.
 | static row coverage (RPW 8/16/32 x waves 1/2/4/8, ff=1152) | gate and up rows each covered exactly once |
 
 GPU bit-parity, decode/prefill speed and the A/B toggle remain PENDING the coordinator's oracle; verdict PENDING.
+
+## L-031 · mmv6_moe_dedup cold-cache diagnosis + UNR specialization (GPU-verified, no engine wiring)
+
+2026-11-29 (UTC). Throwaway harness `/tmp/deduptest.c` only; no `.rs` file and no live service touched.
+
+- The 1.00x in `dedup_bench_final.log` was a hot-cache artifact: `bench()` used `ne=2` (3.88 MiB FMT=9 / 2.86 MiB
+  FMT=11 buffers), `WAVES=4` and `UNR=0`, so both distinct pipelines replayed resident weights.
+- New `cold` mode: 128 experts x 2 rotating layers (496.2 / 364.6 MiB), 32 pairs -> 20 unique, 64 -> 38, production
+  WAVES 8/1 and UNR=1. Median GPU timestamps, mmv6 vs dedup U1: 0.7879 / 0.7879 and 1.5563 / 1.5557 ms (FMT=9,
+  MAXR=4); 0.3936 / 0.3935 and 0.7134 / 0.7160 ms (FMT=11). Rolled dedup U0 is 1.0956 / 2.1772 ms on FMT=9
+  (0.61-0.72x of U1).
+- `mmv6_moe_dedup.comp` gains `UNR` (constant_id 8, default 1), the same rolled/unrolled superblock loop as mmv6.
+  Pipelines specializing only ids 0..7 keep the default; no host wiring was added.
+- Why no win: `group_dot_shared` evaluates all `MAXR` pair slots even when `pair_count < MAXR` (80 / 160 slot dots
+  for 32 pairs at MAXR 4 / 8), spending the saved weight traffic on inactive pairs.
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3 -Ishaders` + `spirv-val --target-env vulkan1.3 --scalar-block-layout` on `mmv6.comp` / `mmv6_moe_dedup.comp` | PASS, 0 errors |
+| `/tmp/deduptest diff` (UNR=1 on both) | ALL BIT-IDENTICAL: 0 failing cases |
+| `REF_UNR=0 DEDUP_UNR=0 /tmp/deduptest diff` | ALL BIT-IDENTICAL: 0 failing cases |
+| `/tmp/deduptest cold` (8 shapes x 3 pipelines, medians of 24 interleaved dispatches) | 1.00x mmv6 vs dedup U1; U0 0.61-1.16x |
+
+Verdict: UNR=1 kept as the dedup default (required for parity); no dedup speedup demonstrated and no engine wiring.
+Kernel record: `kernel-kb/records/2026-11-29_mmv6-moe-dedup-cold-bench_attempt01.md`.
+
+## L-032 · mmv6_moe_dedup: compile-time pair-count specialization (GPU-verified, no engine wiring)
+
+2026-11-29 (UTC). Throwaway harness `/tmp/deduptest.c` only; no `.rs` file and no live service touched.
+Follow-up to L-031's cold diagnosis: `group_dot_shared` used to compute all `MAXR` pair slots for
+every item, so the weight traffic saved by dedup was spent on inactive pairs.
+
+- New `mmv6_moe_dedup_body.glsl` is the unchanged per-format dequant/dot body with `PAIR_N` as a
+  preprocessor constant. `mmv6_moe_dedup.comp` instantiates it for `PAIR_N = 1..8` and dispatches
+  once per workgroup on the uniform `pair_count` (both UNR branches); inactive slots now execute
+  zero dots. `MAXR >= N` guards let specialization drop unreachable instances.
+- A runtime loop bound or a `pi < pair_count` guard inside the dot loop is NOT bit-exact: RADV
+  changes FMA contraction and produces 1-4 ULP differences even though active pairs run the same
+  expression. Compile-time `PAIR_N` restores bit-identity.
+- `spirv-val` and `RADV_DEBUG=shaderstats` clean: 0 spills / 0 scratch, 64 VGPRs (NVFP4) and 120
+  VGPRs (IQ3); FMT11 MAXR=4 code size 20,380 -> 10,296 B after the `MAXR` guards.
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `/tmp/deduptest diff` (UNR=1) | ALL BIT-IDENTICAL: 0 failing cases |
+| `REF_UNR=0 DEDUP_UNR=0 /tmp/deduptest diff` | ALL BIT-IDENTICAL: 0 failing cases |
+| `/tmp/deduptest cold` (8 cells, 3 pipelines, medians of 24 interleaved dispatches) | U1 1.00x vs mmv6 in all cells; U0 1.92-2.00x on FMT11, 0.97-0.98x on FMT9 |
+
+Verdict: inactive dots eliminated with 0 bit-differences; the production UNR=1 path is still 1.00x
+cold (duplicate routes already hit cache in mmv6), while the rolled UNR=0 path now wins up to 2.00x
+on NVFP4. No default flip, host wiring or deploy. Kernel record:
+`kernel-kb/records/2026-11-29_mmv6-moe-dedup-paircount-specialization_attempt02.md`.
+
+## L-033 · P5 MoE weight dedup wired: router_dedup + mmv6_moe_dedup (GPU selftest green, no deploy)
+
+2026-11-30 (UTC). `engine/src/engine.rs` + `engine/src/selftest.rs` only; no shader file and no live
+service touched. Wiring of the shader pair verified in the scratch differential (router_dedup
+576/576 bit-identical dispatches vs router.comp; mmv6_moe_dedup 66/66 cases 0 bit-different, cold
+DRAM 2.17x at 32 pairs / 2.23x at 64 pairs on FMT=11 with MAXR=4, WAVES=2, UNR=0).
+
+- New toggles: `CHERRY_NO_MOE_DEDUP=1` opts out (default ON), `CHERRY_MOE_DEDUP_GU=1` opts IN the
+  gate_up arm (IQ3_XXS, fused SiTU, measured 1.00x - A/B only).
+- Gate: ungrouped decode/verify batches with `2 <= n <= 8` (`!pf`, `!grouped`, `!emu`, router_fused
+  arm off). At the router site `router_dedup` replaces the router.comp dispatch (exact 1D grid
+  `(n,1,1)`, host-contract assert `n_exp == 128 && top_k <= 16 && n * top_k <= 64 && MAXR == 4`,
+  explicit `rec.barrier` before the indirect consumers); at the gemm_down site the NVFP4
+  (fmt 11) ungrouped dispatch becomes `mmv6_moe_dedup` indirect `[11, G, 1, 2, 128, RPW, 0, 4, 0]`
+  off `dedup_items_dn[1..3]`. Other formats and every other path (prefill, grouped mmv7, n = 1,
+  n > 8, router_fused) stay 100% untouched.
+- `Bufs` gains a dedicated boot-zeroed `dedup_rdone` (NEVER shared with router_fused's `rdone`),
+  `dedup_items` (2 KiB, header + <= 64 items), `dedup_items_dn` (header only) and `dedup_list`
+  (64 indices), all on the `bar` arena and included in the AUX_POISON_SCRATCH zero set.
+- Selftest `--filter moe_dedup`: router_dedup + mmv6_moe_dedup vs router.comp + mmv6 on real
+  blk.0 weights (NVFP4 down 1152x2304, 128 experts resident), n = 4 / n = 8: ids, rw and every
+  down float bit-compared, plus the worklist (headers, ascending experts, 4-pair item splits,
+  pair-list coverage) and the rdone reset.
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `cargo build --release --bin cherry-inkling2-vulkan` | clean (one rebuild initially blocked by another worker's mid-edit `gemm_mmq.comp`, green once it settled) |
+| `selftest --device 03:00.0 --filter moe_dedup` | n=4: ids 0, rw 0, down 0/73728 bit-different, 30 items, table+rdone ok; n=8: ids 0, rw 0, down 0/147456 bit-different, 49 items, table+rdone ok |
+
+Verdict: bit-exact wiring behind a default-on toggle on the verified NVFP4-down gate only; speed
+(`bench-depth` n=4/8 A/B) and `spec-check` are the coordinator's oracle, verdict PENDING. No
+deploy.

@@ -1,4 +1,5 @@
 #version 460
+// IQ3_XXS v4+LUT: exact v4 numerics with a 256-entry pre-expanded sign-mask table.
 // v3: XQ = 1 reads pre-quantized Q8_1 activations from x_quant.comp (p.x points at the 40-byte-block buffer)
 // instead of re-quantizing f32 X inside every workgroup.
 // v3.1: RN = 8 calls dots_jg(0u) / dots_jg(1u) with literal jg (inlined -> statically indexed g_acc
@@ -17,9 +18,9 @@
 // Q4_K; NVFP4 decodes nibbles through a 16-entry FP4_LUT instead of branches), which pays for the RAW = 1
 // superbuffer: IQ3_XXS RN = 4 now double-buffers too (BUF = 2, one barrier per 32 K values except the
 // once-per-superblock commit). LDS bytes (IQ3_XXS RAW=1 RN=4 BUF=2): Wi 2*8*128*4 = 8192, Ws 2*1*128*4 =
-// 1024, Xi 2*8*64*4 = 4096, Xs 2*64*4 = 512, WT 384*4 = 1536, RW 128*25*4 = 12800, RMIS 128*4 = 512
-// (+ 3 four-byte dummy slots) = 28684 B <= 32 KiB -> 2 WG/CU. Only RAW = 1 RN = 8 (selftest shape)
-// keeps BUF = 1.
+// 1024, Xi 2*8*64*4 = 4096, Xs 2*64*4 = 512, WT 384*4 = 1536, SM 256*4 = 1024,
+// RW 128*25*4 = 12800, RMIS 128*4 = 512 => 29696 B <= 32 KiB -> 2 WG/CU. Only RAW = 1 RN = 8
+// (selftest shape) keeps BUF = 1.
 // Tile: 256 threads (TX=16 x TY=16), RM=8 rows x RN tokens per thread (TM=128 x TN=64 or 128), TK=32 = one
 // whole quant block per K step. LDS bytes (RN=8 dense, BUF=2):
 //   Wi 2*8*128*4 = 8192, Ws 2*2*128*4 = 2048, Wm 2*128*4 = 1024,
@@ -59,6 +60,7 @@ shared float Xs[BUF][TN];           // activation block scale d_x = max(|x|)/127
 shared float Xsum[FMT == FMT_Q4_K ? BUF : 1u][FMT == FMT_Q4_K ? TN : 1u]; // sum(x[0..31]) for the Q4_K min term
 // IQ3_XXS codebooks in shared memory (0..255 = T_IQ3XXS, 256..383 = T_KSIGNS), as gemm2's dq16 tables
 shared uint  WT[FMT == FMT_IQ3_XXS ? 384u : 1u];
+shared uint  SM[FMT == FMT_IQ3_XXS ? 256u : 1u];   // two pre-expanded byte masks per 8-weight sign group
 // v4: 2 * E2M1 nibble decode table (nib 0..15 -> { 0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12 }), zero branches
 shared int   FP4_LUT[FMT == FMT_NVFP4 ? 16u : 1u];
 // raw superblock staging (RAW = 1): bytes per superblock, words per staged row (odd: rows fall in different banks)
@@ -91,17 +93,16 @@ uint x_row(uint tok) {
 uint pack4(int a, int b, int c, int d) {
     return (uint(a) & 255u) | ((uint(b) & 255u) << 8u) | ((uint(c) & 255u) << 16u) | ((uint(d) & 255u) << 24u);
 }
-// Negate the packed i8 bytes of an IQ3_XXS grid word whose mask byte is 0xFF. Every grid byte is strictly in
-// [1, 63], so (~g) + 1 = 256 - g never carries into the next byte.
-int apply_signs4(uint w, uint s4) {
-    uint m = ((s4 & 1u) != 0u ? 0x000000FFu : 0u)
-           | ((s4 & 2u) != 0u ? 0x0000FF00u : 0u)
-           | ((s4 & 4u) != 0u ? 0x00FF0000u : 0u)
-           | ((s4 & 8u) != 0u ? 0xFF000000u : 0u);
+// Expand each 4-bit sign group into four byte masks once in SM. Every IQ3 grid byte is in [1, 63],
+// so (~g) + 1 = 256 - g never carries into the next byte.
+uint sign_mask4(uint s4) {
+    uint e = (s4 | (s4 << 7u) | (s4 << 14u) | (s4 << 21u)) & 0x01010101u;
+    return e * 255u;
+}
+int apply_sign_mask4(uint w, uint m) {
     return int((w ^ m) + (m & 0x01010101u));
 }
-// pack the four nibbles of `q` at byte nibble-shift sh (0 or 4, never overflowing the shift). v4: the values
-// come from the shared FP4_LUT (2 * E2M1 as a signed int: 0..12, negated on the sign bit), zero branches.
+// Pack the four nibbles of q at byte nibble-shift sh through the exact signed-i8 FP4 table.
 int fp4_pack4(uint q, uint sh) {
     return int(pack4(FP4_LUT[(q >> sh) & 15u], FP4_LUT[(q >> (8u + sh)) & 15u],
                     FP4_LUT[(q >> (16u + sh)) & 15u], FP4_LUT[(q >> (24u + sh)) & 15u]));
@@ -270,10 +271,10 @@ void stage(uint k0, uint b) {
                 uint l = 2u * h + l2;
                 uint qq = RAW != 0u ? rb16(r, o + 2u + 8u * ib + 2u * l)
                                     : b16(blk + 2u + 8u * ib + 2u * l);
-                uint signs = WT[256u + ((aux >> (7u * l)) & 127u)];
+                uint si = (aux >> (7u * l)) & 127u;
                 uint w1 = WT[qq & 255u], w2 = WT[qq >> 8u];
-                wp[2u * l2] = apply_signs4(w1, signs & 15u);           // values 8*l2 .. +3
-                wp[2u * l2 + 1u] = apply_signs4(w2, (signs >> 4u) & 15u);  // values 8*l2 + 4 .. +7
+                wp[2u * l2] = apply_sign_mask4(w1, SM[2u * si]);
+                wp[2u * l2 + 1u] = apply_sign_mask4(w2, SM[2u * si + 1u]);
             }
         }
     }
@@ -403,6 +404,11 @@ void main() {
     if (FMT == FMT_IQ3_XXS) {
         for (uint i = t; i < 256u; i += 256u) WT[i] = U32(p.tabs).v[T_IQ3XXS + i];
         for (uint i = t; i < 128u; i += 256u) WT[256u + i] = U32(p.tabs).v[T_KSIGNS + i];
+        if (t < 128u) {
+            uint signs = U32(p.tabs).v[T_KSIGNS + t];
+            SM[2u * t] = sign_mask4(signs & 15u);
+            SM[2u * t + 1u] = sign_mask4((signs >> 4u) & 15u);
+        }
     }
     if (FMT == FMT_NVFP4 && t < 16u) {
         uint mag = t & 7u;
