@@ -1067,8 +1067,28 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
     let (want_lp, n_top) = logprobs_request(&req);
     if max_tokens == 0 {
         // a zero-token generation never reaches the engine (no prefill, no sampling)
+        let id = format!("chatcmpl-{:x}", rand_id());
+        let created = now();
+        if stream {
+            let want_usage = req.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false);
+            let (etx, erx) = tmpsc::unbounded_channel::<Result<SseEvent, std::convert::Infallible>>();
+            let fin = json!({
+                "id": id, "object": "chat.completion.chunk", "created": created, "model": st.model_name,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]
+            });
+            let _ = etx.send(Ok(SseEvent::default().data(fin.to_string())));
+            if want_usage {
+                let u = json!({
+                    "id": id, "object": "chat.completion.chunk", "created": created, "model": st.model_name,
+                    "choices": [], "usage": usage_json(n_prompt, 0, &None)
+                });
+                let _ = etx.send(Ok(SseEvent::default().data(u.to_string())));
+            }
+            let _ = etx.send(Ok(SseEvent::default().data("[DONE]")));
+            return Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(erx)).keep_alive(KeepAlive::default()).into_response();
+        }
         return Json(json!({
-            "id": format!("chatcmpl-{:x}", rand_id()), "object": "chat.completion", "created": now(), "model": st.model_name,
+            "id": id, "object": "chat.completion", "created": created, "model": st.model_name,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "length"}],
             "usage": usage_json(n_prompt, 0, &None)
         }))
@@ -1254,6 +1274,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
             Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
         }
     }
+    drop(rx);
     if !stopped_by_str {
         let tail = detok.flush(&st.tok);
         if !tail.is_empty() {
@@ -1279,9 +1300,10 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
     let timings = timings_json(&stats.lock().unwrap());
     let mut choice = json!({"index": 0, "message": msg, "finish_reason": finish});
     if want_lp {
-        // one entry per emitted token, plus the EOS that ended generation (OpenAI includes it in content)
+        // one entry per emitted token, plus the EOS that ended generation (capped to ids.len() on stop-string break)
         let p = probs.lock().unwrap();
-        choice["logprobs"] = json!({"content": p.iter().map(|tp| lp_entry(&st.tok, tp, n_top)).collect::<Vec<Value>>(), "refusal": Value::Null});
+        let n_lp = if stopped_by_str { ids.len().min(p.len()) } else { p.len().min(ids.len() + 1) };
+        choice["logprobs"] = json!({"content": p.iter().take(n_lp).map(|tp| lp_entry(&st.tok, tp, n_top)).collect::<Vec<Value>>(), "refusal": Value::Null});
     }
     Json(json!({
         "id": id, "object": "chat.completion", "created": created, "model": model,
@@ -1341,7 +1363,9 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
             Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
         }
     }
+    drop(rx);
     text.push_str(&detok.flush(&st.tok));
+    let stopped_by_str = earliest_stop(&text, &stops).is_some();
     let mut finish = if ids.len() >= max_tokens { "length" } else { "stop" };
     if let Some(cut) = earliest_stop(&text, &stops) {
         text.truncate(cut);
@@ -1350,19 +1374,21 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
     let mut choice = json!({"index": 0, "text": text, "finish_reason": finish});
     if want_lp {
         // llama.cpp / OpenAI text-completion logprobs shape; the entry past the last emitted token is the
-        // EOS that ended generation (llama.cpp semantics: its distribution is recorded as well)
+        // EOS that ended generation (capped to ids.len() on stop-string break so arrays never diverge)
         let p = probs.lock().unwrap();
-        let mut offs: Vec<usize> = Vec::with_capacity(ids.len() + 1);
+        let n_lp = if stopped_by_str { ids.len().min(p.len()) } else { p.len().min(ids.len() + 1) };
+        let mut offs: Vec<usize> = Vec::with_capacity(n_lp);
         let mut cur = 0usize;
-        for i in 0..ids.len() {
+        for i in 0..ids.len().min(n_lp) {
             offs.push(cur);
             cur = st.tok.decode(&ids[..=i]).unwrap_or_default().len();
         }
-        if p.len() > ids.len() {
+        if n_lp > ids.len() {
             offs.push(cur); // the final entry is the EOS recorded when generation ended on a stop token
         }
         let top_maps: Vec<Value> = p
             .iter()
+            .take(n_lp)
             .map(|tp| {
                 let mut m = serde_json::Map::new();
                 let mut push = |id: u32, lp: f32| {
@@ -1378,8 +1404,8 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
             })
             .collect();
         choice["logprobs"] = json!({
-            "tokens": p.iter().map(|tp| st.tok.decode(&[tp.chosen]).unwrap_or_default()).collect::<Vec<String>>(),
-            "token_logprobs": p.iter().map(|tp| tp.logprob).collect::<Vec<f32>>(),
+            "tokens": p.iter().take(n_lp).map(|tp| st.tok.decode(&[tp.chosen]).unwrap_or_default()).collect::<Vec<String>>(),
+            "token_logprobs": p.iter().take(n_lp).map(|tp| tp.logprob).collect::<Vec<f32>>(),
             "top_logprobs": top_maps,
             "text_offset": offs,
         });

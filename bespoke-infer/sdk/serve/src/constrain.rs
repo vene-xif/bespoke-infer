@@ -291,7 +291,7 @@ fn tool_rules_hy4(i: usize, tool: &Value, h: &Hy4Toks, rules: &mut Vec<String>) 
                 body.push(if required.contains(&p.as_str()) { rule } else { format!("{rule}?") });
             }
         }
-        Some(p) if p.is_empty() && params.and_then(|x| x.get("additionalProperties")).and_then(|v| v.as_bool()) == Some(false) => {}
+        _ if params.and_then(|x| x.get("additionalProperties")).and_then(|v| v.as_bool()) == Some(false) => {}
         _ => {
             rules.push(format!("pa_{i}: {ks} /[A-Za-z0-9_.\\-]+/ {ke} {vs} va_{i} {ve}"));
             rules.push(format!("va_{i}: /(.|\\n)*/"));
@@ -342,7 +342,7 @@ fn tool_rules(i: usize, tool: &Value, toks: &SpecialToks, rules: &mut Vec<String
                 body.push(if required.contains(&p.as_str()) { rule } else { format!("{rule}?") });
             }
         }
-        Some(p) if p.is_empty() && params.and_then(|x| x.get("additionalProperties")).and_then(|v| v.as_bool()) == Some(false) => {}
+        _ if params.and_then(|x| x.get("additionalProperties")).and_then(|v| v.as_bool()) == Some(false) => {}
         _ => {
             // No schema: any parameters, raw values.
             rules.push(format!("pa_{i}: \"<parameter=\" /[A-Za-z0-9_.\\-]+/ \">\\n\" va_{i}"));

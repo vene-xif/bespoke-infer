@@ -1117,6 +1117,7 @@ impl Card {
         // per-slice stride is the attn3 constant 2048 words (262144 keys at 4-key granularity).
         let qsa_spec = crate::qsa::from_env()?;
         ensure!(qsa_spec.is_none() || !sp_on, "CHERRY_QSA and CHERRY_SPARSE are mutually exclusive (both drive the attn3 mask)");
+        let ram_kv = std::env::var("CHERRY_RAM_KV").is_ok_and(|v| v != "0");
         let mut qsa = None;
         if let Some((path, qcfg)) = &qsa_spec {
             let host = crate::qsa::Qsa::read_file(path)?;
@@ -1125,8 +1126,10 @@ impl Card {
                 eprintln!("qsa-fit: total {} MiB non_engine {} ours0 {} draft {} page {} fit_pre {}", total >> 20, non_engine >> 20, ours0 >> 20, draft.as_ref().map_or(0, |d| d.warena.allocated) >> 20, page_bytes >> 10, fit_pre);
             }
             // the cache depth is the mask capacity (262144 keys = 1024 pages), not MAXPAGES: kc/score
-            // stay bounded however long the (host) pool is; blocks past the cache are never selected
-            let qsa_ctx = fit_pre.min(262144 / PAGE) * PAGE;
+            // stay bounded however long the (host) pool is; blocks past the cache are never selected.
+            // Under --ram-kv, the KV pool lives in host RAM (not VRAM), so do not shrink qsa_ctx by
+            // VRAM pool fit (which would silently drop deep keys while serving 262k context).
+            let qsa_ctx = if ram_kv { 262144 } else { fit_pre.min(262144 / PAGE) * PAGE };
             let q = crate::qsa::Qsa::new(&g, &mut scratch, &host, nres, qsa_ctx, *qcfg)?;
             eprintln!(
                 "{}: qsa: {} (8 indexers, {qsa_ctx} tok cache: {} MiB), budget {} blocks, local {}, sink {}",
@@ -1137,7 +1140,6 @@ impl Card {
         }
         let ours = w.arena.allocated + scratch.allocated + bar.allocated + draft.as_ref().map_or(0, |d| d.warena.allocated) + qsa.as_ref().map_or(0, |q| q.warena.allocated);
         let fit = total.saturating_sub(non_engine + ours) / page_bytes;
-        let ram_kv = std::env::var("CHERRY_RAM_KV").is_ok_and(|v| v != "0");
         let npages = if ram_kv {
             // --ram-kv pins the pool in host RAM: do not size from VRAM fit (which may be < 1024 even
             // with >3 GiB free). Host RAM is plentiful; keep at least 1024 pages (1280 for headroom).
