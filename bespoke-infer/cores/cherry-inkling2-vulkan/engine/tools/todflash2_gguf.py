@@ -785,20 +785,44 @@ class SafeTensors:
         self.f.close()
 
 
-def tensor_spec(quant, keep_fc_q8=False):
+DYN_Q8 = {
+    'lite': {
+        'fc.weight',
+        'selector.hidden.weight',
+        'blk.0.attn_q.weight', 'blk.0.attn_k.weight', 'blk.0.attn_v.weight',
+        'blk.4.ffn_down.weight',
+    },
+    'med': {
+        'fc.weight',
+        'selector.hidden.weight',
+        'blk.0.attn_q.weight', 'blk.0.attn_k.weight', 'blk.0.attn_v.weight',
+        'blk.1.attn_v.weight', 'blk.2.attn_v.weight', 'blk.3.attn_v.weight',
+        'blk.3.ffn_down.weight',
+        'blk.4.attn_q.weight', 'blk.4.attn_k.weight', 'blk.4.attn_v.weight',
+        'blk.4.ffn_down.weight',
+    },
+}
+
+
+def tensor_spec(quant, keep_fc_q8=False, dynamic='none'):
     """(gguf name, safetensors name, gguf dims, gguf dtype, source shape)."""
     spec = []
     qdt = QUANT_DT[quant]
-    fc_dt = VQ8_0 if keep_fc_q8 else qdt
+    q8_set = set(DYN_Q8.get(dynamic, ()))
+    if keep_fc_q8:
+        q8_set.add('fc.weight')
+
+    def ldt(name):
+        return VQ8_0 if name in q8_set else qdt
 
     def add(name, src, dims, dt, shape):
         spec.append((name, src, tuple(dims), dt, tuple(shape)))
 
-    add('fc.weight', 'fc.weight', (9216, D), fc_dt, (D, 9216))
+    add('fc.weight', 'fc.weight', (9216, D), ldt('fc.weight'), (D, 9216))
     add('hidden_norm.weight', 'hidden_norm.weight', (D,), VF32, (D,))
     add('output_norm.weight', 'norm.weight', (D,), VF32, (D,))
     add('selector.hidden.weight', 'candidate_selector.hidden_projection.weight',
-        (D, 256), qdt, (256, D))
+        (D, 256), ldt('selector.hidden.weight'), (256, D))
     # dflash2_select.comp reads both codebooks with deq8: keep Q8_0 regardless of --quant.
     add('selector.predecessor.weight', 'candidate_selector.predecessor_codebook',
         (256, V_PAD), VQ8_0, (V_PAD, 256))
@@ -831,8 +855,9 @@ def tensor_spec(quant, keep_fc_q8=False):
         b = f'blk.{l}.'
         for n, src, dims, shape in lin:
             # The conv kernel projections are not in the --quant set: keep the existing Q8_0.
-            dt = VQ8_0 if n.endswith('_conv') else qdt
-            add(b + n + '.weight', p + src, dims, dt, shape)
+            tname = b + n + '.weight'
+            dt = VQ8_0 if n.endswith('_conv') else ldt(tname)
+            add(tname, p + src, dims, dt, shape)
         for n, src, dims, shape in norms:
             add(b + n + '.weight', p + src, dims, VF32, shape)
         for n, src, dims, shape in bases:
@@ -1087,13 +1112,15 @@ def main():
                     help='npz of per-tensor mean(x^2) vectors (dflash2_imatrix.py output)')
     ap.add_argument('--keep-fc-q8', action='store_true',
                     help='keep fc.weight as Q8_0 even when --quant selects a 4-bit format')
+    ap.add_argument('--dynamic', choices=('none', 'lite', 'med'), default='none',
+                    help='keep high-outlier imatrix layers in Q8_0 (lite: fc+sel+blk0.qkv+blk4.down; med: +all attn_v+blk3.down+blk4.qk)')
     args = ap.parse_args()
 
     if args.verify_quant:
         quant_selftest()
 
     imat = load_imatrix(args.imatrix) if args.imatrix else None
-    spec = tensor_spec(args.quant, args.keep_fc_q8)
+    spec = tensor_spec(args.quant, args.keep_fc_q8, args.dynamic)
     st = SafeTensors(os.path.join(args.src, 'model.safetensors'))
     out = {}
     weighted = 0
