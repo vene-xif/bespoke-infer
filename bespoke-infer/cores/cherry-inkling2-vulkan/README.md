@@ -11,7 +11,7 @@ Custom Rust + Vulkan compute inference core for **Inkling 2 Mini** (MoE `UD-IQ3_
 - **KV recipe (`kvarn_hi`)**:
   `full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16`
 - **Speculative drafter**: **DFlash-2** (`/mnt/dura/models/inkling2/dflash2-Inkling-2-Mini-Q8_0.gguf`, 5-layer Q8_0 block-diffusion drafter, fixed 21.9 MiB SWA rings, no 131k ctx ceiling)
-- **Draft width & adaptive gate**: `--draft-max 7` + `CHERRY_ADAPTIVE_W=0.45` (100% lossless; prunes low-confidence tail tokens using DFlash-2's calibrated T=1 cumulative confidence + exact `m`-row target verify)
+- **Draft width & adaptive gate**: `--draft-max 7` + `CHERRY_ADAPTIVE_W=0.45` (100% lossless; prunes low-confidence tail tokens using DFlash-2's calibrated T=1 cumulative confidence + exact `m`-row target verify). `CHERRY_DFLASH2_TOPK` defaults to 32 (full candidate set).
 - **Measured throughput (RX 6900 XT, `T=0`, 256 tok/prompt, 0 mismatches)**: **114.8 tok/s median / 111.7 tok/s geo-mean** (`code 103.9`, `math 125.6`, `json 130.6`, `chat 91.2`; vs `87.3` median for Intuit DSpark `W=3`), **~12.96 GiB / 16.37 GiB VRAM**.
 
 ### Direct Core Command
@@ -44,7 +44,8 @@ CHERRY_RESERVE_MIB="384" \
 |---|---|---|
 | `--ctx` | `262144` | **Single source of truth** for context length: automatically derives QSA cache size, `--ram-kv` page count, and drafter floor. `--qsa` enforces `ctx <= 262144` (omit `--qsa` for >256k experiments). |
 | `CHERRY_KV` / `--kv` | `kvarn_hi` | KVarN v2 mixed-precision full-layer KV + `f16` SWA rings (`0.00118` deep32k KL vs f16). |
-| `CHERRY_ADAPTIVE_W` | `0.45` | Cumulative confidence threshold for DFlash-2 adaptive `W ∈ [1..draft_max]`. Tuned across code/math/JSON/chat on RX 6900 XT. Set `0` for fixed `--draft-max`. |
+| `CHERRY_ADAPTIVE_W` | `0.45` | DFlash-2 adaptive `W ∈ [1..draft_max]`: `0`/`off`/`false` = fixed width, `1`/`true` = threshold `0.45`, `util` = placeholder per-width ms curve, `util:c0,c1,...,c7` = calibrated curve (expected tokens / step cost), any other float in `(0,1]` = explicit threshold. |
+| `CHERRY_DFLASH2_TOPK` | `32` | Number of DFlash-2 selector candidates walked per slot (clamped `1..=32`); confidences stay at fixed `out_q[224..230]` so adaptive W is independent of topk. |
 | `CHERRY_RESERVE_MIB` | `384` | VRAM pool-sizing headroom required when combining QSA + drafter + `--ram-kv`. |
 | `--draft` | `dflash2-...-Q8_0.gguf` | Alternative: `dspark-Inkling-2-Mini-intuit-Q8_0.gguf` (`--draft-max 3`, `CHERRY_ADAPTIVE_W=0`, 131k drafter ctx cap). Disable speculation with `--no-draft` or `CHERRY_NO_SPEC=1`. |
 | `--slots` / `--state-slots` / `--host-pages` | `2` / `32` / `4096` | Concurrent active sequences and lazy host-RAM KV parking pool (~12.6 GiB max RAM). |
@@ -72,3 +73,8 @@ curl -s http://127.0.0.1:8088/health
 ```
 
 **Rollback:** Known-good fallback lives in `/mnt/dura/inkling/lkg-L013/` (git tag `lkg-L013`). Never overwrite it.
+
+## Future Ideas / Research Backlog
+
+- **Shifter Quantization (SQ4/SQ8, [arXiv:2611.33080](https://arxiv.org/abs/2611.33080)) for compute-bound dense GEMMs**: RX 6900 XT (`gfx1030`) has no FP16 matrix cores (and RADV ACO does not emit `v_dot2_f32_f16`), but it does have native `v_dot4_i32_i8` (`dotPacked4x8EXT`, 2× FP32 rate) and `v_dot8_i32_i4` (4× FP32 rate). Re-quantizing dense attention projections (`Q/K/V/O`), `lm_head`, and/or the vision encoder to `SQ4`/`SQ8` with integer dot-product GEMM shaders could speed up long-context prefill and image encoding without touching the bandwidth-bound MoE `IQ3_XXS` experts.
+

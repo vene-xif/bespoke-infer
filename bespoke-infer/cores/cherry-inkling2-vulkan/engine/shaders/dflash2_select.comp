@@ -1,11 +1,12 @@
 #version 460
 // DFlash-2 rank-256 candidate selector (plan §3.7 / §5.3): one workgroup per round, 256 threads, sequential
-// over the seven slots. S[e,p,c] = U[e,c] + <A[C[e-1][p]] * g_e, B[C[e][c]]> with A/B Q8_0 [201024,256]
-// codebooks. The softcap is applied AFTER the edge correction (30*tanh(S/30)); the walk is greedy or sampled.
+// over the seven slots. S[e,c] = U[e,c] + <A[prev_e] * g_e, B[C[e][c]]> with A/B Q8_0 [201024,256]
+// codebooks; only the ACTIVE predecessor row is dequantized per slot (e=0 anchor, else the previous slot's
+// chosen id). That row is folded into g_e (SH_PG), and 32 candidates x 8 lanes split the 256-dim dot in f32.
+// The softcap is applied AFTER the edge correction (30*tanh(S/30)); the walk is greedy or sampled over p.topk.
 // sel_ctl (BAR): [0] temperature bits, [1] greedy, [2..8] seven uniform draws, [9] anchor id.
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t cand;    // [8][32] u32: top-32 ids (row e+1 = candidate set C[e])
@@ -15,7 +16,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t succ;    // successor codebook, same layout
     uint64_t sel_ctl; // 16 u32 BAR
     uint64_t out_ids; // [8][32] u32 (row e+1 = slot e's chosen id at word 0)
-    uint64_t out_q;   // [7][16] f32 + 7 confidences at [112..119]
+    uint64_t out_q;   // [7][p.topk] f32 (topk<=32) + 7 confidences at fixed [224..230]
     uint64_t out_idx; // [7] u32
     uint cap;
     uint rank;
@@ -23,10 +24,11 @@ layout(push_constant, scalar) uniform P {
     uint slots;
 } p;
 shared float SH_G[256];
-shared float16_t SH_P[16][256];
-shared float16_t SH_B[16][256];
-shared float SH_S[16][16];
+shared float SH_PG[256];
+shared float SH_PART[32][8];
+shared float SH_S[32];
 shared uint SH_IDX;
+shared uint SH_PREV_ID;
 
 float deq8(uint64_t row, uint r) {
     uint b = r >> 5u;
@@ -36,74 +38,85 @@ float deq8(uint64_t row, uint r) {
 
 void main() {
     uint t = gl_LocalInvocationID.x;
+    uint cc = t >> 3u, lane = t & 7u;
     uint anchor = GU32(p.sel_ctl).v[9u];
     float temp = max(uintBitsToFloat(GU32(p.sel_ctl).v[0u]), 1e-5);
     bool greedy = GU32(p.sel_ctl).v[1u] != 0u;
     for (uint e = 0u; e < p.slots; ++e) {
-        // g_e = W_sel . z[e+1]
+        // g_e = W_sel . z[e+1]; the predecessor id comes from the previous slot's chosen candidate.
         SH_G[t] = F32(p.g + (uint64_t(e + 1u) * uint64_t(p.rank) + t) * 4u).v[0];
-        // dequantize 16 predecessor rows and 16 successor rows (272 B each) into f16 LDS tiles
-        for (uint u = t; u < 16u * 256u; u += 256u) {
-            uint row = u >> 8u, r = u & 255u;
-            uint pid = e == 0u ? anchor : U32(p.cand + (uint64_t(e) * 32u + row) * 4u).v[0];
-            uint cid = U32(p.cand + (uint64_t(e + 1u) * 32u + row) * 4u).v[0];
-            SH_P[row][r] = float16_t(deq8(p.pred + uint64_t(pid) * 272u, r));
-            SH_B[row][r] = float16_t(deq8(p.succ + uint64_t(cid) * 272u, r));
+        uint pid = e == 0u ? anchor : SH_PREV_ID;
+        barrier();
+        // Fold the active predecessor row into g once: 256 threads = 256 rank dims.
+        SH_PG[t] = deq8(p.pred + uint64_t(pid) * 272u, t) * SH_G[t];
+        barrier();
+        // 32 candidates x 8 lanes: each lane owns 32 of the 256 rank dims of one candidate row.
+        if (cc < p.topk) {
+            uint cid = U32(p.cand + (uint64_t(e + 1u) * 32u + cc) * 4u).v[0];
+            float acc = 0.0;
+            [[unroll]] for (uint j = 0u; j < 32u; ++j) {
+                uint r = lane * 32u + j;
+                acc += SH_PG[r] * deq8(p.succ + uint64_t(cid) * 272u, r);
+            }
+            SH_PART[cc][lane] = acc;
         }
         barrier();
-        // thread p*16+c owns one edge; k = 0..255 dot in f32 (one multiply chain, deterministic order)
-        if (t < p.topk * p.topk) {
-            uint pp = t / p.topk, cc = t % p.topk;
+        // Lane 0 of each candidate reduces the 8 partials and applies the after-correction softcap.
+        if (cc < p.topk && lane == 0u) {
             float acc = 0.0;
-            [[unroll]] for (uint r = 0u; r < 256u; ++r) {
-                acc += float(SH_P[pp][r]) * SH_G[r] * float(SH_B[cc][r]);
-            }
+            [[unroll]] for (uint l = 0u; l < 8u; ++l) acc += SH_PART[cc][l];
             float u = F32(p.unary + (uint64_t(e + 1u) * 32u + cc) * 4u).v[0];
-            float s = p.cap * tanh_s((acc + u) / float(p.cap));
-            SH_S[pp][cc] = s;
+            SH_S[cc] = p.cap * tanh_s((acc + u) / float(p.cap));
         }
         barrier();
         if (t == 0u) {
-            uint prev = e == 0u ? 0u : SH_IDX;
-            float best = SH_S[prev][0];
             uint idx = 0u;
-            float qs[16];
+            float best = SH_S[0];
             float mx = best;
-            [[unroll]] for (uint c = 0u; c < 16u; ++c) {
-                if (SH_S[prev][c] > mx) mx = SH_S[prev][c];
+            float qs[32];
+            [[unroll]] for (uint c = 0u; c < 32u; ++c) {
+                if (c < p.topk) mx = max(mx, SH_S[c]);
             }
             float z = 0.0;
-            [[unroll]] for (uint c = 0u; c < 16u; ++c) {
-                float q = greedy ? 0.0 : exp((SH_S[prev][c] - mx) / temp);
+            [[unroll]] for (uint c = 0u; c < 32u; ++c) {
+                float q = c < p.topk && !greedy ? exp((SH_S[c] - mx) / temp) : 0.0;
                 qs[c] = q;
                 z += q;
             }
             if (greedy) {
-                [[unroll]] for (uint c = 1u; c < 16u; ++c) {
-                    if (SH_S[prev][c] > best) { best = SH_S[prev][c]; idx = c; }
+                [[unroll]] for (uint c = 1u; c < 32u; ++c) {
+                    if (c < p.topk && SH_S[c] > best) { best = SH_S[c]; idx = c; }
                 }
-                [[unroll]] for (uint c = 0u; c < 16u; ++c) qs[c] = c == idx ? 1.0 : 0.0;
+                [[unroll]] for (uint c = 0u; c < 32u; ++c) qs[c] = c == idx ? 1.0 : 0.0;
             } else {
-                idx = 15u;
+                idx = p.topk - 1u; // sampled fallback is the LAST active candidate, not a hard-coded 15
                 float cum = 0.0;
-                [[unroll]] for (uint c = 0u; c < 16u; ++c) {
-                    cum += qs[c] / z;
-                    if (cum > 0.0 && uintBitsToFloat(GU32(p.sel_ctl).v[2u + e]) < cum) { idx = c; break; }
+                [[unroll]] for (uint c = 0u; c < 32u; ++c) {
+                    if (c < p.topk) {
+                        cum += qs[c] / z;
+                        if (cum > 0.0 && uintBitsToFloat(GU32(p.sel_ctl).v[2u + e]) < cum) { idx = c; break; }
+                    }
                 }
-                [[unroll]] for (uint c = 0u; c < 16u; ++c) qs[c] /= z;
+                [[unroll]] for (uint c = 0u; c < 32u; ++c) {
+                    if (c < p.topk) qs[c] /= z;
+                }
             }
             SH_IDX = idx;
             uint id = U32(p.cand + (uint64_t(e + 1u) * 32u + idx) * 4u).v[0];
             U32(p.out_ids + uint64_t(e) * 32u * 4u).v[0] = id;
             U32(p.out_idx + uint64_t(e) * 4u).v[0] = idx;
-            for (uint c = 0u; c < 16u; ++c) {
-                F32(p.out_q + (uint64_t(e) * 16u + c) * 4u).v[0] = qs[c];
+            [[unroll]] for (uint c = 0u; c < 32u; ++c) {
+                if (c < p.topk) F32(p.out_q + (uint64_t(e) * p.topk + c) * 4u).v[0] = qs[c];
             }
             // T=1 softmax probability of the chosen candidate, independent of the sampling
-            // temperature / greedy walk. Host reads out_q[112..119] to pick an adaptive W.
+            // temperature / greedy walk. Fixed offset keeps the host reader stable for any topk:
+            // out_q[7*32 .. 7*32+6] (words 224..230).
             float zc = 0.0;
-            [[unroll]] for (uint c = 0u; c < 16u; ++c) { zc += exp(SH_S[prev][c] - mx); }
-            F32(p.out_q + (uint64_t(7u * 16u + e) * 4u)).v[0] = exp(SH_S[prev][idx] - mx) / zc;
+            [[unroll]] for (uint c = 0u; c < 32u; ++c) {
+                if (c < p.topk) zc += exp(SH_S[c] - mx);
+            }
+            F32(p.out_q + uint64_t(7u * 32u + e) * 4u).v[0] = exp(SH_S[idx] - mx) / zc;
+            SH_PREV_ID = id;
         }
         barrier();
     }

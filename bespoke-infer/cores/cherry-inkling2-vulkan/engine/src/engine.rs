@@ -3946,13 +3946,13 @@ impl Engine {
         self.card.draft.as_ref().map(|d| d.hp.kind)
     }
 
-    /// DFlash-2's 16-candidate q per slot (None for the point-mass DSpark / 2DSD heads).
+    /// DFlash-2's up-to-32-candidate q per slot (None for the point-mass DSpark / 2DSD heads).
     pub fn draft_sampled_q(&self, w: usize) -> Option<Vec<Vec<(u32, f64)>>> {
         self.card.draft.as_ref().and_then(|d| {
             if d.hp.kind == crate::dspark::DraftKind::Dflash2 { Some(d.sampled_pairs(w)) } else { None }
         })
     }
-    /// DFlash-2 selector's per-slot T=1 confidence of the chosen candidate (slots 112..112+w in out_q_rb).
+    /// DFlash-2 selector's per-slot T=1 confidence of the chosen candidate (slots 224..224+w in out_q_rb).
     /// None for the point-mass DSpark / 2DSD heads.
     pub fn dflash2_slot_confs(&self, w_max: usize) -> Option<Vec<f32>> {
         self.card.draft.as_ref().and_then(|d| {
@@ -4024,7 +4024,7 @@ impl Engine {
     pub fn handoff_on(&self, greedy: bool) -> bool {
         self.card.draft.is_some() && self.topk && !self.emu && !self.prof && greedy
             && self.card.emb_tab.is_some()
-            && !self.card.draft.as_ref().is_some_and(|d| d.hp.kind == crate::dspark::DraftKind::Dflash2 && crate::dspark::adaptive_w_thresh().is_some())
+            && !self.card.draft.as_ref().is_some_and(|d| d.hp.kind == crate::dspark::DraftKind::Dflash2 && crate::dspark::adaptive_mode() != crate::dspark::AdaptiveMode::Off)
             && std::env::var("CHERRY_SPEC_HANDOFF").is_ok_and(|v| v == "1")
     }
 

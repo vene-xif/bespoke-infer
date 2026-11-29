@@ -749,9 +749,10 @@ fn dflash2_check(g: &Gpu, arena: &mut crate::gpu::Arena) -> Result<usize> {
         eprintln!("dflash2_attn 2 chunks + 8 block keys: max abs err {maxerr:.2e} {}", if ok { "ok" } else { "FAIL" });
     }
 
-    // ---- selector: greedy rank-256 path walk on synthetic Q8_0 codebooks ----
+    // ---- selector: greedy rank-256 path walk on synthetic Q8_0 codebooks, topk 16 and 32 ----
     {
         const NR: usize = 80;
+        const TOPK_MAX: usize = 32;
         let rank = 256usize;
         let mut predb = vec![0u8; NR * 272];
         let mut succb = vec![0u8; NR * 272];
@@ -790,59 +791,62 @@ fn dflash2_check(g: &Gpu, arena: &mut crate::gpu::Arena) -> Result<usize> {
         for i in 0..7 { ctlw[2 + i] = 0.5f32.to_bits(); }
         ctlw[9] = anchor;
         let ctls = arena.alloc(g, 64)?; ctls.write(0, &ctlw);
-        let ids = arena.alloc(g, 8 * 32 * 4)?;
-        let oq = arena.alloc(g, (7 * 16 + 7) * 4)?;
-        let oi = arena.alloc(g, 7 * 4)?;
-        let mut rec = Rec::new(g, false)?;
-        rec.begin(g, false)?;
-        let p = g.pipe("dflash2_select", &[])?;
-        let push = Push::new().p(cands.addr).p(uns.addr).p(gs.addr).p(ps.addr).p(ss.addr)
-            .p(ctls.addr).p(ids.addr).p(oq.addr).p(oi.addr)
-            .u(30).u(256).u(16).u(7);
-        ensure!(push.0.len() == 88, "dflash2_select push layout");
-        rec.dispatch(g, &p, &push, (1, 1, 1));
-        rec.end(g)?;
-        let f = g.fence()?;
-        gpu::submit(g, g.cq, rec.cb, f)?;
-        gpu::wait(g, f, 0)?;
-        unsafe { g.device.destroy_fence(f, None); }
-        let got_ids = ids.read::<u32>(0, 8 * 32);
-        let got_q = oq.read::<f32>(0, 7 * 16 + 7);
-        let got_idx = oi.read::<u32>(0, 7);
-        let mut bad = 0usize;
-        let mut prev = 0usize;
-        for e in 0..7usize {
-            let mut best = f64::NEG_INFINITY;
-            let mut bi = 0usize;
-            let mut sc = [0f64; 16];
-            let ge = &gv[(e + 1) * 256..(e + 2) * 256];
-            let pid = if e == 0 { anchor as usize } else { cand[e * 32 + prev] as usize };
-            for c in 0..16usize {
-                let cid = cand[(e + 1) * 32 + c] as usize;
-                let mut acc = 0f64;
-                for r in 0..256 {
-                    acc += pdeq[pid * 256 + r] as f64 * ge[r] as f64 * sdeq[cid * 256 + r] as f64;
+
+        for topk in [16usize, TOPK_MAX] {
+            let ids = arena.alloc(g, 8 * 32 * 4)?;
+            let oq = arena.alloc(g, (7 * TOPK_MAX + 8) * 4)?;
+            let oi = arena.alloc(g, 7 * 4)?;
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let p = g.pipe("dflash2_select", &[])?;
+            let push = Push::new().p(cands.addr).p(uns.addr).p(gs.addr).p(ps.addr).p(ss.addr)
+                .p(ctls.addr).p(ids.addr).p(oq.addr).p(oi.addr)
+                .u(30).u(256).u(topk as u32).u(7);
+            ensure!(push.0.len() == 88, "dflash2_select push layout");
+            rec.dispatch(g, &p, &push, (1, 1, 1));
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe { g.device.destroy_fence(f, None); }
+            let got_ids = ids.read::<u32>(0, 8 * 32);
+            let got_q = oq.read::<f32>(0, 7 * TOPK_MAX + 8);
+            let got_idx = oi.read::<u32>(0, 7);
+            let mut bad = 0usize;
+            let mut prev = 0usize;
+            for e in 0..7usize {
+                let mut best = f64::NEG_INFINITY;
+                let mut bi = 0usize;
+                let mut sc = [0f64; 32];
+                let ge = &gv[(e + 1) * 256..(e + 2) * 256];
+                let pid = if e == 0 { anchor as usize } else { cand[e * 32 + prev] as usize };
+                for c in 0..topk {
+                    let cid = cand[(e + 1) * 32 + c] as usize;
+                    let mut acc = 0f64;
+                    for r in 0..256 {
+                        acc += pdeq[pid * 256 + r] as f64 * ge[r] as f64 * sdeq[cid * 256 + r] as f64;
+                    }
+                    let s = 30.0 * (((acc + unary[(e + 1) * 32 + c] as f64) / 30.0).tanh());
+                    sc[c] = s;
+                    if s > best { best = s; bi = c; }
                 }
-                let s = 30.0 * (((acc + unary[(e + 1) * 32 + c] as f64) / 30.0).tanh());
-                sc[c] = s;
-                if s > best { best = s; bi = c; }
+                prev = bi;
+                if got_ids[e * 32] != cand[(e + 1) * 32 + bi] || got_idx[e] != bi as u32 { bad += 1; }
+                for c in 0..topk {
+                    let want = if c == bi { 1.0 } else { 0.0 };
+                    if (got_q[e * topk + c] - want).abs() > 1e-6 { bad += 1; }
+                }
+                // confidence: T=1 softmax probability of the chosen candidate, fixed offset for every topk
+                let mx = sc[..topk].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let z: f64 = sc[..topk].iter().map(|&s| (s - mx).exp()).sum();
+                let want_conf = (sc[bi] - mx).exp() / z;
+                let conf = got_q[7 * TOPK_MAX + e];
+                if !conf.is_finite() || conf <= 0.0 || conf > 1.0 || (conf as f64 - want_conf).abs() > 1e-3 { bad += 1; }
             }
-            prev = bi;
-            if got_ids[e * 32] != cand[(e + 1) * 32 + bi] || got_idx[e] != bi as u32 { bad += 1; }
-            for c in 0..16usize {
-                let want = if c == bi { 1.0 } else { 0.0 };
-                if (got_q[e * 16 + c] - want).abs() > 1e-6 { bad += 1; }
-            }
-            // confidence: T=1 softmax probability of the chosen candidate
-            let mx = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let z: f64 = sc.iter().map(|&s| (s - mx).exp()).sum();
-            let want_conf = (sc[bi] - mx).exp() / z;
-            let conf = got_q[7 * 16 + e];
-            if !conf.is_finite() || conf <= 0.0 || conf > 1.0 || (conf as f64 - want_conf).abs() > 1e-3 { bad += 1; }
+            let ok = bad == 0;
+            fails += !ok as usize;
+            eprintln!("dflash2_select greedy 7-slot walk (topk {topk}): {bad} wrong {}", if ok { "ok" } else { "FAIL" });
         }
-        let ok = bad == 0;
-        fails += !ok as usize;
-        eprintln!("dflash2_select greedy 7-slot walk: {bad} wrong {}", if ok { "ok" } else { "FAIL" });
     }
 
     // ---- generic tap concat with ntaps=4 (DFlash-2's fc input) ----

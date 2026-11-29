@@ -8,7 +8,7 @@ use anyhow::Result;
 use bespoke_cherry_inkling2::engine::{Batch, Engine, PendingSnap, NMAX, NOUT};
 use bespoke_cherry_inkling2::gpu;
 use bespoke_cherry_inkling2::kv::Kv;
-use bespoke_cherry_inkling2::dspark::{adaptive_w, adaptive_w_thresh};
+use bespoke_cherry_inkling2::dspark::{adaptive_mode, adaptive_w_select, AdaptiveMode};
 use bespoke_cherry_inkling2::vision::IMG_TOK;
 use bespoke_serve::server::{Job, JobStats};
 use std::collections::VecDeque;
@@ -885,12 +885,11 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
         (h.drafts, h.acc, h.final_tok, None)
     } else {
         let mut drafts = e.spec_draft_round(anchor, pos0, w)?;
-        if w > 1 {
-            if let Some(th) = adaptive_w_thresh() {
-                if let Some(confs) = e.dflash2_slot_confs(w) {
-                    w = adaptive_w(&confs, w, th);
-                    drafts.truncate(w);
-                }
+        let mode = adaptive_mode();
+        if w > 1 && mode != AdaptiveMode::Off {
+            if let Some(confs) = e.dflash2_slot_confs(w) {
+                w = adaptive_w_select(&confs, w, &mode).min(w);
+                drafts.truncate(w);
             }
         }
         let rows: Vec<_> = std::iter::once((res, pos0 as u32, anchor))
@@ -905,7 +904,7 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
             }
             if accepted == w { final_tok = cands[w][0].0; }
         } else {
-            // DFlash-2: q is the selector's 16-candidate distribution; DSpark keeps its point-mass proposal.
+            // DFlash-2: q is the selector's up-to-32-candidate distribution; DSpark keeps its point-mass proposal.
             let qs = if dflash2 { e.draft_sampled_q(w) } else { None };
             while accepted < w {
                 let gp = (a.job.prompt.len() + a.generated.len() + accepted) as u64;

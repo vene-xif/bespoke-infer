@@ -725,7 +725,7 @@ fn main() -> Result<()> {
         }
         Cmd::SpecCheck { tokens, prompt, steps, widths, draft } => {
             use std::time::Instant;
-            use bespoke_cherry_inkling2::dspark::{adaptive_w, adaptive_w_thresh};
+            use bespoke_cherry_inkling2::dspark::{adaptive_mode, adaptive_w_select, AdaptiveMode};
             let raw = std::fs::read(&tokens).context("tokens")?;
             let toks: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             let ws: Vec<usize> = widths.split(',').map(|x| x.trim().parse::<usize>().unwrap()).collect();
@@ -763,7 +763,7 @@ fn main() -> Result<()> {
                 eprintln!("   prof {:16} {:8.3} ms/step", "sum", sum / 1e6 / rounds.max(1) as f64);
             };
             for &w in &ws {
-                let adapt = adaptive_w_thresh();
+                let adapt = adaptive_mode();
                 e.spec_off()?;
                 e.reset_res(0)?;
                 e.set_pages(0, &pages);
@@ -842,15 +842,15 @@ fn main() -> Result<()> {
                         (h.drafts, cd, h.acc, h.final_tok)
                     } else {
                         let mut drafts = e.spec_draft_round(pending, pos0, wr)?;
-                        if let Some(th) = adapt {
+                        if adapt != AdaptiveMode::Off {
                             if wr > 1 {
                                 if let Some(confs) = e.dflash2_slot_confs(wr) {
-                                    wr = adaptive_w(&confs, wr, th);
+                                    wr = adaptive_w_select(&confs, wr, &adapt).min(wr);
                                     drafts.truncate(wr);
                                 }
                             }
                         }
-                        if adapt.is_some() && wr > 0 { ws_sum += wr; ws_n += 1; }
+                        if adapt != AdaptiveMode::Off && wr > 0 { ws_sum += wr; ws_n += 1; }
                         let mut rows = vec![(0usize, pos0 as u32, pending)];
                         rows.extend((0..wr).map(|j| (0usize, (pos0 + 1 + j) as u32, drafts[j])));
                         let cd = e.run_cands_spec(&Batch { rows, outs: (0..wr + 1).collect(), img_rows: vec![] }, 2)?;

@@ -4,7 +4,8 @@
 //! - stock DSpark: 3 layers, 4-tap softmax mix, RNN chain head, 1024 window + one linear KV plane.
 //! - 2DSD: 5 layers, raw 5-tap concat, vanilla Markov head, linear KV planes.
 //! - DFlash-2: 5 layers, all 2112-cell rings (2048 window), grouped dynamic conv inside both residual
-//!   branches, the target's raw output head, top-16 and a rank-256 selector with an after-correction softcap
+//!   branches, the target's raw output head, top-32 (configurable, default 32) and a rank-256 selector with an
+//!   after-correction softcap
 //!   (plan `docs/plans/inkling2-dflash2.md`). No linear plane, no dctx cap.
 
 use crate::engine::{Card, K, D, NMAX, TOPK};
@@ -23,6 +24,14 @@ pub const DFF2: usize = 6912; // DFlash-2 FFN width
 pub const DFLASH2_RING: usize = 2112; // 2048 window + 64 slack (plan §3.4)
 pub const ROPE_EXP_1E6: f32 = -0.3114307588956865; // -log2(1e6)/64
 pub const ROPE_EXP_1E4: f32 = -0.2076205059304612; // -log2(1e4)/64
+
+/// Candidate count passed as `p.topk` to `dflash2_select` (1..=32, default 32).
+pub fn dflash2_topk() -> usize {
+    std::env::var("CHERRY_DFLASH2_TOPK").ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(32)
+        .clamp(1, 32)
+}
 
 /// spec_ctl words (u32, BAR; kernels read via GU32; the host writes before every submit).
 pub const SPEC_ANCHOR: usize = 0;
@@ -128,8 +137,8 @@ pub struct Draft {
     hsel: Slice,       // [8][256] f32
     cand_dev: Slice,   // [8][32] u32 device (unaliased top-32 candidate ids for selector + sampled_pairs)
     cand_rb: Slice,    // [8][32] u32 readback
-    out_q: Slice,      // [7][16] f32 + 7 per-slot confidences at [112..119] device
-    out_q_rb: Slice,   // [7][16] f32 + 7 per-slot confidences at [112..119] readback
+    out_q: Slice,      // [7][topk<=32] f32 + 7 T=1 confidences at fixed [224..230] device
+    out_q_rb: Slice,   // [7][topk<=32] f32 + 7 T=1 confidences at fixed [224..230] readback
     out_idx: Slice,    // [7] u32
     pub sel_ctl: Slice,    // SEL_WORDS u32, BAR
     pub sel: Cell<[u32; SEL_WORDS]>,
@@ -158,8 +167,82 @@ pub fn default_tap_slots(kind: DraftKind, target_layers: &[usize]) -> Vec<usize>
     target_layers.iter().take(n).map(|&t| v2s(t)).collect()
 }
 
-/// Adaptive W: keep the longest draft prefix whose cumulative confidence stays at or above `thresh`.
-/// `confs[e]` is the T=1 softmax probability of slot e's chosen candidate (from dflash2_select).
+/// Adaptive W mode (`CHERRY_ADAPTIVE_W`). Off keeps the configured draft width; Threshold stops at the first
+/// prefix whose cumulative T=1 confidence falls below the threshold; Util maximizes expected tokens / step
+/// cost using the measured per-width ms curve (W=0..7).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AdaptiveMode {
+    Off,
+    Threshold(f32),
+    Util([f32; 8]),
+}
+
+/// Initial placeholder ms curve for W=0..7; to be replaced with on-GPU calibration.
+const UTIL_COST_DEFAULT: [f32; 8] = [16.0, 19.5, 22.5, 25.5, 28.5, 31.5, 34.5, 37.5];
+
+fn parse_adaptive_mode(v: &str) -> AdaptiveMode {
+    let v = v.trim();
+    match v.to_ascii_lowercase().as_str() {
+        "" | "0" | "off" | "false" => AdaptiveMode::Off,
+        "1" | "true" => AdaptiveMode::Threshold(0.45),
+        "util" => AdaptiveMode::Util(UTIL_COST_DEFAULT),
+        _ if v.to_ascii_lowercase().starts_with("util:") => {
+            let mut c = [0f32; 8];
+            let xs: Vec<_> = v[5..].split(',').collect();
+            if xs.len() == 8 && xs.iter().enumerate().all(|(i, x)| match x.trim().parse::<f32>() {
+                Ok(f) if f.is_finite() && f > 0.0 => { c[i] = f; true }
+                _ => false,
+            }) {
+                AdaptiveMode::Util(c)
+            } else {
+                AdaptiveMode::Off
+            }
+        }
+        _ => match v.parse::<f32>() {
+            Ok(x) if x.is_finite() && x > 0.0 && x <= 1.0 => AdaptiveMode::Threshold(x),
+            _ => AdaptiveMode::Off,
+        },
+    }
+}
+
+pub fn adaptive_mode() -> AdaptiveMode {
+    match std::env::var("CHERRY_ADAPTIVE_W") {
+        Ok(v) => parse_adaptive_mode(&v),
+        Err(_) => AdaptiveMode::Off,
+    }
+}
+
+/// Pick the draft width. Always >= 1 when `w_max >= 1`: spec verification commits one token even for W=0,
+/// so serve / spec-check keep at least one draft row in the round.
+pub fn adaptive_w_select(confs: &[f32], w_max: usize, mode: &AdaptiveMode) -> usize {
+    if w_max == 0 { return 0; }
+    match *mode {
+        AdaptiveMode::Off => w_max,
+        AdaptiveMode::Threshold(th) => adaptive_w(confs, w_max, th),
+        AdaptiveMode::Util(cost) => {
+            let cap = w_max.min(confs.len());
+            if cap == 0 { return 1; }
+            // E(w) = 1 + sum_{k=0..w-1} prod_{j=0..k} confs[j]: expected tokens committed per step.
+            // cost[0] is intentionally unused; w=0 would leave no draft row for spec verification.
+            let mut prod = 1.0f32;
+            let mut expected = 1.0f32;
+            let mut best_w = 1usize;
+            let mut best = f32::NEG_INFINITY;
+            for (i, &c) in confs.iter().take(cap).enumerate() {
+                prod *= c;
+                expected += prod;
+                let ms = cost[i + 1];
+                if ms.is_finite() && ms > 0.0 {
+                    let score = expected / ms;
+                    if score > best { best = score; best_w = i + 1; }
+                }
+            }
+            best_w
+        }
+    }
+}
+
+/// Legacy threshold helper; kept as a thin wrapper so direct callers stay source-compatible.
 pub fn adaptive_w(confs: &[f32], w_max: usize, thresh: f32) -> usize {
     let mut prod = 1.0f32;
     let mut w = 1usize;
@@ -172,21 +255,6 @@ pub fn adaptive_w(confs: &[f32], w_max: usize, thresh: f32) -> usize {
         }
     }
     w.min(w_max)
-}
-
-/// `CHERRY_ADAPTIVE_W`: unset / "0" = fixed width; "1" = 0.22; any f32 in (0,1] = explicit threshold.
-pub fn adaptive_w_thresh() -> Option<f32> {
-    match std::env::var("CHERRY_ADAPTIVE_W") {
-        Ok(v) => {
-            if v == "0" { return None; }
-            if v == "1" { return Some(0.22); }
-            match v.parse::<f32>() {
-                Ok(x) if x > 0.0 && x <= 1.0 => Some(x),
-                _ => None,
-            }
-        }
-        Err(_) => None,
-    }
 }
 
 impl Draft {
@@ -421,8 +489,8 @@ impl Draft {
             let hs = f32(scratch, g, DBLOCK * DRANK)?;
             let cdev = scratch.alloc(g, DBLOCK * TOPK * 4)?;
             let crb = rb.alloc(g, DBLOCK * TOPK * 4)?;
-            let oq = f32(scratch, g, 7 * 16 + 7)?;
-            let oqrb = f32(rb, g, 7 * 16 + 7)?;
+            let oq = f32(scratch, g, 7 * 32 + 8)?;
+            let oqrb = f32(rb, g, 7 * 32 + 8)?;
             let oi = scratch.alloc(g, 7 * 4)?;
             let sc = bar.alloc(g, SEL_WORDS * 4)?;
             sc.write(0, &[0u32; SEL_WORDS]);
@@ -488,17 +556,19 @@ impl Draft {
         self.sel.set(s);
     }
 
-    /// The selector's 16 (token, q) pairs per slot, for serve's sampled acceptance path.
+    /// The selector's up-to-32 (token, q) pairs per slot, for serve's sampled acceptance path.
     pub fn sampled_pairs(&self, w: usize) -> Vec<Vec<(u32, f64)>> {
+        let topk = dflash2_topk();
         let ids = self.cand_rb.read::<u32>(0, DBLOCK * TOPK);
-        let qs = self.out_q_rb.read::<f32>(0, 7 * 16);
+        let qs = self.out_q_rb.read::<f32>(0, 7 * topk);
         // unaliased candidate sets C[e] live in cand_rb row e+1; chosen path ids live in dids row e
-        (0..w.min(7)).map(|e| (0..16).map(|c| (ids[(e + 1) * TOPK + c], qs[e * 16 + c] as f64)).collect()).collect()
+        (0..w.min(7)).map(|e| (0..topk)
+            .map(|c| (ids[(e + 1) * TOPK + c], qs[e * topk + c] as f64)).collect()).collect()
     }
 
-    /// DFlash-2 selector's per-slot T=1 confidence of the chosen candidate (out_q words 112..119).
+    /// DFlash-2 selector's per-slot T=1 confidence of the chosen candidate (out_q words 224..230).
     pub fn slot_confs(&self, w_max: usize) -> Vec<f32> {
-        self.out_q_rb.read::<f32>(7 * 16, w_max.min(7))
+        self.out_q_rb.read::<f32>(7 * 32, w_max.min(7))
     }
 
     /// Tensor by (short) name: bare names resolve to `<name>.weight` (`.bias` fallback), like llama.cpp's lookup.
@@ -870,12 +940,12 @@ impl Draft {
         let push = Push::new().p(self.cand_dev.addr).p(self.dids_val.addr).p(self.hsel.addr)
             .p(self.w("selector.predecessor.weight").addr).p(self.w("selector.successor.weight").addr)
             .p(self.sel_ctl.addr).p(self.dids_dev.addr).p(self.out_q.addr).p(self.out_idx.addr)
-            .u(self.hp.softcap as u32).u(self.hp.selector_rank as u32).u(self.hp.selector_top_k as u32).u(7);
+            .u(self.hp.softcap as u32).u(self.hp.selector_rank as u32).u(dflash2_topk() as u32).u(7);
         assert_eq!(push.0.len(), 88, "dflash2_select push layout");
         rec.dispatch(g, &ps, &push, (1, 1, 1));
         rec.copy(g, &self.dids_dev, &self.dids, DBLOCK * TOPK * 4);
         rec.copy(g, &self.cand_dev, &self.cand_rb, DBLOCK * TOPK * 4);
-        rec.copy(g, &self.out_q, &self.out_q_rb, (7 * 16 + 7) * 4);
+        rec.copy(g, &self.out_q, &self.out_q_rb, (7 * 32 + 8) * 4);
         Ok(())
     }
 
@@ -911,5 +981,56 @@ impl Draft {
         };
         rec.dispatch(g, &p, &push, grid);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_threshold_selects_longest_confident_prefix() {
+        let confs = [0.9f32, 0.9, 0.9];
+        assert_eq!(adaptive_w_select(&confs, 7, &AdaptiveMode::Off), 7);
+        assert_eq!(adaptive_w_select(&confs, 7, &AdaptiveMode::Threshold(0.45)), 3);
+        assert_eq!(adaptive_w_select(&confs, 7, &AdaptiveMode::Threshold(0.8)), 2);
+        assert_eq!(adaptive_w_select(&confs, 7, &AdaptiveMode::Threshold(0.95)), 1);
+        // one low-confidence slot never drops below the single draft row
+        assert_eq!(adaptive_w_select(&[0.01], 7, &AdaptiveMode::Threshold(0.45)), 1);
+        assert_eq!(adaptive_w_select(&confs, 0, &AdaptiveMode::Threshold(0.45)), 0);
+    }
+
+    #[test]
+    fn adaptive_util_trades_expected_tokens_for_step_cost() {
+        let confs = [0.95f32, 0.95, 0.95];
+        let flat = [1f32; 8];
+        assert_eq!(adaptive_w_select(&confs, 7, &AdaptiveMode::Util(flat)), 3);
+        assert_eq!(adaptive_w_select(&confs, 2, &AdaptiveMode::Util(flat)), 2);
+        // a steep W=2 cost makes the one-draft round win despite higher acceptance
+        let steep = [1f32, 1.1, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0];
+        assert_eq!(adaptive_w_select(&confs, 3, &AdaptiveMode::Util(steep)), 1);
+        // cost[0] is never consulted, and w is clamped to confs.len()
+        let zero = [0.01f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        assert_eq!(adaptive_w_select(&[0.9, 0.9], 7, &AdaptiveMode::Util(zero)), 2);
+    }
+
+    #[test]
+    fn adaptive_mode_parses_env_values() {
+        assert_eq!(parse_adaptive_mode("0"), AdaptiveMode::Off);
+        assert_eq!(parse_adaptive_mode("off"), AdaptiveMode::Off);
+        assert_eq!(parse_adaptive_mode("false"), AdaptiveMode::Off);
+        assert_eq!(parse_adaptive_mode("1"), AdaptiveMode::Threshold(0.45));
+        assert_eq!(parse_adaptive_mode("TRUE"), AdaptiveMode::Threshold(0.45));
+        assert_eq!(parse_adaptive_mode("0.45"), AdaptiveMode::Threshold(0.45));
+        assert_eq!(parse_adaptive_mode("util"), AdaptiveMode::Util(UTIL_COST_DEFAULT));
+        assert_eq!(parse_adaptive_mode("util:1,2,3,4,5,6,7,8"),
+            AdaptiveMode::Util([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]));
+        assert_eq!(parse_adaptive_mode("util:1,2,3"), AdaptiveMode::Off);
+        assert_eq!(parse_adaptive_mode("1.5"), AdaptiveMode::Off);
+    }
+
+    #[test]
+    fn dflash2_topk_is_clamped() {
+        assert!(dflash2_topk() >= 1 && dflash2_topk() <= 32);
     }
 }

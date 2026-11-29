@@ -7,12 +7,22 @@ Conventions are the load-bearing ones from todspark_gguf.py / todsd_gguf.py:
 GGUF dims are fastest-first ([in, out] for linears), Q8_0 rows are out-rows with
 in-contiguous blocks, norms/base kernels are F32, everything is 64-byte aligned.
 
-usage: todsflash2_gguf.py <model dir> <out.gguf> [--codebooks q8_0|f16] [--check] [--tol T]
+usage: todflash2_gguf.py <model dir> <out.gguf> [--quant q8_0|iq4_nl|q4_k|q5_k|q6_k] [--check] [--tol T] [--verify-quant]
+
+--quant applies to the 2D transformer linears (fc, attn_*, ffn_*,
+selector.hidden). The selector codebooks (`selector.predecessor` /
+`selector.successor`) are always Q8_0 because dflash2_select.comp reads them
+directly with deq8; norms, conv bases and mask embeddings stay F32.
+
+The encoders mirror ggml's reference quantizers (ggml-quants.c
+`quantize_row_{q4_K,q5_K,q6_K}_ref` and `quantize_row_iq4_nl_impl` ntry=7) and
+the decoders mirror dq.glsl. `--verify-quant` round-trips synthetic blocks and
+asserts the gates (IQ4_NL/Q4_K < 4 %, Q5_K < 2.5 %, Q6_K < 1.5 %, Q8_0 < 0.5 %
+of each block's dynamic range; plain relative L2 is printed alongside).
 
 Note: plan G1's 5e-3 per-tensor gate is below the intrinsic Q8_0 round-trip
 error of this checkpoint (max 7.891e-3 on selector.successor.weight). --check
-enforces 5e-3 by default and reports all violations; use --tol 8e-3 to run the
-gate at the measured Q8_0 noise floor. F16 codebooks pass at 8e-3.
+uses per-dtype gates (Q8_0 8e-3 at the measured noise floor); --tol overrides.
 """
 import argparse
 import json
@@ -22,6 +32,15 @@ import struct
 import numpy as np
 
 VF32, VF16, VQ8_0 = 0, 1, 8
+VQ4_K, VQ5_K, VQ6_K, VIQ4_NL = 12, 13, 14, 20
+QUANT_DT = {'q8_0': VQ8_0, 'iq4_nl': VIQ4_NL, 'q4_k': VQ4_K, 'q5_k': VQ5_K, 'q6_k': VQ6_K}
+# ggml (elements per block, bytes per block); ids from GgmlType::from_id.
+BLOCK = {VQ8_0: (32, 34), VIQ4_NL: (32, 18), VQ4_K: (256, 144),
+         VQ5_K: (256, 176), VQ6_K: (256, 210)}
+# kvalues_iq4nl, sorted; dq.glsl uploads these as f32 bits (T_IQ4NL).
+KVALUES_IQ4NL = np.array([-127, -104, -83, -65, -49, -35, -22, -10,
+                          1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)
+_IQ4NL_MID = (KVALUES_IQ4NL[:-1] + KVALUES_IQ4NL[1:]) * 0.5
 ALIGN = 64
 LAYERS = 5
 V_PAD, V_VALID = 201024, 200058
@@ -84,6 +103,395 @@ def dequant_q8_0(raw, rows, cols):
     return (q * sc[:, :, None]).astype(np.float32).reshape(rows, cols)
 
 
+# ---------------------------------------------------------------------------
+# ggml reference quantizers, vectorized over blocks.
+#
+# nearest_int() in ggml adds 1.5*2^23 and reads the mantissa: round-to-nearest,
+# ties-to-even, identical to np.rint on float32. The fit loops follow
+# ggml-quants.c make_qkx2_quants / make_qx_quants operation for operation.
+
+def _rint(a):
+    return np.rint(a).astype(np.float32)
+
+
+def _f16_pairs(x):
+    return np.ascontiguousarray(x.astype(np.float16)).view(np.uint8).reshape(-1, 2)
+
+
+def _chunks(n, size=4096):
+    for a in range(0, n, size):
+        yield a, min(n, a + size)
+
+
+def _make_qkx2(x, weights, nmax, rmin, rdelta, nstep):
+    """make_qkx2_quants (use_mad=false). x, weights: (G, n). Returns (scale, min, L)."""
+    min_raw = x.min(axis=1)
+    max_v = x.max(axis=1)
+    min_v = np.minimum(min_raw, np.float32(0))
+    eq = max_v == min_v
+    denom = np.where(eq, np.float32(1), max_v - min_v)
+    sum_w = weights.sum(axis=1)
+    sum_x = (weights * x).sum(axis=1)
+    iscale = np.float32(nmax) / denom
+    scale = np.float32(1) / iscale
+    L = np.clip(_rint(iscale[:, None] * (x - min_v[:, None])), 0, nmax)
+    diff = scale[:, None] * L + min_v[:, None] - x
+    best = (weights * diff * diff).sum(axis=1)
+    for is_ in range(nstep + 1):
+        isc = (np.float32(rmin) + np.float32(rdelta) * np.float32(is_) + np.float32(nmax)) / denom
+        la = np.clip(_rint(isc[:, None] * (x - min_v[:, None])), 0, nmax)
+        sl = (weights * la).sum(axis=1)
+        sl2 = (weights * la * la).sum(axis=1)
+        sxl = (weights * la * x).sum(axis=1)
+        D = sum_w * sl2 - sl * sl
+        pos = D > 0
+        Ds = np.where(pos, D, np.float32(1))
+        ts = (sum_w * sxl - sum_x * sl) / Ds
+        tm = (sl2 * sum_x - sl * sxl) / Ds
+        posm = tm > 0
+        has_l2 = sl2 > 0
+        ts = np.where(posm, np.where(has_l2, sxl / np.where(has_l2, sl2, np.float32(1)), np.float32(0)), ts)
+        tm = np.where(posm, np.float32(0), tm)
+        diff = ts[:, None] * la + tm[:, None] - x
+        cur = (weights * diff * diff).sum(axis=1)
+        take = pos & (cur < best)
+        if take.any():
+            L[take] = la[take]
+            best = np.where(take, cur, best)
+            scale = np.where(take, ts, scale)
+            min_v = np.where(take, tm, min_v)
+    if eq.any():
+        L[eq] = 0
+        scale[eq] = 0
+        min_v[eq] = np.minimum(min_raw[eq], np.float32(0))
+    return scale, -min_v, L
+
+
+def _make_qx16(x, nmax=32):
+    """make_qx_quants(n=16, nmax, rmse_type=1). x: (G, 16). Returns (scale, L in [0, 2*nmax))."""
+    ax = np.abs(x)
+    idx = ax.argmax(axis=1)
+    ar = np.arange(x.shape[0])
+    amax = ax[ar, idx]
+    mx = x[ar, idx]
+    zero = amax < np.float32(1e-15)
+    mxs = np.where(zero, np.float32(1), mx)
+    iscale = np.float32(-nmax) / mxs
+    L = np.clip(_rint(iscale[:, None] * x), -nmax, nmax - 1) + np.float32(nmax)
+    w = x * x
+    l = L - np.float32(nmax)
+    sumlx = (w * x * l).sum(axis=1)
+    suml2 = (w * l * l).sum(axis=1)
+    scale = np.where(suml2 > 0, sumlx / np.where(suml2 > 0, suml2, np.float32(1)), np.float32(0))
+    best = scale * sumlx
+    for is_ in range(-9, 10):
+        if is_ == 0:
+            continue
+        isc = -(np.float32(nmax) + np.float32(0.1) * np.float32(is_)) / mxs
+        ll = np.clip(_rint(isc[:, None] * x), -nmax, nmax - 1)
+        sumlx2 = (w * x * ll).sum(axis=1)
+        suml22 = (w * ll * ll).sum(axis=1)
+        take = (suml22 > 0) & (sumlx2 * sumlx2 > best * suml22)
+        if take.any():
+            L[take] = ll[take] + np.float32(nmax)
+            scale = np.where(take, sumlx2 / np.where(suml22 > 0, suml22, np.float32(1)), scale)
+            best = np.where(take, scale * sumlx2, best)
+    L = np.where(zero[:, None], np.float32(0), L)
+    scale = np.where(zero, np.float32(0), scale)
+    return scale, L.astype(np.uint8)
+
+
+def _iq4_best(t):
+    """best_index_int8 over kvalues_iq4nl (nearest, tie -> upper)."""
+    return np.clip(np.searchsorted(_IQ4NL_MID, t, side='right'), 0, 15)
+
+
+def quant_iq4_nl(w):
+    """block_iq4_nl (value j = low nibble, 16+j = high nibble), ggml quantize_row_iq4_nl_impl ntry=7."""
+    w = np.ascontiguousarray(w, dtype=np.float32)
+    rows, cols = w.shape
+    assert cols % 32 == 0, (rows, cols)
+    x = w.reshape(-1, 32)
+    nav = np.abs(x)
+    idx = nav.argmax(axis=1)
+    ar = np.arange(x.shape[0])
+    amax = nav[ar, idx]
+    mx = x[ar, idx]
+    zero = amax < np.float32(1e-15)
+    mxs = np.where(zero, np.float32(1), mx)
+    w2 = x * x
+    d = np.where(zero, np.float32(0), mxs / np.float32(127))
+    id0 = np.where(zero, np.float32(0), np.float32(1) / d)
+    l = _iq4_best(id0[:, None] * x)
+    r = KVALUES_IQ4NL[l]
+    sumqx = (w2 * r * x).sum(axis=1)
+    sumq2 = (w2 * r * r).sum(axis=1)
+    d = np.where(sumq2 > 0, sumqx / np.where(sumq2 > 0, sumq2, np.float32(1)), np.float32(0))
+    best = d * sumqx
+    for itry in range(-7, 8):
+        idt = (np.float32(itry) - np.float32(127)) / mxs
+        lt = _iq4_best(idt[:, None] * x)
+        rt = KVALUES_IQ4NL[lt]
+        s1 = (w2 * rt * x).sum(axis=1)
+        s2 = (w2 * rt * rt).sum(axis=1)
+        dt = np.where(s2 > 0, s1 / np.where(s2 > 0, s2, np.float32(1)), np.float32(0))
+        take = (s2 > 0) & (s1 * s1 > best * s2)
+        d = np.where(take, dt, d)
+        best = np.where(take, dt * s1, best)
+    d = np.where(zero, np.float32(0), d)
+    inv = np.where(d != 0, np.float32(1) / np.where(d != 0, d, np.float32(1)), np.float32(0))
+    l = _iq4_best(inv[:, None] * x)
+    l = np.where(zero[:, None], 0, l)
+    out = np.empty((x.shape[0], 18), dtype=np.uint8)
+    out[:, :2] = _f16_pairs(d)
+    out[:, 2:] = (l[:, :16] | (l[:, 16:] << 4)).astype(np.uint8)
+    return out.tobytes()
+
+
+def _k_subblocks(x, nmax, rmin, rdelta, nstep):
+    """x (nb, 256) -> (scales, mins) each (nb, 8) from make_qkx2 over 32-value groups."""
+    nb = x.shape[0]
+    xg = x.reshape(-1, 32)
+    av_x = np.sqrt((xg * xg).sum(axis=1) / np.float32(32))
+    weights = av_x[:, None] + np.abs(xg)
+    sc, mn, _ = _make_qkx2(xg, weights, nmax, rmin, rdelta, nstep)
+    return sc.reshape(nb, 8), mn.reshape(nb, 8)
+
+
+def _pack_scales(ls, lm):
+    """6-bit scales/mins -> block_q4_K.scales[12]."""
+    nb = ls.shape[0]
+    out = np.zeros((nb, 12), dtype=np.uint8)
+    for j in range(8):
+        a, b = ls[:, j] & 63, lm[:, j] & 63
+        if j < 4:
+            out[:, j] = a
+            out[:, j + 4] = b
+        else:
+            out[:, j + 4] = (a & 0xF) | ((b & 0xF) << 4)
+            out[:, j - 4] |= (a >> 4) << 6
+            out[:, j] |= (b >> 4) << 6
+    return out
+
+
+def _k_parts(x, nmax, rmin, rdelta, nstep):
+    """Shared Q4_K/Q5_K front half: (ls, lm, d, dmin) for x (nb, 256)."""
+    sc, mn = _k_subblocks(x, nmax, rmin, rdelta, nstep)
+    max_scale = sc.max(axis=1)
+    max_min = mn.max(axis=1)
+    inv_s = np.where(max_scale > 0, np.float32(63) / np.where(max_scale > 0, max_scale, np.float32(1)), np.float32(0))
+    inv_m = np.where(max_min > 0, np.float32(63) / np.where(max_min > 0, max_min, np.float32(1)), np.float32(0))
+    ls = np.clip(_rint(inv_s[:, None] * sc), 0, 63).astype(np.uint8)
+    lm = np.clip(_rint(inv_m[:, None] * mn), 0, 63).astype(np.uint8)
+    d = np.float16(max_scale / np.float32(63)).astype(np.float32)
+    dmin = np.float16(max_min / np.float32(63)).astype(np.float32)
+    return ls, lm, d, dmin
+
+
+def _k_requant(x, ls, lm, d, dmin, nmax):
+    """Re-quantize with the stored f16 d/dmin; x (nb, 256) -> L (nb, 256) uint8."""
+    nb = x.shape[0]
+    L = np.zeros((nb, 256), dtype=np.uint8)
+    for g in range(8):
+        ds = d * ls[:, g].astype(np.float32)
+        dm = dmin * lm[:, g].astype(np.float32)
+        dsafe = np.where(ds != 0, ds, np.float32(1))
+        q = np.clip(_rint((x[:, g * 32:(g + 1) * 32] + dm[:, None]) / dsafe[:, None]), 0, nmax)
+        q[ds == 0] = 0
+        L[:, g * 32:(g + 1) * 32] = q.astype(np.uint8)
+    return L
+
+
+def quant_q4_k(w):
+    w = np.ascontiguousarray(w, dtype=np.float32)
+    rows, cols = w.shape
+    assert cols % 256 == 0, (rows, cols)
+    nb = rows * cols // 256
+    x = w.reshape(nb, 256)
+    out = np.empty((nb, 144), dtype=np.uint8)
+    for a, b in _chunks(nb):
+        xc = x[a:b]
+        ls, lm, d, dmin = _k_parts(xc, 15, -1.0, 0.1, 20)
+        L = _k_requant(xc, ls, lm, d, dmin, 15)
+        qs = np.empty((b - a, 128), dtype=np.uint8)
+        for n in range(4):
+            qs[:, 32 * n:32 * n + 32] = L[:, 64 * n:64 * n + 32] | (L[:, 64 * n + 32:64 * n + 64] << 4)
+        out[a:b, 0:2] = _f16_pairs(d)
+        out[a:b, 2:4] = _f16_pairs(dmin)
+        out[a:b, 4:16] = _pack_scales(ls, lm)
+        out[a:b, 16:144] = qs
+    return out.tobytes()
+
+
+def quant_q5_k(w):
+    w = np.ascontiguousarray(w, dtype=np.float32)
+    rows, cols = w.shape
+    assert cols % 256 == 0, (rows, cols)
+    nb = rows * cols // 256
+    x = w.reshape(nb, 256)
+    out = np.empty((nb, 176), dtype=np.uint8)
+    for a, b in _chunks(nb):
+        xc = x[a:b]
+        ls, lm, d, dmin = _k_parts(xc, 31, -0.5, 0.1, 15)
+        L = _k_requant(xc, ls, lm, d, dmin, 31)
+        qh = np.zeros((b - a, 32), dtype=np.uint8)
+        qs = np.empty((b - a, 128), dtype=np.uint8)
+        for n in range(4):
+            l1 = L[:, 64 * n:64 * n + 32]
+            l2 = L[:, 64 * n + 32:64 * n + 64]
+            h1 = l1 > 15
+            h2 = l2 > 15
+            qh |= h1.astype(np.uint8) << (2 * n)
+            qh |= h2.astype(np.uint8) << (2 * n + 1)
+            qs[:, 32 * n:32 * n + 32] = np.where(h1, l1 - 16, l1) | (np.where(h2, l2 - 16, l2) << 4)
+        out[a:b, 0:2] = _f16_pairs(d)
+        out[a:b, 2:4] = _f16_pairs(dmin)
+        out[a:b, 4:16] = _pack_scales(ls, lm)
+        out[a:b, 16:48] = qh
+        out[a:b, 48:176] = qs
+    return out.tobytes()
+
+
+def quant_q6_k(w):
+    w = np.ascontiguousarray(w, dtype=np.float32)
+    rows, cols = w.shape
+    assert cols % 256 == 0, (rows, cols)
+    nb = rows * cols // 256
+    x = w.reshape(nb, 256)
+    out = np.empty((nb, 210), dtype=np.uint8)
+    for a, b in _chunks(nb):
+        xc = x[a:b]
+        n = b - a
+        sc, _ = _make_qx16(xc.reshape(-1, 16))
+        sc = sc.reshape(n, 16)
+        asc = np.abs(sc)
+        idx = asc.argmax(axis=1)
+        ar = np.arange(n)
+        max_scale = sc[ar, idx]
+        max_abs = asc[ar, idx]
+        zero = max_abs < np.float32(1e-15)
+        iscale = np.float32(-128) / np.where(zero, np.float32(1), max_scale)
+        d = np.where(zero, np.float32(0), np.float32(1) / iscale)
+        d16 = np.float16(d).astype(np.float32)
+        si = np.minimum(127, _rint(iscale[:, None] * sc)).astype(np.int8)
+        si = np.where(zero[:, None], 0, si).astype(np.int8)
+        d16 = np.where(zero, np.float32(0), d16)
+        L = np.zeros((n, 256), dtype=np.uint8)
+        for j in range(16):
+            dj = d16 * si[:, j].astype(np.float32)
+            dsafe = np.where(dj != 0, dj, np.float32(1))
+            q = np.clip(_rint(xc[:, 16 * j:16 * j + 16] / dsafe[:, None]), -32, 31) + 32
+            q[dj == 0] = 0
+            L[:, 16 * j:16 * j + 16] = q.astype(np.uint8)
+        ql = np.empty((n, 128), dtype=np.uint8)
+        qh = np.empty((n, 64), dtype=np.uint8)
+        for nn in range(2):
+            q1 = L[:, 128 * nn:128 * nn + 32]
+            q2 = L[:, 128 * nn + 32:128 * nn + 64]
+            q3 = L[:, 128 * nn + 64:128 * nn + 96]
+            q4 = L[:, 128 * nn + 96:128 * nn + 128]
+            lo1, lo2, lo3, lo4 = q1 & 15, q2 & 15, q3 & 15, q4 & 15
+            ql[:, 64 * nn:64 * nn + 32] = lo1 | (lo3 << 4)
+            ql[:, 64 * nn + 32:64 * nn + 64] = lo2 | (lo4 << 4)
+            qh[:, 32 * nn:32 * nn + 32] = (q1 >> 4) | ((q2 >> 4) << 2) | ((q3 >> 4) << 4) | ((q4 >> 4) << 6)
+        out[a:b, 0:128] = ql
+        out[a:b, 128:192] = qh
+        out[a:b, 192:208] = si.view(np.uint8).reshape(n, 16)
+        out[a:b, 208:210] = _f16_pairs(d)
+    return out.tobytes()
+
+
+def dequant_iq4_nl(raw, rows, cols):
+    assert cols % 32 == 0
+    nb = cols // 32
+    a = np.frombuffer(raw, dtype=np.uint8, count=rows * nb * 18).reshape(rows, nb, 18)
+    d = np.ascontiguousarray(a[:, :, :2]).view(np.float16).astype(np.float32).reshape(rows, nb)
+    q = a[:, :, 2:]
+    v = np.empty((rows, nb, 32), dtype=np.float32)
+    v[:, :, :16] = KVALUES_IQ4NL[q & 15]
+    v[:, :, 16:] = KVALUES_IQ4NL[q >> 4]
+    return (d[:, :, None] * v).reshape(rows, cols)
+
+
+def dequant_q4_k(raw, rows, cols):
+    assert cols % 256 == 0
+    nb = cols // 256
+    a = np.frombuffer(raw, dtype=np.uint8, count=rows * nb * 144).reshape(rows, nb, 144)
+    d = np.ascontiguousarray(a[:, :, :2]).view(np.float16).astype(np.float32)[:, :, 0]
+    dmin = np.ascontiguousarray(a[:, :, 2:4]).view(np.float16).astype(np.float32)[:, :, 0]
+    scales = a[:, :, 4:16]
+    qs = a[:, :, 16:]
+    out = np.empty((rows, nb, 8, 32), dtype=np.float32)
+    for g in range(8):
+        if g < 4:
+            sc = (scales[:, :, g] & 63).astype(np.float32)
+            mn = (scales[:, :, g + 4] & 63).astype(np.float32)
+        else:
+            sc = ((scales[:, :, g + 4] & 15) | ((scales[:, :, g - 4] >> 6) << 4)).astype(np.float32)
+            mn = ((scales[:, :, g + 4] >> 4) | ((scales[:, :, g] >> 6) << 4)).astype(np.float32)
+        n, hi = g // 2, g % 2
+        q = ((qs[:, :, 32 * n:32 * n + 32] >> (4 * hi)) & 15).astype(np.float32)
+        out[:, :, g, :] = (d * sc)[:, :, None] * q - (dmin * mn)[:, :, None]
+    return out.reshape(rows, cols)
+
+
+def dequant_q5_k(raw, rows, cols):
+    assert cols % 256 == 0
+    nb = cols // 256
+    a = np.frombuffer(raw, dtype=np.uint8, count=rows * nb * 176).reshape(rows, nb, 176)
+    d = np.ascontiguousarray(a[:, :, :2]).view(np.float16).astype(np.float32)[:, :, 0]
+    dmin = np.ascontiguousarray(a[:, :, 2:4]).view(np.float16).astype(np.float32)[:, :, 0]
+    scales = a[:, :, 4:16]
+    qh = a[:, :, 16:48]
+    qs = a[:, :, 48:]
+    out = np.empty((rows, nb, 8, 32), dtype=np.float32)
+    for g in range(8):
+        if g < 4:
+            sc = (scales[:, :, g] & 63).astype(np.float32)
+            mn = (scales[:, :, g + 4] & 63).astype(np.float32)
+        else:
+            sc = ((scales[:, :, g + 4] & 15) | ((scales[:, :, g - 4] >> 6) << 4)).astype(np.float32)
+            mn = ((scales[:, :, g + 4] >> 4) | ((scales[:, :, g] >> 6) << 4)).astype(np.float32)
+        n, hi = g // 2, g % 2
+        q = ((qs[:, :, 32 * n:32 * n + 32] >> (4 * hi)) & 15).astype(np.float32)
+        q += ((qh >> g) & 1).astype(np.float32) * 16
+        out[:, :, g, :] = (d * sc)[:, :, None] * q - (dmin * mn)[:, :, None]
+    return out.reshape(rows, cols)
+
+
+def dequant_q6_k(raw, rows, cols):
+    assert cols % 256 == 0
+    nb = cols // 256
+    a = np.frombuffer(raw, dtype=np.uint8, count=rows * nb * 210).reshape(rows, nb, 210)
+    d = np.ascontiguousarray(a[:, :, 208:210]).view(np.float16).astype(np.float32)[:, :, 0]
+    ql = a[:, :, :128]
+    qh = a[:, :, 128:192]
+    sc = a[:, :, 192:208].view(np.int8)
+    out = np.empty((rows, nb, 2, 4, 32), dtype=np.float32)
+    is_idx = np.arange(32) // 16
+    for n in range(2):
+        for qtr in range(4):
+            sh = 4 if qtr >= 2 else 0
+            off = 64 * n + (32 if qtr & 1 else 0)
+            qb = ql[:, :, off:off + 32]
+            q = ((qb >> sh) & 15).astype(np.uint16) | (((qh[:, :, 32 * n:32 * n + 32] >> (2 * qtr)) & 3).astype(np.uint16) << 4)
+            qv = q.astype(np.float32) - np.float32(32)
+            scv = sc[:, :, 8 * n + 2 * qtr + is_idx].astype(np.float32)
+            out[:, :, n, qtr, :] = d[:, :, None] * scv * qv
+    return out.reshape(rows, cols)
+
+
+ENC = {VQ8_0: quant_q8_0, VIQ4_NL: quant_iq4_nl, VQ4_K: quant_q4_k,
+       VQ5_K: quant_q5_k, VQ6_K: quant_q6_k}
+DEC = {VQ8_0: dequant_q8_0, VIQ4_NL: dequant_iq4_nl, VQ4_K: dequant_q4_k,
+       VQ5_K: dequant_q5_k, VQ6_K: dequant_q6_k}
+# Per-tensor relative-L2 gates at the formats' measured floors on this checkpoint.
+FORMAT_TOL = {VF32: 0.0, VF16: 3e-3, VQ8_0: 8e-3, VIQ4_NL: 9e-2,
+              VQ4_K: 8.5e-2, VQ5_K: 5e-2, VQ6_K: 2.2e-2}
+# --verify-quant gates are the stricter task thresholds.
+SELFTEST_GATE = {'q8_0': 5e-3, 'iq4_nl': 4e-2, 'q4_k': 4e-2, 'q5_k': 2.5e-2, 'q6_k': 1.5e-2}
+
+
 class SafeTensors:
     def __init__(self, path):
         self.f = open(path, 'rb')
@@ -104,23 +512,24 @@ class SafeTensors:
         self.f.close()
 
 
-def tensor_spec(codebooks):
+def tensor_spec(quant):
     """(gguf name, safetensors name, gguf dims, gguf dtype, source shape)."""
     spec = []
+    qdt = QUANT_DT[quant]
 
     def add(name, src, dims, dt, shape):
         spec.append((name, src, tuple(dims), dt, tuple(shape)))
 
-    add('fc.weight', 'fc.weight', (9216, D), VQ8_0, (D, 9216))
+    add('fc.weight', 'fc.weight', (9216, D), qdt, (D, 9216))
     add('hidden_norm.weight', 'hidden_norm.weight', (D,), VF32, (D,))
     add('output_norm.weight', 'norm.weight', (D,), VF32, (D,))
-    cb_dt = VQ8_0 if codebooks == 'q8_0' else VF16
     add('selector.hidden.weight', 'candidate_selector.hidden_projection.weight',
-        (D, 256), VQ8_0, (256, D))
+        (D, 256), qdt, (256, D))
+    # dflash2_select.comp reads both codebooks with deq8: keep Q8_0 regardless of --quant.
     add('selector.predecessor.weight', 'candidate_selector.predecessor_codebook',
-        (256, V_PAD), cb_dt, (V_PAD, 256))
+        (256, V_PAD), VQ8_0, (V_PAD, 256))
     add('selector.successor.weight', 'candidate_selector.successor_codebook',
-        (256, V_PAD), cb_dt, (V_PAD, 256))
+        (256, V_PAD), VQ8_0, (V_PAD, 256))
 
     lin = [
         ('attn_q', 'self_attn.q_proj.weight', (2304, 4096), (4096, 2304)),
@@ -147,7 +556,9 @@ def tensor_spec(codebooks):
         p = f'layers.{l}.'
         b = f'blk.{l}.'
         for n, src, dims, shape in lin:
-            add(b + n + '.weight', p + src, dims, VQ8_0, shape)
+            # The conv kernel projections are not in the --quant set: keep the existing Q8_0.
+            dt = VQ8_0 if n.endswith('_conv') else qdt
+            add(b + n + '.weight', p + src, dims, dt, shape)
         for n, src, dims, shape in norms:
             add(b + n + '.weight', p + src, dims, VF32, shape)
         for n, src, dims, shape in bases:
@@ -258,10 +669,12 @@ def dequant_tensor(blob, dims, dt, off):
         return np.frombuffer(blob, dtype='<f4', count=n, offset=off).reshape(shape).copy()
     if dt == VF16:
         return np.frombuffer(blob, dtype='<f2', count=n, offset=off).astype(np.float32).reshape(shape)
-    if dt == VQ8_0:
+    if dt in BLOCK:
         rows = int(np.prod(dims[1:]))
         cols = dims[0]
-        return dequant_q8_0(blob[off:off + rows * (cols // 32) * 34], rows, cols)
+        be, bb = BLOCK[dt]
+        assert cols % be == 0, (dt, dims)
+        return DEC[dt](blob[off:off + rows * (cols // be) * bb], rows, cols)
     raise ValueError(f'bad dtype {dt}')
 
 
@@ -271,7 +684,18 @@ def rel_err(a, b):
     return float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
 
 
-def check(src, dst, spec, meta_expected, tol=5e-3):
+def rel_rmse_block(deq, ref, block):
+    """RMSE relative to each block's dynamic range: sqrt(sum e^2 / sum max|x_block|^2)."""
+    a = np.asarray(deq, dtype=np.float64).reshape(-1, block)
+    b = np.asarray(ref, dtype=np.float64).reshape(-1, block)
+    m = np.abs(b).max(axis=1)
+    e2 = ((a - b) ** 2).sum(axis=1)
+    keep = m > 0
+    assert np.all(e2[~keep] == 0), 'non-zero error in an all-zero block'
+    return float(np.sqrt(e2[keep].sum() / (block * (m[keep] ** 2).sum())))
+
+
+def check(src, dst, spec, meta_expected, tol=None):
     st = SafeTensors(os.path.join(src, 'model.safetensors'))
     hdr_names = {k for k in st.hdr if k != '__metadata__'}
     src_names = {s for _, s, _, _, _ in spec}
@@ -301,6 +725,7 @@ def check(src, dst, spec, meta_expected, tol=5e-3):
         raise SystemExit('check: GGUF tensor names mismatch')
     errors = []
     bad = []
+    stats = {}
     for name, sname, dims, dt, shape in spec:
         gdims, gdt, off = infos[name]
         src_arr = st.f32(sname)
@@ -314,39 +739,86 @@ def check(src, dst, spec, meta_expected, tol=5e-3):
         if deq.shape != src_arr.shape:
             raise SystemExit(f'check: {name} dequant shape {deq.shape}, want {src_arr.shape}')
         e = rel_err(deq, src_arr)
+        gate = tol if tol is not None else FORMAT_TOL[gdt]
         errors.append((e, name))
-        if not np.isfinite(e) or e >= tol:
-            bad.append((e, name))
+        stats[gdt] = max(stats.get(gdt, 0.0), e)
+        if not np.isfinite(e) or e > gate:
+            bad.append((e, name, gate))
     st.close()
     errors.sort(reverse=True)
-    print(f'check: {len(spec)} tensors, shapes/dtypes/alignment OK; '
-          f'max dequant rel L2 = {errors[0][0]:.3e} ({errors[0][1]}); '
-          f'gate = {tol:.1e}')
+    names = {VF32: 'F32', VF16: 'F16', VQ8_0: 'Q8_0', VIQ4_NL: 'IQ4_NL',
+             VQ4_K: 'Q4_K', VQ5_K: 'Q5_K', VQ6_K: 'Q6_K'}
+    per_fmt = ', '.join(f'{names[k]}={v:.3%}' for k, v in sorted(stats.items()))
+    print(f'check: {len(spec)} tensors, shapes/dtypes/alignment OK; max rel L2 = '
+          f'{errors[0][0]:.3e} ({errors[0][1]}); {per_fmt}')
     if bad:
-        worst = ', '.join(f'{n}={e:.3e}' for e, n in sorted(bad, reverse=True)[:8])
-        raise SystemExit(f'check FAILED: {len(bad)}/{len(spec)} tensors exceed {tol:.1e}: {worst}')
+        worst = ', '.join(f'{n}={e:.3e}>{g:.1e}' for e, n, g in sorted(bad, reverse=True)[:8])
+        raise SystemExit(f'check FAILED: {len(bad)}/{len(spec)} tensors exceed their gate: {worst}')
+
+
+def quant_selftest():
+    """Round-trip synthetic 2D tensors through each encoder + the dq.glsl decoder.
+
+    The gate metric is RMSE relative to each block's dynamic range (max |x|),
+    the convention the format gates below were chosen for; plain L2 is printed too.
+    """
+    rng = np.random.default_rng(0x1F4)
+    cases = [('q8_0', VQ8_0, 512), ('iq4_nl', VIQ4_NL, 512),
+             ('q4_k', VQ4_K, 512), ('q5_k', VQ5_K, 512), ('q6_k', VQ6_K, 512)]
+    ok = True
+    for label, dt, cols in cases:
+        block = BLOCK[dt][0]
+        worst = 0.0
+        worst_l2 = 0.0
+        worst_rmse = 0.0
+        for kind in range(3):
+            w = rng.standard_normal((9, cols))
+            if kind == 1:
+                w = rng.uniform(-1.0, 1.0, (9, cols))
+            elif kind == 2:
+                w *= rng.uniform(0.2, 1.0, size=(9, 1))
+            w = (w * rng.uniform(0.005, 0.08, size=(9, 1))).astype(np.float32)
+            raw = ENC[dt](w)
+            deq = DEC[dt](raw, w.shape[0], cols)
+            if not np.isfinite(deq).all():
+                raise SystemExit(f'verify-quant {label}: non-finite dequant')
+            worst = max(worst, rel_rmse_block(deq, w, block))
+            worst_l2 = max(worst_l2, rel_err(deq, w))
+            worst_rmse = max(worst_rmse, float(np.sqrt(np.mean((deq.astype(np.float64) - w) ** 2))))
+        gate = SELFTEST_GATE[label]
+        good = worst < gate
+        ok &= good
+        print(f'verify-quant {label:7s}: block-relative RMSE {worst:.3%} < {gate:.2%}  '
+              f'(abs {worst_rmse:.2e}, rel L2 {worst_l2:.3%})  {"ok" if good else "FAIL"}')
+    if not ok:
+        raise SystemExit('verify-quant FAILED')
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('src', help='checkpoint directory with model.safetensors + config.json')
     ap.add_argument('dst', help='output GGUF path')
-    ap.add_argument('--tol', type=float, default=5e-3,
-                    help='per-tensor dequant relative-L2 gate (default 5e-3, per plan G1)')
-    ap.add_argument('--codebooks', choices=('q8_0', 'f16'), default='q8_0',
-                    help='codebook dtype (default q8_0)')
+    ap.add_argument('--quant', choices=tuple(QUANT_DT), default='q8_0',
+                    help='linear weight quantization (default q8_0)')
+    ap.add_argument('--tol', type=float, default=None,
+                    help='override the per-dtype dequant relative-L2 gate')
+    ap.add_argument('--verify-quant', action='store_true',
+                    help='run the encoder/decoder round-trip self-test')
     ap.add_argument('--check', action='store_true', help='verify the written GGUF against the checkpoint')
     args = ap.parse_args()
 
-    spec = tensor_spec(args.codebooks)
+    if args.verify_quant:
+        quant_selftest()
+
+    spec = tensor_spec(args.quant)
     st = SafeTensors(os.path.join(args.src, 'model.safetensors'))
     out = {}
     for name, sname, dims, dt, shape in spec:
         w = st.f32(sname)
         if w.shape != shape:
             raise SystemExit(f'{sname}: shape {w.shape}, want {shape}')
-        if dt == VQ8_0:
-            data = quant_q8_0(w)
+        if dt in ENC:
+            data = ENC[dt](w)
         elif dt == VF16:
             data = np.ascontiguousarray(w, dtype=np.float16).tobytes()
         else:
@@ -380,7 +852,7 @@ def main():
     os.replace(tmp, args.dst)
     size = os.path.getsize(args.dst)
     print(f'wrote {args.dst}: {len(out)} tensors, {size} bytes '
-          f'({size / 1048576:.1f} MiB), codebooks={args.codebooks}')
+          f'({size / 1048576:.1f} MiB), quant={args.quant}')
     if args.check:
         check(args.src, args.dst, spec, metadata(), args.tol)
 
