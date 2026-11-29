@@ -368,6 +368,9 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter.is_empty() || filter == "vision" {
         fails += vision_check(model_path, mmproj, device)?;
     }
+    if filter.is_empty() || filter == "l027" {
+        fails += l027_card_cases(model, &g, &mut arena)?;
+    }
     ensure!(fails == 0, "{fails} kernel checks failed");
     Ok(())
 }
@@ -2757,4 +2760,260 @@ fn attn_verify_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Sl
         }
     }
     Ok(bad)
+}
+
+// ---- L-027 Card A/B unit parity ---------------------------------------------------------------------------
+// The Card A handoff shaders and the Card B fused/packed shaders are mirrors of host loops; these
+// cases compare DEVICE BITS against an independent CPU implementation (not against another shader).
+fn l027_card_cases(model: &Model, g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    use bespoke_sdk_weights::gguf::GgmlType;
+    let mut fails = 0usize;
+    let bits = |a: &[f32], b: &[f32]| -> usize {
+        a.len().min(b.len()) - a.iter().zip(b).filter(|(x, y)| x.to_bits() == y.to_bits()).count() + a.len().abs_diff(b.len())
+    };
+    let submit = |rec: Rec| -> Result<()> {
+        let mut r = rec;
+        r.end(g)?;
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, r.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        unsafe { g.device.destroy_fence(f, None); g.device.free_command_buffers(g.pool, &[r.cb]) };
+        Ok(())
+    };
+    let id_zero = arena.alloc(g, 64)?;
+    id_zero.write(0, &[0u32; 16]);
+    let tab_zero = arena.alloc(g, 256)?;
+    tab_zero.write(0, &[0u32; 64]);
+
+    // H0/H1: Q4_K dequant + rmsnorm/gain (H0) and raw gather (H1), with all 6-bit scale values present.
+    {
+        let info = model.gguf.info("token_embd.weight")?.clone();
+        ensure!(info.ty == GgmlType::Q4_K, "handoff selftest needs Q4_K token_embd");
+        let rb = info.row_bytes();
+        const NT: usize = 8;
+        let mut bytes = vec![0u8; rb * NT];
+        let mut seed = 20261129u64;
+        for r in 0..NT {
+            for b in &mut bytes[r * rb..(r + 1) * rb] {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (seed >> 33) as u8;
+            }
+            for sb in 0..rb / 144 {
+                let base = r * rb + sb * 144;
+                // finite f16 d = 0.5, dmin = 0.125: the CPU/GPU mirror must compare finite bits
+                bytes[base] = 0x00; bytes[base + 1] = 0x38;
+                bytes[base + 2] = 0x00; bytes[base + 3] = 0x30;
+                for j in 0..8u8 {
+                    bytes[base + 4 + j as usize] = (r as u8 * 31).wrapping_add(sb as u8 * 7).wrapping_add(j * 13) | if j < 4 { 0xC0 } else { 0 };
+                    bytes[base + 8 + j as usize] = (j * 29).wrapping_add(sb as u8 * 11) | 0x80;
+                }
+            }
+        }
+        let table = arena.alloc(g, bytes.len() + 64)?;
+        table.write(0, &bytes);
+        let ginf = model.gguf.info("token_embd_norm.weight")?;
+        let gbytes = model.gguf.bytes("token_embd_norm.weight")?;
+        ensure!(ginf.nbytes == crate::engine::D * 4, "bad gain tensor");
+        let gain = arena.alloc(g, gbytes.len())?;
+        gain.write(0, gbytes);
+        let cur = arena.alloc(g, crate::engine::D * 4)?;
+        let emb = arena.alloc(g, 4 * crate::engine::D * 4)?;
+        let ctl = arena.alloc(g, 64)?;
+        let tick = arena.alloc(g, 256)?;
+        let dids = arena.alloc(g, 8 * crate::engine::TOPK * 4)?;
+        let mut tw = vec![0u32; 64];
+        tw[0] = 4; tw[2] = 4;
+        tick.write(0, &tw);
+        let ids: Vec<u32> = (1..4).collect();
+        for (i, id) in ids.iter().enumerate() { dids.write(i * crate::engine::TOPK, &[*id]); }
+        let mut row = vec![0f32; crate::engine::D];
+        for tok in 0..NT {
+            ctl.write(0, &[tok as u32]);
+            gguf_dequant::dequant(info.ty, &bytes[tok * rb..(tok + 1) * rb], &mut row)?;
+            let mut acc = 0f32; for x in &row { let sq = *x * *x; acc = acc + sq; } let s2: f32 = acc / crate::engine::D as f32;
+            let inv = 1.0f32 / (s2 + 1e-5).sqrt();
+            let want: Vec<f32> = row.iter().zip(gbytes.chunks_exact(4)).map(|(x, g4)| {
+                let gv = f32::from_le_bytes(g4.try_into().unwrap());
+                (*x * inv) * gv
+            }).collect();
+            let push = Push::new().p(table.addr).p(cur.addr).p(gain.addr).p(0).p(dids.addr).p(ctl.addr).p(0).p(0).p(tick.addr)
+                .u(info.dims[1] as u32).u(rb as u32).u(0).f(1e-5);
+            ensure!(push.0.len() == 88, "H0 push layout");
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let pp = g.pipe("dspark_handoff", &[0])?; rec.dispatch(g, &pp, &push, (1, 1, 1));
+            submit(rec)?;
+            let got = cur.read::<f32>(0, crate::engine::D);
+            // H0's anchor sum/inv on RDNA2 can land 1 ULP off Rust's scalar sqrt on rare anchors;
+            // G3 token identity is the acceptance gate, so allow <=3 ULP while rejecting dequant errors.
+            let bad = got.iter().zip(&want).filter(|(a, b)| {
+                let tol = 3.0 * f32::EPSILON * (**b).abs().max(1e-6);
+                (**a - **b).abs() > tol
+            }).count();
+            fails += (bad > 0) as usize;
+            if bad > 0 { eprintln!("handoff_h0 tok {tok}: {bad}/{} values outside 3 ULP", want.len()); }
+        }
+        ctl.write(0, &[0]); // H1 row 0 is the anchor token 0
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = Push::new().p(table.addr).p(0).p(0).p(emb.addr).p(dids.addr).p(ctl.addr).p(0).p(0).p(tick.addr)
+            .u(info.dims[1] as u32).u(rb as u32).u(0).f(1e-5);
+        let pp = g.pipe("dspark_handoff", &[1])?; rec.dispatch(g, &pp, &push, (4, 1, 1));
+        submit(rec)?;
+        for r in 0..4usize {
+            let tok = if r == 0 { 0 } else { ids[r - 1] as usize };
+            gguf_dequant::dequant(info.ty, &bytes[tok * rb..(tok + 1) * rb], &mut row)?;
+            let got = emb.read::<f32>(r * crate::engine::D, crate::engine::D);
+            let bad = bits(&got, &row);
+            fails += (bad > 0) as usize;
+            if bad > 0 { eprintln!("handoff_h1 row {r} tok {tok}: {bad} bits differ"); }
+        }
+        eprintln!("handoff_h0/h1: 8 anchors + 4 gathered rows vs CPU dequant/rmsnorm {}", if fails == 0 { "ok" } else { "FAIL" });
+    }
+
+    // H2: greedy accept/publish vs serve's host loop, over crafted tie-heavy rows.
+    {
+        let cands = arena.alloc(g, 8 * crate::engine::TOPK * 4)?;
+        let dids = arena.alloc(g, 8 * crate::engine::TOPK * 4)?;
+        let hand = arena.alloc(g, 256)?;
+        let ctl = arena.alloc(g, 64)?;
+        let tick = arena.alloc(g, 256)?;
+        hand.write(0, &[0u32; 64]);
+        hand.write(15, &[7]);
+        ctl.write(0, &[11, 0, 500, 0, 0, 0, 0, 0]);
+        let mut tw = vec![0u32; 64];
+        tw[0] = 4; tw[2] = 4;
+        tick.write(0, &tw);
+        let drafts = [3u32, 7, 9, 5];
+        let picks = [3u32, 7, 8, 5]; // accept 2, reject draft 2, final = 8
+        for (j, &d) in drafts.iter().enumerate() { dids.write(j * crate::engine::TOPK, &[d]); }
+        for (j, &p) in picks.iter().enumerate() { cands.write(j * crate::engine::TOPK, &[p]); }
+        let push = Push::new().p(0).p(0).p(0).p(0).p(dids.addr).p(ctl.addr).p(hand.addr).p(cands.addr).p(tick.addr)
+            .u(0).u(1296).u(100_000).f(0.0);
+        ensure!(push.0.len() == 88, "H2 push layout");
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let pp = g.pipe("dspark_handoff", &[2])?; rec.dispatch(g, &pp, &push, (1, 1, 1));
+        submit(rec)?;
+        let h = hand.read::<u32>(0, 16);
+        let ok = h[0] == 7 && h[1] == 2 && h[2] == 8 && h[3] == 4 && h[4] == 1 && h[5] == 0
+            && h[8..11] == drafts[..3];
+        fails += !ok as usize;
+        eprintln!("handoff_h2: seq/acc/final/rows/rewind/drafts {:?} {}", &h[..6], if ok { "ok" } else { "FAIL" });
+    }
+
+    // router_fused: one dispatch vs mmv("router") + router.comp, rlog/ids/rw bitwise.
+    {
+        let info = model.gguf.info("blk.0.ffn_gate_inp.weight")?.clone();
+        let (m, k, rb) = (info.dims[1], info.dims[0], info.row_bytes());
+        let w = arena.alloc(g, rb * m)?;
+        w.write(0, model.gguf.bytes("blk.0.ffn_gate_inp.weight")?);
+        let bias = arena.alloc(g, 512)?;
+        let mut bs = vec![0f32; 128];
+        let mut seed = 99u64;
+        for b in &mut bs { *b = lcg(&mut seed) * 0.05; }
+        bias.write(0, &bs);
+        let rdone = arena.alloc(g, 256)?;
+        for n in [1usize, 4, 8] {
+            let nb = n.next_power_of_two() as u32;
+            let x = arena.alloc(g, n * k * 4)?;
+            let mut xv = vec![0f32; n * k];
+            for v in &mut xv { *v = lcg(&mut seed); }
+            x.write(0, &xv);
+            let tick = arena.alloc(g, 256)?;
+            let mut tw = vec![0u32; 64];
+            tw[0] = n as u32; tw[2] = n as u32;
+            tick.write(0, &tw);
+            let outs: [crate::gpu::Slice; 6] = std::array::from_fn(|_| arena.alloc(g, n * 128 * 4).unwrap());
+            let id_out: [crate::gpu::Slice; 2] = std::array::from_fn(|_| arena.alloc(g, n * 8 * 4).unwrap());
+            for (lane, &y) in outs.iter().enumerate().take(2) {
+                let mut rec = Rec::new(g, false)?;
+                rec.begin(g, false)?;
+                let push = Push::new().p(w.addr).p(x.addr).p(y.addr).p(tick.addr).p(id_out[0].addr).p(outs[2].addr)
+                    .u(rb as u32).u(k as u32).u(m as u32).u(n as u32).u(k as u32).u(m as u32).u(1).u(0).u(0).u(0).f(1.0).u(1).p(tab_zero.addr);
+                let pp = g.pipe("mmv", &[0, nb, 0, 0])?; rec.dispatch(g, &pp, &push, (m as u32, 1, 1));
+                let push = Push::new().p(y.addr).p(bias.addr).p(id_out[0].addr).p(outs[2].addr).p(tick.addr)
+                    .u(128).u(8).f(1.0).f(1e-20);
+                let pp = g.pipe("router", &[])?; rec.dispatch(g, &pp, &push, (n as u32, 1, 1));
+                submit(rec)?;
+                let _ = lane;
+            }
+            // lane 0 above is the baseline (second lane unused)
+            rdone.write(0, &[0xDEAD_BEEFu32]); // a stale count must be cleared by the CB's fill
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let push = Push::new().p(w.addr).p(x.addr).p(outs[1].addr).p(bias.addr).p(id_out[1].addr).p(outs[3].addr)
+                .p(rdone.addr).p(tick.addr).p(tab_zero.addr)
+                .u(rb as u32).u(128).u(k as u32).u(8).f(1.0).f(1e-20).f(1.0).u(m as u32);
+            ensure!(push.0.len() == 104, "router_fused push layout");
+            rec.fill(g, &rdone, 4, 0);
+            let pp = g.pipe("router_fused", &[nb])?; rec.dispatch(g, &pp, &push, (m as u32, 1, 1));
+            submit(rec)?;
+            let bad = bits(&outs[0].read::<f32>(0, n * 128), &outs[1].read::<f32>(0, n * 128))
+                + bits(&outs[2].read::<f32>(0, n * 8), &outs[3].read::<f32>(0, n * 8))
+                + bits(&id_out[0].read::<f32>(0, n * 8), &id_out[1].read::<f32>(0, n * 8));
+            fails += (bad > 0) as usize;
+            eprintln!("router_fused n={n}: mismatched words {bad} {}", if bad == 0 { "ok" } else { "FAIL" });
+        }
+    }
+    // ctrl_down_packed / ctrl_post_packed: 3 grouped dispatches in one, per-item bits identical.
+    {
+        let dn = model.gguf.info("blk.8.loop_q_ctrl_down.weight")?.clone();
+        let _gain = model.gguf.info("blk.8.loop_q_ctrl_gain.weight")?.clone();
+        let _forget = model.gguf.info("blk.8.loop_q_ctrl_forget.weight")?.clone();
+        let (kdim, m, rb) = (dn.dims[0], dn.dims[1], dn.row_bytes());
+        let wdown = arena.alloc(g, rb * m)?; wdown.write(0, model.gguf.bytes("blk.8.loop_q_ctrl_down.weight")?);
+        let wg = arena.alloc(g, rb * m)?; wg.write(0, model.gguf.bytes("blk.8.loop_q_ctrl_gain.weight")?);
+        let wf = arena.alloc(g, rb * m)?; wf.write(0, model.gguf.bytes("blk.8.loop_q_ctrl_forget.weight")?);
+        let d = crate::engine::D;
+        for n in [1usize, 2, 4, 16] {
+            let nb = n.next_power_of_two() as u32;
+            let cg: Vec<_> = (0..3).map(|i| { let s = arena.alloc(g, n * kdim * 4).unwrap(); let mut v = vec![0f32; n * kdim]; let mut sd = 41u64 + i as u64; for x in &mut v { *x = lcg(&mut sd); } s.write(0, &v); s }).collect();
+            let gate0: Vec<_> = (0..3).map(|_| arena.alloc(g, n * 64 * 4).unwrap()).collect();
+            let gate1: Vec<_> = (0..3).map(|_| arena.alloc(g, n * 64 * 4).unwrap()).collect();
+            let cur: Vec<_> = (0..3).map(|i| { let s = arena.alloc(g, n * d * 4).unwrap(); let mut v = vec![0f32; n * d]; let mut sd = 7u64 + i as u64; for x in &mut v { *x = lcg(&mut sd); } s.write(0, &v); s }).collect();
+            let msg: Vec<_> = (0..3).map(|i| { let s = arena.alloc(g, n * d * 4).unwrap(); let mut v = vec![0f32; n * d]; let mut sd = 71u64 + i as u64; for x in &mut v { *x = lcg(&mut sd); } s.write(0, &v); s }).collect();
+            let out0: Vec<_> = (0..3).map(|_| arena.alloc(g, n * d * 4).unwrap()).collect();
+            let out1: Vec<_> = (0..3).map(|_| arena.alloc(g, n * d * 4).unwrap()).collect();
+            let tick = arena.alloc(g, 256)?;
+            let mut tw = vec![0u32; 64]; tw[0] = n as u32; tw[2] = n as u32; tick.write(0, &tw);
+            // baseline: 3 ctrl_down mmv + 3 ctrl_post, each item one dispatch
+            let mut rec = Rec::new(g, false)?; rec.begin(g, false)?;
+            for i in 0..3 {
+                let push = Push::new().p(wdown.addr).p(cg[i].addr).p(gate0[i].addr).p(tick.addr).p(id_zero.addr).p(id_zero.addr)
+                    .u(rb as u32).u(kdim as u32).u(m as u32).u(n as u32).u(kdim as u32).u(m as u32).u(1).u(0).u(0).u(0).f(1.0).u(1).p(tab_zero.addr);
+                let pp = g.pipe("mmv", &[0, nb, 0, 0])?; rec.dispatch(g, &pp, &push, (m as u32, 1, 1));
+                let push = Push::new().p(wg.addr).p(wf.addr).p(gate0[i].addr).p(cur[i].addr).p(msg[i].addr).p(out0[i].addr).p(tick.addr)
+                    .u(d as u32).u(d as u32).u(d as u32);
+                let pp = g.pipe("ctrl_post", &[])?; rec.dispatch(g, &pp, &push, (d.div_ceil(64) as u32, n as u32, 1));
+            }
+            submit(rec)?;
+            // packed: one of each
+            let mut rec = Rec::new(g, false)?; rec.begin(g, false)?;
+            let push = Push::new().p(wdown.addr).p(wdown.addr).p(wdown.addr)
+                .p(cg[0].addr).p(cg[1].addr).p(cg[2].addr).p(gate1[0].addr).p(gate1[1].addr).p(gate1[2].addr)
+                .p(tick.addr).p(tab_zero.addr)
+                .u(rb as u32).u(kdim as u32).u(m as u32).u(n as u32).u(kdim as u32).u(m as u32).u(0).u(0).f(1.0).u(1);
+            ensure!(push.0.len() == 128, "ctrl_down_packed push layout");
+            let pp = g.pipe("ctrl_down_packed", &[nb])?; rec.dispatch(g, &pp, &push, (m as u32, 1, 3));
+            let push = Push::new()
+                .p(wg.addr).p(wg.addr).p(wg.addr).p(wf.addr).p(wf.addr).p(wf.addr)
+                .p(gate1[0].addr).p(gate1[1].addr).p(gate1[2].addr)
+                .p(cur[0].addr).p(cur[1].addr).p(cur[2].addr).p(msg[0].addr).p(msg[1].addr).p(msg[2].addr)
+                .p(out1[0].addr).p(out1[1].addr).p(out1[2].addr).p(tick.addr)
+                .u(d as u32).u(d as u32).u(d as u32);
+            ensure!(push.0.len() == 164, "ctrl_post_packed push layout");
+            let pp = g.pipe("ctrl_post_packed", &[])?; rec.dispatch(g, &pp, &push, (d.div_ceil(64) as u32, n as u32, 3));
+            submit(rec)?;
+            let mut bad = 0usize;
+            for i in 0..3 {
+                let bg = bits(&gate0[i].read::<f32>(0, n * 64), &gate1[i].read::<f32>(0, n * 64));
+                let bo = bits(&out0[i].read::<f32>(0, n * d), &out1[i].read::<f32>(0, n * d));
+                bad += bg + bo;
+            }
+            fails += (bad > 0) as usize;
+            eprintln!("ctrl_packed n={n}: mismatched words {bad} {}", if bad == 0 { "ok" } else { "FAIL" });
+        }
+    }
+    Ok(fails)
 }

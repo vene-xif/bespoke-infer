@@ -825,54 +825,52 @@ fn sample_next(a: &mut Active, logits: &mut [f32]) -> Result<Option<u32>> {
 /// the sampler's spec_accept coupling (bonus drawn like `sample_next_cands` would). The verify batch commits
 /// the anchor plus the accepted drafts as sequence tokens; the pending token becomes the round's last output.
 fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u32, pos0: usize, w: usize) -> Result<()> {
-    let drafts = e.spec_draft_round(anchor, pos0, w)?;
-    let mut rows = vec![(res, pos0 as u32, anchor)];
-    rows.extend((0..w).map(|j| (res, (pos0 + 1 + j) as u32, drafts[j])));
-    let outs: Vec<usize> = (0..w + 1).collect();
-    let cands = e.run_cands_spec(&Batch { rows, outs, img_rows: vec![] }, 2)?;
-    if a.t1.is_none() {
-        a.t1 = Some(Instant::now());
-    }
     let greedy = a.job.params.temperature <= 0.0;
-    let mut accepted = 0usize;
-    let mut final_tok = 0u32;
-    if greedy {
-        while accepted < w {
-            let pick = cands[accepted][0].0;
-            if pick == drafts[accepted] {
-                accepted += 1;
-            } else {
-                final_tok = pick;
-                break;
-            }
-        }
-        if accepted == w {
-            final_tok = cands[w][0].0;
-        }
+    let handoff = e.handoff_on(greedy);
+    let (drafts, accepted, final_tok, cands): (Vec<u32>, usize, u32, Option<Vec<Vec<(u32, f32)>>>) = if handoff {
+        // L-027: one submission for [seal?] [draft+H0] [verify+H1+H2], one 64-B hand readback.
+        let r = e.spec_round_begin(anchor, pos0, w)?;
+        let h = e.spec_round_end(&r)?;
+        (h.drafts, h.acc, h.final_tok, None)
     } else {
-        while accepted < w {
-            let gp = (a.job.prompt.len() + a.generated.len() + accepted) as u64;
-            let p = bespoke_serve::sampler::dist_cands(&cands[accepted], &a.job.params);
-            let u = bespoke_serve::sampler::uniform(a.job.params.seed, gp);
-            let ur = bespoke_serve::sampler::uniform(a.job.params.seed, gp + (1u64 << 32));
-            match bespoke_serve::sampler::spec_accept(&p, &[(drafts[accepted], 1.0)], drafts[accepted], u, ur) {
-                None => accepted += 1,
-                Some(t) => {
-                    final_tok = t;
-                    break;
+        let drafts = e.spec_draft_round(anchor, pos0, w)?;
+        let rows: Vec<_> = std::iter::once((res, pos0 as u32, anchor))
+            .chain((0..w).map(|j| (res, (pos0 + 1 + j) as u32, drafts[j]))).collect();
+        let cands = e.run_cands_spec(&Batch { rows, outs: (0..w + 1).collect(), img_rows: vec![] }, 2)?;
+        let mut accepted = 0usize;
+        let mut final_tok = 0u32;
+        if greedy {
+            while accepted < w {
+                let pick = cands[accepted][0].0;
+                if pick == drafts[accepted] { accepted += 1; } else { final_tok = pick; break; }
+            }
+            if accepted == w { final_tok = cands[w][0].0; }
+        } else {
+            while accepted < w {
+                let gp = (a.job.prompt.len() + a.generated.len() + accepted) as u64;
+                let p = bespoke_serve::sampler::dist_cands(&cands[accepted], &a.job.params);
+                let u = bespoke_serve::sampler::uniform(a.job.params.seed, gp);
+                let ur = bespoke_serve::sampler::uniform(a.job.params.seed, gp + (1u64 << 32));
+                match bespoke_serve::sampler::spec_accept(&p, &[(drafts[accepted], 1.0)], drafts[accepted], u, ur) {
+                    None => accepted += 1,
+                    Some(t) => { final_tok = t; break; }
                 }
             }
+            if accepted == w {
+                let gp = (a.job.prompt.len() + a.generated.len() + accepted) as u64;
+                let p = bespoke_serve::sampler::dist_cands(&cands[w], &a.job.params);
+                final_tok = bespoke_serve::sampler::draw(&p, bespoke_serve::sampler::uniform(a.job.params.seed, gp));
+            }
         }
-        if accepted == w {
-            let gp = (a.job.prompt.len() + a.generated.len() + accepted) as u64;
-            let p = bespoke_serve::sampler::dist_cands(&cands[w], &a.job.params);
-            final_tok = bespoke_serve::sampler::draw(&p, bespoke_serve::sampler::uniform(a.job.params.seed, gp));
-        }
-    }
-    if dbg_top2() {
-        for j in 0..=accepted {
-            let g = if cands[j].len() > 1 { cands[j][0].1 - cands[j][1].1 } else { f32::NAN };
-            eprintln!("top2: pos {} tok {} gap {g:.6} cand2 {}", pos0 + 1 + j, cands[j][0].0, cands.get(j).and_then(|c| c.get(1)).map_or(0, |c| c.0));
+        (drafts, accepted, final_tok, Some(cands))
+    };
+    if a.t1.is_none() { a.t1 = Some(Instant::now()); }
+    if let Some(cands) = cands {
+        if dbg_top2() {
+            for j in 0..=accepted {
+                let g = if cands[j].len() > 1 { cands[j][0].1 - cands[j][1].1 } else { f32::NAN };
+                eprintln!("top2: pos {} tok {} gap {g:.6} cand2 {}", pos0 + 1 + j, cands[j][0].0, cands.get(j).and_then(|c| c.get(1)).map_or(0, |c| c.0));
+            }
         }
     }
     // emit the accepted drafts, then the replacement / bonus (same stop / disconnect / max_tokens semantics

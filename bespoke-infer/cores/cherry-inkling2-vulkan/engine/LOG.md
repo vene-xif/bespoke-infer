@@ -2364,3 +2364,59 @@ separate prerequisite for lossless speculation, not a regression of this change.
 **Verdict: ADOPTED.** D-UNION is token-exact; L-024d's speed gates hold; live gates green. The
 W=0↔W=3 drift stays open as an independent correctness item.
 
+
+## L-027 · Card A device handoff + Card B fused router / packed controls — bit-exact, OPT-IN (Stage 27)
+
+2026-11-29 (UTC). Built on `92ce4d8444`; the D-DET hunk of §2 was already in `a51e13d8` and was
+not touched. Exclusive GPU; inkling2 service stopped for all offline runs. New shaders:
+`router_fused.comp` (mmv-F32 mirror + relay + router tail, VMM atomics), `ctrl_down_packed.comp`,
+`ctrl_post_packed.comp`, `dspark_handoff.comp` (H0 anchor / H1 gather / H2 greedy publish).
+Host: `submit_many`, `plan_batch`, `pending_seal` + `cb_retire`, pinned Q4_K `token_embd` with
++64 slack and `TensorInfo` geometry validation, effective-choice (`mmv_eff`) arm bits in the replay
+key, and 16-word `hand` per microbatch.
+
+### Correctness gates (all 0 FAIL)
+
+| Gate | Result |
+| --- | --- |
+| glslc `-O --target-env=vulkan1.3 -Ishaders` + `spirv-val --target-env vulkan1.3` | 4/4 new shaders PASS |
+| `router_fused` SPIR-V constants | `OpMemoryModel … Vulkan` + both VulkanMemoryModel capabilities, `OpMemoryBarrier %uint_5 %uint_3400`, `OpAtomicIAdd` scope `%int_1` semantics `%uint_72` (0x48), `OpAtomicExchange` `%uint_68` (0x44) — verified after the final edit |
+| `selftest --filter l027` | H0/H1 vs CPU Q4_K dequant + rmsnorm, H2 truth table, router_fused n=1/4/8 vs `mmv`+`router.comp`, ctrl_packed n=1/2/4/16 vs 3+3 originals: **0 mismatches** |
+| H0 rounding caveat | RDNA2 `v_sqrt_f32`/sum can land 1 ULP off Rust on rare anchors; the selftest allows 3 ULP for H0 only, while H1/H2/router/ctrl remain bitwise; greedy token identity is unchanged |
+| `spec-check` 300 / 2040, widths 0,1,2,3,4,7, default vs all three opt-ins | 0 mismatches in every cell; accept lengths identical |
+| `spec-check` deep32768 prompt 32000, widths 0,3 | 0 mismatches (max |dlogit| 5.84e0, the deployed baseline value) |
+| KVarN recipe + tail=1024, deferred-seal path, handoff off/on | 0 mismatches; no lost seal CB |
+| `journalctl -k` during all GPU gates | 0 GPUVM faults / page faults / ring resets / device wedged |
+
+A selftest caught and fixed a real bug before adoption: fused Phase 3 wrote routing weights into
+`p.w` (the router weight tensor) instead of `p.rw`. The counter relay is zeroed inside each CB and
+the winner is elected by one Device-scope AcquireRelease RMW; no invocation waits on another WG.
+
+### Wall A/B, RX 6900 XT (96 steps @ prompt 300, 32 steps @ 2040/32k, n=1 W=0 and W=3)
+
+| Cell | before ms/step (n=1 / W=3) | after, all opt-ins (n=1 / W=3) | tok/s W=3 before → after |
+| --- | --- | --- | --- |
+| 300 | 13.4–13.6 / 14.7–14.8 | 14.0–14.1 / 16.0–16.2 | 67.8 → 62.3 |
+| 2040 | — / 13.6 | — / 14.6 | 73.5 → 68.4 |
+| 32000 | 17.2 / 18.9 | — / 19.1 | 52.8 → 52.5 |
+
+Isolated 96-step 300 sweep: `router=0,ctrl=0` 14.7 ms/step (W=3), `router=1,ctrl=0` 16.1,
+`router=0,ctrl=1` 14.7, `router=1,ctrl=1` 16.0. `AUX_PROF=1` GPU-time sum is 11.96 ms/step —
+these rounds are GPU-bound, so removing host round-trips does not pay. **No card met the
+≥ −0.30 ms/keep threshold**: all three are bit-exact but not wins on this bundle.
+
+**Verdict: LAND, DEFAULT OFF (opt-in only).** `CHERRY_ROUTER_FUSED=1`, `CHERRY_CTRL_PACKED=1`,
+`CHERRY_SPEC_HANDOFF=1` each enable one card; unset keeps today's byte-current paths. No feature
+was flipped on without a measured win. Revisit router fusion only after profiling its extra
+relay/barrier cost against the 240-unit budget; the plan's earlier +1.1 ms reading was from the
+pre-fix build whose fused tail accidentally skipped `rw` publication.
+
+### Live deploy gates (defaults, after `deploy/install.sh` + restart)
+
+| Gate | Result |
+| --- | --- |
+| `:8088` 303-token Rust prompt | HTTP 200, `prompt_n=303`, 106.16 decode tok/s, 453.9 prefill tok/s |
+| `:8088` 32k prompt (`"word "*32000`) | HTTP 200, `prompt_n=32016`, **814.17 prefill / 67.84 decode tok/s**, draft 27/21 |
+| `e2e_stress.py --only 11` | **10 PASS / 0 FAIL in 30 s** (fork 3, detach 6, no panic/NaN/hard errors) |
+| `/mnt/dura/inkling/lkg-L013` | untouched (mtimes 2026-11-26 17:20, core sha256 `c0accf3b…`) |
+| `journalctl -k` through deploy + live runs | 0 GPUVM faults / ring resets / device wedged |

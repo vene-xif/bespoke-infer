@@ -934,6 +934,16 @@ pub fn submit(g: &Gpu, queue: vk::Queue, cb: vk::CommandBuffer, fence: vk::Fence
     Ok(())
 }
 
+/// L-027: several command buffers in ONE submission (queue order as listed, one fence). Consecutive
+/// command buffers are ordered: `Rec::end` leaves a host barrier and `Rec::begin` arms the first command.
+pub fn submit_many(g: &Gpu, queue: vk::Queue, cbs: &[vk::CommandBuffer], fence: vk::Fence) -> Result<()> {
+    unsafe {
+        g.device.reset_fences(&[fence])?;
+        g.device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(cbs)], fence)?;
+    }
+    Ok(())
+}
+
 /// Spin on a fence (low latency hand-offs); falls back to a blocking wait after `spin_us`.
 pub fn wait(g: &Gpu, fence: vk::Fence, spin_us: u64) -> Result<()> {
     let t0 = std::time::Instant::now();

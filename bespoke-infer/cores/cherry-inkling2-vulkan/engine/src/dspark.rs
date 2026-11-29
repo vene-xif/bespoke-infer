@@ -99,7 +99,7 @@ pub struct Draft {
     latent: Slice,
     corr: Slice,
     hcorr: Slice, // [8][D]
-    dids_dev: Slice,
+    pub dids_dev: Slice,
     dids_val: Slice,
 }
 
@@ -481,19 +481,32 @@ impl Draft {
     /// Record one full draft round: block forward over 8 rows + the W-step Markov chain; the W draft tokens land
     /// in the `dids` readback slice (row i = draft for position pos0+i+1). All dynamic values (anchor, pos0,
     /// f_rnn row, chunk counts, rewind) come from spec_ctl / the ticks, written by the host before the submit.
-    pub fn record(&self, c: &Card, hp: &crate::model::Hp, emu: bool, rec: &mut Rec, w: usize) -> Result<()> {
+    pub fn record(&self, c: &Card, hp: &crate::model::Hp, emu: bool, rec: &mut Rec, w: usize, dev: bool) -> Result<()> {
         // temporary stage-split knob (L-006 debug): record only groups [a, b)
         let a: u32 = std::env::var("CHERRY_DRAFT_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let b: u32 = std::env::var("CHERRY_DRAFT_TO").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
-        self.record_range(c, hp, emu, rec, w, a, b)
+        self.record_range(c, hp, emu, rec, w, a, b, dev)
     }
 
     /// Record the draft pass; groups: 0 rewind, 1 prep (chain0 / mask / f_rnn mix), 2 layer0 pre-qkv,
     /// 3 layer0 norm-rope + attention, 4 layer0 output + FFN, 5 layers 1..2 + final norm, 6 chain steps, 7 readback copy.
-    pub fn record_range(&self, c: &Card, hp: &crate::model::Hp, emu: bool, rec: &mut Rec, w: usize, a: u32, b: u32) -> Result<()> {
+    pub fn record_range(&self, c: &Card, hp: &crate::model::Hp, emu: bool, rec: &mut Rec, w: usize, a: u32, b: u32, dev: bool) -> Result<()> {
         let g = &c.g;
-        let k8 = K { emu, c, hp, tick: self.dtick.addr, n: DBLOCK, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false, qsa_union: false };
-        let ko = K { emu, c, hp, tick: self.otick.addr, n: 1, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false, qsa_union: false };
+        let k8 = K { emu, c, hp, tick: self.dtick.addr, n: DBLOCK, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false, qsa_union: false, arms: 0, runs1: true };
+        let ko = K { emu, c, hp, tick: self.otick.addr, n: 1, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false, qsa_union: false, arms: 0, runs1: true };
+        if dev && a <= 1 && 1 < b {
+            // H0: anchor row = gain * rmsnorm(dequant(token_embd[ctl.anchor])) -> cur[0].
+            // Written before the chain consumes cur; no host embed_row / scalar rmsnorm round-trip.
+            let tab = c.emb_tab.as_ref().expect("handoff needs the pinned embedding table");
+            let hp0 = g.pipe("dspark_handoff", &[0])?;
+            let push = Push::new()
+                .p(tab.addr).p(self.cur.addr).p(c.w.globals["token_embd_norm.weight"].addr)
+                .p(0).p(self.dids_dev.addr).p(self.ctl.addr).p(0).p(0).p(self.dtick.addr)
+                .u(self.hp.vocab_used as u32).u(c.emb_row_bytes as u32).u(self.dctx as u32)
+                .f(self.hp.eps);
+            assert_eq!(push.0.len(), 88, "dspark_handoff H0 push layout");
+            rec.dispatch(g, &hp0, &push, (1, 1, 1));
+        }
         if a <= 0 && 0 < b {
             self.rewind(c, rec, g)?;
         }

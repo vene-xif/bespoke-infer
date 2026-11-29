@@ -101,6 +101,19 @@ fn pf_fam(f: &str) -> bool {
     std::env::var("AUX_PF_FAM").is_ok_and(|v| v.split(',').any(|x| x == f))
 }
 
+/// L-027 Card B: fused router GEMV + top-k (`router_fused`). Bit-exact but measured ~+1.4 ms/step
+/// at 300/W=3 on cherry, so OPT-IN (`CHERRY_ROUTER_FUSED=1`); the old pair is the default.
+/// Both spellings are accepted (the plan's `CHERRY_ROUTER_FUSE` and the deploy toggle).
+fn router_fused_on() -> bool {
+    std::env::var("CHERRY_ROUTER_FUSED").or_else(|_| std::env::var("CHERRY_ROUTER_FUSE")).is_ok_and(|v| v == "1")
+}
+
+/// L-027 Card B: packed ctrl_down / ctrl_post. Bit-exact, wall-neutral on cherry; opt-in with
+/// `CHERRY_CTRL_PACKED=1`, default keeps the original per-control loop.
+fn ctrl_packed_on() -> bool {
+    std::env::var("CHERRY_CTRL_PACKED").or_else(|_| std::env::var("CHERRY_CTRL_PACK")).is_ok_and(|v| v == "1")
+}
+
 fn gemm_min() -> usize {
     std::env::var("AUX_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
 }
@@ -603,6 +616,8 @@ pub struct MbBufs {
     pub bank_b12: Slice,
     pub bank_out: Slice,
     pub pre_out: Slice,
+    /// L-027: 16-word greedy handoff block written by H2, read once by the host
+    pub hand: Slice,
 }
 
 pub struct Bufs {
@@ -654,6 +669,8 @@ pub struct Bufs {
     pub ones: Slice,
     /// dequantization codebooks (shaders/dq.glsl)
     pub tabs: Slice,
+    /// L-027: one u32 release/acquire counter for the fused router's workgroup relay (BAR)
+    pub rdone: Slice,
 }
 
 /// Training-free sparse attention at depth (engine LOG L-009, plan L-009). Buffers and settings for the
@@ -714,10 +731,10 @@ pub struct Card {
     pub recs: Vec<std::cell::RefCell<Rec>>,
     /// replayed command buffers by (microbatch slot, row bucket, output bucket, multi-row sequence, candidate path,
     /// speculation mode, shallow context, sparse attention)
-    pub cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool, bool, u8, bool, bool, bool, bool, usize, bool), Rec>>,
+    pub cache: std::cell::RefCell<std::collections::HashMap<((usize, usize, usize, bool, bool, u8, bool, bool, bool, bool), (usize, bool, bool, u8, bool)), Rec>>,
     /// speculative drafter (LOG L-006) and its replayed draft command buffers, keyed by draft width W
     pub draft: Option<crate::dspark::Draft>,
-    pub dcache: std::cell::RefCell<std::collections::HashMap<usize, Rec>>,
+    pub dcache: std::cell::RefCell<std::collections::HashMap<(usize, u8), Rec>>,
     pub tune: std::cell::RefCell<crate::tune::Tune>,
     pub fences: Vec<vk::Fence>,
     /// sparse attention buffers (LOG L-009), allocated iff CHERRY_SPARSE != 0
@@ -744,6 +761,24 @@ pub struct Card {
     /// L-010: vision tower (mmproj in pinned RAM, streamed through the scratch buffers; present iff an mmproj
     /// was configured). Runs only while no text pass is in flight (single worker thread).
     pub vision: Option<crate::vision::Vision>,
+    /// L-027: pinned host token_embd table (BDA, +64 trailing slack) for H0/H1; None = handoff off
+    pub emb_tab: Option<Slice>,
+    /// Q4_K row bytes of the pinned embedding table (from TensorInfo at attach time)
+    pub emb_row_bytes: usize,
+    /// keeps the pinned host arena alive
+    pub embarena: Option<Arena>,
+    /// seal CBs consumed into the queue whose execution completion is not yet proven (R2)
+    pub cb_retire: Vec<Rec>,
+}
+
+/// L-027: the shared planning result of `run_cb` and `spec_round_begin`.
+struct RoundPlan {
+    multi: bool,
+    maxkeys: (u32, u32),
+    qsa: bool,
+    qsa_chain: bool,
+    qsa_union: bool,
+    runs1: bool,
 }
 
 /// Rows of one microbatch.
@@ -785,6 +820,9 @@ pub struct Engine {
     /// L-025 F-B: staging for the one in-flight deferred snapshot; separate from `dsnap_stage` so a restore
     /// or a blocking checkpoint cannot reuse the DMA destination while the worker's copy is still pending.
     dsnap_pending_stage: std::cell::RefCell<Option<Slice>>,
+    /// L-027: a recorded-but-not-submitted seal CB, and whether the current round is a device handoff
+    pending_seal: Option<Rec>,
+    handoff_active: bool,
 }
 
 /// Speculation state for one resident sequence (LOG L-006).
@@ -945,6 +983,11 @@ impl Card {
                 o.write(0, &[1.0f32; 4096]);
                 o
             },
+            rdone: {
+                let o = bar.alloc(&g, 256)?;
+                o.write(0, &[0u32; 1]);
+                o
+            },
         };
         let vb = n * D * 4;
         let mut mb = vec![];
@@ -959,7 +1002,9 @@ impl Card {
             // L-005: the candidate path keeps the full logits in VRAM and reads back only 32 pairs per row
             let logits_dev = s.alloc(&g, NOUT * hp.vocab * 4)?;
             let cands = rb.alloc(&g, NOUT * TOPK * 2 * 4)?;
-            mb.push(MbBufs { tick, logits, logits_dev, cands, emb, b, bank_b12, bank_out, pre_out });
+            let hand = bar.alloc(&g, 256)?;
+            hand.write(0, &[0u32; 16]);
+            mb.push(MbBufs { tick, logits, logits_dev, cands, emb, b, bank_b12, bank_out, pre_out, hand });
         }
         // rings: all 40 sliding-window slots of a sequence; conv: all 48 slot conv states
         let rings = s.alloc(&g, nres * 40 * kvf.pair_bytes(RING))?;
@@ -1131,8 +1176,8 @@ impl Card {
         }
         let tune = std::cell::RefCell::new(crate::tune::Tune::load(&g.pci));
         Ok(Card { kvf, page_bytes, slot_off, tail, tail_cap, sealed, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default(), draft, dcache: Default::default(), sparse, sparse_on: std::cell::Cell::new(sp_on), sparse_ctx,
-            qsa, qsa_on: std::cell::Cell::new(true), ram: std::cell::Cell::new(if ram_kv { pool.addr } else { 0 }), ram_host: Default::default(), qsa_frontier: (0..nres).map(|_| std::cell::Cell::new(0)).collect(), qsa_disarmed: (0..nres).map(|_| std::cell::Cell::new(false)).collect(), vision })
-    }
+            qsa, qsa_on: std::cell::Cell::new(true), ram: std::cell::Cell::new(if ram_kv { pool.addr } else { 0 }), ram_host: Default::default(), qsa_frontier: (0..nres).map(|_| std::cell::Cell::new(0)).collect(), qsa_disarmed: (0..nres).map(|_| std::cell::Cell::new(false)).collect(), vision, emb_tab: None, embarena: None, cb_retire: vec![], emb_row_bytes: 0 })
+}
 
     /// the pool base every attention/commit/seal visit pushes: the VRAM pool, or once
     /// `qsa_ram_evict` moved it, the tagged host chunk table (kv.glsl pool_page)
@@ -1170,6 +1215,11 @@ pub struct K<'a> {
     pub qsa_chain: bool,
     /// L-024c batch-shape gate for exact D-UNION; the per-visit `!pf` / gatherability gates still apply.
     pub qsa_union: bool,
+    /// L-027 Card B arm bits, computed once per recording from the effective tune choices: bit0 fused
+    /// router (VR=0), bit1 packed ctrl_down, bit2 packed ctrl_post, bit3 conv mode-2 reduced grid.
+    pub arms: u8,
+    /// L-027 Card B: every verify row belongs to one sequence run (conv mode 2's `i == 0` rule).
+    pub runs1: bool,
 }
 
 impl K<'_> {
@@ -1195,6 +1245,18 @@ impl K<'_> {
         tu.map.insert(key, c);
         tu.dirty = true;
         Ok(c)
+    }
+
+    /// The choice `mmv_l` ACTUALLY dispatches (post-rewrite). A fused mirror is valid only against this,
+    /// never against the raw tune value (AUX_NO_MMV7/3 and the batch>1 mmv6 rewrite fold in here).
+    fn mmv_eff(&self, t: &Tensor, label: &'static str, nb: u32) -> Result<crate::tune::Choice> {
+        if self.emu { return Ok(0); }
+        let ch = self.choice(t, false, nb)?;
+        let ch = if label == "q" && nb == 1 && !self.pf() { crate::tune::mmv6_min_wgs(t, ch, 1, dense_wgs_min()) } else { ch };
+        let ch = if (100..4000).contains(&ch) && nb > 1 { 0 } else { ch };
+        let ch = if nb > 1 && ((4000..5000).contains(&ch) && std::env::var("AUX_NO_MMV7").is_ok()
+            || (1..100).contains(&ch) && std::env::var("AUX_NO_MMV3").is_ok()) { 0 } else { ch };
+        Ok(ch)
     }
 
     /// (pipeline, workgroups) for a tuned choice
@@ -1581,6 +1643,22 @@ impl Drop for Engine {
     }
 }
 
+/// L-027: identity of one submitted handoff round (the seq echo guards against a stale hand block).
+pub struct SpecRound {
+    pub seq: u32,
+    pub w: usize,
+}
+
+/// L-027: the hand block published by H2; the host uses only these 16 words (no cands readback).
+#[derive(Debug)]
+pub struct SpecHand {
+    pub drafts: Vec<u32>,
+    pub acc: usize,
+    pub final_tok: u32,
+    pub rows: usize,
+    pub rewind_next: bool,
+    pub dctx_bail: bool,
+}
 impl Engine {
     pub fn new(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>) -> Result<Engine> {
         Self::new_ex(path, pci, nres, pool_pages, None, None)
@@ -1603,7 +1681,7 @@ impl Engine {
         let card = Card::new(&inst, pci, &model, nres, pool_pages, draft, mmproj)?;
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
         let emu = std::env::var("AUX_EMU").is_ok_and(|v| v == "1");
-        Ok(Engine { host_arena: std::rc::Rc::new(std::cell::RefCell::new(Arena::new(Place::Host, 0))), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None, dseq: None, ddlen: 0, dsnap_stage: Default::default(), dsnap_pending_stage: Default::default() })
+        Ok(Engine { host_arena: std::rc::Rc::new(std::cell::RefCell::new(Arena::new(Place::Host, 0))), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None, dseq: None, ddlen: 0, dsnap_stage: Default::default(), dsnap_pending_stage: Default::default(), pending_seal: None, handoff_active: false })
     }
 
     pub fn page_bytes(&self) -> usize {
@@ -1692,7 +1770,7 @@ impl Engine {
     }
 
     /// Fill the tick block of microbatch slot `m` and the batch's embeddings.
-    fn write_tick(&mut self, m: usize, b: &Batch) -> Result<(u32, u32)> {
+    fn write_tick(&mut self, m: usize, b: &Batch, dev_emb: bool) -> Result<(u32, u32)> {
         let n = b.rows.len();
         ensure!(n > 0 && n <= NMAX && b.outs.len() <= NOUT, "batch of {n} rows / {} outputs", b.outs.len());
         let mut w = vec![0u32; TICK_WORDS];
@@ -1764,6 +1842,7 @@ impl Engine {
             }
             self.card.mb[m].tick.write(0, &wc);
         }
+        if !dev_emb {
         // embeddings (host dequant) into the BAR buffer; L-010 image rows copy the vision tower output instead
         let mut row = vec![0f32; D];
         let emb = &self.card.mb[m].emb;
@@ -1787,6 +1866,7 @@ impl Engine {
                     }
                 }
             }
+        }
         }
         Ok((maxkeys_full as u32, maxkeys_swa as u32))
     }
@@ -2273,6 +2353,34 @@ impl Engine {
             k.mix(rec, &fstates, lw.get("ffn_res_query.weight").addr, 1, b.xn.addr, NMAX * D, Some(([fnw; 3], hp.eps)))?;
         }
         if !skip("moe") {
+        if k.arms & 1 != 0 {
+            // L-027: one dispatch = the exact mmv F32 router GEMV + the router.comp tail. rdone is
+            // zeroed inside the CB so no stale relay count can elect a wrong workgroup.
+            let rt = lw.get("ffn_gate_inp.weight");
+            let rnb = k.n.next_power_of_two() as u32;
+            let rp = g.pipe("router_fused", &[rnb])?;
+            rec.fill(g, &b.rdone, 4, 0);
+            let push = Push::new()
+                .p(rt.addr)
+                .p(b.xn.addr)
+                .p(b.rlog.addr)
+                .p(lw.get("exp_probs_b.bias").addr)
+                .p(b.ids.addr)
+                .p(b.rw.addr)
+                .p(b.rdone.addr)
+                .p(k.tick)
+                .p(b.tabs.addr)
+                .u(rt.row_bytes as u32)
+                .u(hp.n_exp as u32)
+                .u(rt.k() as u32)
+                .u(hp.top_k as u32)
+                .f(hp.wscale)
+                .f(1e-20)
+                .f(1.0)
+                .u(rt.rows() as u32);
+            assert_eq!(push.0.len(), 104, "router_fused push layout");
+            rec.dispatch(g, &rp, &push, (rt.rows() as u32, 1, 1));
+        } else {
         k.mmv_l(rec, lw.get("ffn_gate_inp.weight"), b.xn.addr, b.rlog.addr, false, "router")?;
         let p = g.pipe("router", &[])?;
         let push = Push::new()
@@ -2286,6 +2394,7 @@ impl Engine {
             .f(hp.wscale)
             .f(1e-20);
         rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
+        }
         let prefill = (k.pf() || k.n >= 2 && pf_fam("moe")) && !self.emu;
         // batched decode (2+ rows): experts grouped by moe_route, each expert decoded once for its rows (mmv7 MOE).
         // ON by default on cherry (L-011, G3 campaign green: deterministic + bit-clean across fresh processes);
@@ -2402,9 +2511,25 @@ impl Engine {
         }
         rec.group_end(g);
         rec.group_begin_t("L1293");
-        for (i, &(j, ..)) in cs.iter().enumerate() {
-            let c = set(i);
-            k.mmv_l(rec, lw.get(&format!("loop_{}_ctrl_down.weight", name(j))), c.cg.addr, c.cgate.addr, false, "ctrl_down")?;
+        if batch3 && k.arms & 2 != 0 {
+            // one dispatch for the three grouped ctrl_down GEMVs; NB is exactly mmv_l's single chunk bucket
+            let nb = k.n.next_power_of_two() as u32;
+            let pd = g.pipe("ctrl_down_packed", &[nb])?;
+            let w = |j: usize| lw.get(&format!("loop_{}_ctrl_down.weight", name(j)));
+            let push = Push::new()
+                .p(w(0).addr).p(w(1).addr).p(w(2).addr)
+                .p(set(0).cg.addr).p(set(1).cg.addr).p(set(2).cg.addr)
+                .p(set(0).cgate.addr).p(set(1).cgate.addr).p(set(2).cgate.addr)
+                .p(k.tick).p(b.tabs.addr)
+                .u(w(0).row_bytes as u32).u(w(0).k() as u32).u(w(0).rows() as u32).u(k.n as u32)
+                .u(w(0).k() as u32).u(w(0).rows() as u32).u(0).u(0).f(1.0).u(1);
+            assert_eq!(push.0.len(), 128, "ctrl_down_packed push layout");
+            rec.dispatch(g, &pd, &push, (w(0).rows() as u32, 1, 3));
+        } else {
+            for (i, &(j, ..)) in cs.iter().enumerate() {
+                let c = set(i);
+                k.mmv_l(rec, lw.get(&format!("loop_{}_ctrl_down.weight", name(j))), c.cg.addr, c.cgate.addr, false, "ctrl_down")?;
+            }
         }
         rec.group_end(g);
         // L-004: on the decode kernels one ctrl_post dispatch does gain, forget and the gate (ledger toggle
@@ -2412,6 +2537,24 @@ impl Engine {
         if !k.pf() && !self.emu && std::env::var("CHERRY_NO_CTRL_POST").is_err() {
             let pp = g.pipe("ctrl_post", &[])?;
             rec.group_begin_t("ctrl_post");
+            if batch3 && k.arms & 4 != 0 {
+                let pp = g.pipe("ctrl_post_packed", &[])?;
+                let gw = |j: usize| lw.get(&format!("loop_{}_ctrl_gain.weight", name(j))).addr;
+                let fw = |j: usize| lw.get(&format!("loop_{}_ctrl_forget.weight", name(j))).addr;
+                let push = Push::new()
+                    .p(gw(0)).p(gw(1)).p(gw(2))
+                    .p(fw(0)).p(fw(1)).p(fw(2))
+                    .p(set(0).cgate.addr).p(set(1).cgate.addr).p(set(2).cgate.addr)
+                    .p(cs[0].1).p(cs[1].1).p(cs[2].1)
+                    .p(cs[0].2).p(cs[1].2).p(cs[2].2)
+                    .p(cs[0].3.map_or(cs[0].1, |(o, _)| o))
+                    .p(cs[1].3.map_or(cs[1].1, |(o, _)| o))
+                    .p(cs[2].3.map_or(cs[2].1, |(o, _)| o))
+                    .p(k.tick)
+                    .u(D as u32).u(D as u32).u(D as u32);
+                assert_eq!(push.0.len(), 164, "ctrl_post_packed push layout");
+                rec.dispatch(g, &pp, &push, (D.div_ceil(64) as u32, k.n as u32, 3));
+            } else {
             for (i, &(j, cur, msg, norm)) in cs.iter().enumerate() {
                 let c = set(i);
                 let dst = norm.map_or(cur, |(out, _)| out);
@@ -2427,6 +2570,7 @@ impl Engine {
                     .u(D as u32)
                     .u(D as u32);
                 rec.dispatch(g, &pp, &push, (D.div_ceil(64) as u32, k.n as u32, 1));
+            }
             }
             rec.group_end(g);
             let norms: Vec<(u64, u64, u64)> = cs.iter().filter_map(|c| c.3.map(|(out, w)| (out, out, w))).collect();
@@ -2512,7 +2656,7 @@ impl Engine {
                 // L-006: the verify batch also writes its conv input history (state rollback after rejection)
                 .p(if k.spec == 2 { c.draft.as_ref().map_or(0, |d| d.conv_hist.addr + (v.conv * c.nres * 11 * CONV_C * 4) as u64) } else { 0 })
 ;
-    rec.dispatch(g, &p, &push, (ch.div_ceil(256) as u32, k.n as u32, 1));
+    rec.dispatch(g, &p, &push, (ch.div_ceil(256) as u32, if mode == 2 && k.spec == 2 && k.runs1 { 1 } else { k.n as u32 }, 1));
         }
         Ok(())
     }
@@ -2523,7 +2667,34 @@ impl Engine {
     /// L-021b: below 4 * kblk keys a QSA-armed batch reads the full KV densely (8 slots <= 34 MiB,
     /// cache-resident even when the pool is pinned in host RAM) instead of paying the indexer chain.
     /// Only armed (`qsa`) batches may do that: a host pool stays hard-refused for every other dense pass.
-    fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool, qsa_chain: bool, qsa_union: bool) -> Result<vk::CommandBuffer> {
+
+    /// L-027 Card B: compute the recorded arm bits ONCE from the effective choices. The same bits ride
+    /// the replay key, so a cached CB can never replay under a different arm after a re-tune or env change.
+    fn arms_for(&self, k: &K) -> Result<u8> {
+        let mut a = 0u8;
+        // loop-control weights live only on the loop layers; never assume layer 0 has them.
+        let layer = |name: &str| self.card.w.layers.values().find_map(|l| l.opt(name));
+        let nb = k.n.next_power_of_two() as u32;
+        if !k.pf() && !(k.n >= 2 && pf_fam("dense")) && !k.emu && !self.prof && router_fused_on() && k.n <= 8 {
+            if let Some(t) = layer("ffn_gate_inp.weight") {
+                // mirror = the mmv F32 body; any other weight format keeps the original pair
+                if t.fmt == 0 && t.row_bytes == t.k() * 4 && k.mmv_eff(t, "router", nb)? == 0 { a |= 1; }
+            }
+        }
+        let ctrl_ok = batch_norm() && k.n <= 16 && k.n >= 2 && !k.pf() && !k.emu && !self.prof
+            && !skip("ctrl") && ctrl_packed_on();
+        if ctrl_ok {
+            if let Some(t) = layer("loop_q_ctrl_down.weight") {
+                if t.fmt == 0 && t.row_bytes == t.k() * 4 && k.mmv_eff(t, "ctrl_down", nb)? == 0 {
+                    a |= 2;
+                    if std::env::var("CHERRY_NO_CTRL_POST").is_err() { a |= 4; }
+                }
+            }
+        }
+        if k.spec == 2 && k.runs1 { a |= 8; }
+        Ok(a)
+    }
+    fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool, qsa_chain: bool, qsa_union: bool, runs1: bool, dev: bool) -> Result<vk::CommandBuffer> {
         let c = &self.card;
         // L-007: the attn3 arrays are sized per command buffer by the deepest row of the batch, so the replay
         // cache keeps shallow batches (all rows < 256 keys: the depth-0 decode hot path) apart from deep ones
@@ -2534,6 +2705,10 @@ impl Engine {
         // the oracle probe writes masks from the host between steps: cached replays would race those BAR writes
         // (no barrier orders them), so oracle runs record-and-submit every step (AUX_DEBUG-style recording)
         let oracle_live = c.sparse.as_ref().is_some_and(|s| c.sparse_on.get() && s.method == 4);
+        // L-027: arm bits are a property of the recorded dispatches; computing them here (before the
+        // cache lookup) makes a re-tune or env flip land under a fresh key, never silently on an old CB.
+        let kp = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms: 0, runs1 };
+        let arms = self.arms_for(&kp)?;
         // L-017 Phase B: a host-resident pool answers only QSA-armed passes; dense passes on an
         // unarmed stream would read O(depth^2/chunk) bytes over PCIe. An armed short pass is the
         // L-021b exception: `qsa_chain == false` means every key is <= 4*kblk and the dense read is bounded.
@@ -2542,7 +2717,7 @@ impl Engine {
         }
         if self.prof || self.emu || oracle_live || c.recs[m].borrow().step.is_some() || std::env::var("AUX_NO_REPLAY").is_ok() {
             let mut rec = c.recs[m].borrow_mut();
-            self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union)?;
+            self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1, dev)?;
             return Ok(rec.cb);
         }
         let nb = n.next_power_of_two().min(NMAX);
@@ -2551,21 +2726,21 @@ impl Engine {
         // command buffer now, for all KV formats, so its bucket joins the replay key unconditionally
         // (attn3 reads its split from tick indirect args and needs no such bucketing).
         let pfz = attn_chunk(nb, maxkeys.0 as usize, ckf_min()).1;
-        let key = (m, nb, ob, multi, cands, spec, shallow, sparse, qsa, qsa_chain, pfz, qsa_union);
+        let key = ((m, nb, ob, multi, cands, spec, shallow, sparse, qsa, qsa_chain), (pfz, qsa_union, dev, arms, runs1));
         if let Some(r) = c.cache.borrow().get(&key) {
             return Ok(r.cb);
         }
         let mut rec = Rec::new(&c.g, false)?;
-        self.record_into(&mut rec, m, nb, ob, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union)?;
+        self.record_into(&mut rec, m, nb, ob, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1, dev)?;
         let cb = rec.cb;
         c.cache.borrow_mut().insert(key, rec);
         Ok(cb)
     }
 
-    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool, qsa_chain: bool, qsa_union: bool) -> Result<()> {
+    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool, qsa_chain: bool, qsa_union: bool, arms: u8, runs1: bool, dev: bool) -> Result<()> {
         let c = &self.card;
         let g = &c.g;
-        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union };
+        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1 };
         rec.begin(g, self.prof)?;
         if std::env::var("AUX_POISON_SCRATCH").is_ok() {
             // debugging: per-visit scratch must be written before it is read within a visit; NaN-fill it at every
@@ -2593,7 +2768,7 @@ impl Engine {
                 rec.fill(g, &sl, sl.bytes & !3, 0x7fc00000);
             }
             // index buffers: zeros (a NaN pattern read as a count would launch a huge indirect dispatch)
-            for sl in [bb.ids, bb.plist, bb.pitems, bb.pitems2] {
+            for sl in [bb.ids, bb.plist, bb.pitems, bb.pitems2, bb.rdone] {
                 rec.fill(g, &sl, sl.bytes & !3, 0);
             }
         }
@@ -2693,6 +2868,19 @@ impl Engine {
         {
             {
                 // prelude + core pass 1; the prelude output is saved for passes 2 and 3, the loop bank for pass 2
+                // L-027 H1: dequant the verify rows into emb on the device (no host embed_row round-trip)
+                if dev && spec == 2 && cands {
+                    if let Some(d) = &c.draft {
+                        let tab = c.emb_tab.as_ref().expect("handoff needs the pinned embedding table");
+                        let hp1 = g.pipe("dspark_handoff", &[1])?;
+                        let push = Push::new()
+                            .p(tab.addr).p(0).p(0).p(mbb.emb.addr)
+                            .p(d.dids_dev.addr).p(d.ctl.addr).p(0).p(0).p(k.tick)
+                            .u(self.hp.vocab_used as u32).u(c.emb_row_bytes as u32).u(d.dctx as u32).f(self.hp.eps);
+                        assert_eq!(push.0.len(), 88, "dspark_handoff H1 push layout");
+                        rec.dispatch(g, &hp1, &push, (n as u32, 1, 1));
+                    }
+                }
                 k.rmsnorm(rec, mbb.emb.addr, b.x.addr, Some(&c.w.globals["token_embd_norm.weight"]), D)?;
                 for v in visits(0, 18) {
                     tap_cap(rec, v.slot);
@@ -2810,6 +2998,18 @@ impl Engine {
                 d.inject(&k, rec, spec == 1)?;
             }
         }
+        // L-027 H2: publish the greedy accept result after topk stage 2 wrote cands and inject ran.
+        if dev && spec == 2 && cands {
+            if let Some(d) = &c.draft {
+                let hp2 = g.pipe("dspark_handoff", &[2])?;
+                let push = Push::new()
+                    .p(0).p(0).p(0).p(0)
+                    .p(d.dids_dev.addr).p(d.ctl.addr).p(mbb.hand.addr).p(mbb.cands.addr).p(k.tick)
+                    .u(self.hp.vocab_used as u32).u(c.emb_row_bytes as u32).u(d.dctx as u32).f(self.hp.eps);
+                assert_eq!(push.0.len(), 88, "dspark_handoff H2 push layout");
+                rec.dispatch(g, &hp2, &push, (1, 1, 1));
+            }
+        }
         rec.end(g)?;
         Ok(())
     }
@@ -2851,97 +3051,63 @@ impl Engine {
         Ok(out)
     }
 
-    /// Shared part of `run` / `run_cands`: write the tick, record-or-replay, submit, wait.
-    fn run_cb(&mut self, batch: &Batch, cands: bool, spec: u8) -> Result<()> {
-        let (n, nout) = (batch.rows.len(), batch.outs.len());
-        // L-020a4b: the read-source rule of attn3 / attn2 splits the keys against the *pass-time* seal
-        // frontier (pool below it, exact bf16 tail above), and a verify pass runs with that frontier frozen
-        // at the round start (`seal_upto` cannot seal a tile before its last row commits). A verify run that
-        // straddles a tile of the seal grid therefore checks rows against exact tail keys that the plain
-        // stream reads quantized - losslessness is impossible for such a batch (kernel-kb
-        // spec-kvarn-verify-drift, engine LOG L-020a3). Callers size the batch with `spec_rows_cap`; a batch
-        // that ignores the cap is refused here rather than silently served with drifting logits.
+    /// L-027: the safety/planning half shared by `run_cb` and `spec_round_begin`. Callers may not
+    /// skip any of it (KVarN straddle, multi, tick write, QSA arming, run shape).
+    fn plan_batch(&mut self, batch: &Batch, spec: u8, dev_emb: bool) -> Result<RoundPlan> {
+        let n = batch.rows.len();
         if spec == 2 && self.card.kvf.kvarn() {
             for w in batch.rows.windows(2) {
                 let (g0, g1) = (self.seal_grid(w[0].1), self.seal_grid(w[1].1));
-                ensure!(
-                    w[0].0 != w[1].0 || g0 == g1,
+                ensure!(w[0].0 != w[1].0 || g0 == g1,
                     "spec verify batch straddles KVarN seal tile {g0} of slot {} (positions {}, {}): cap the round to {} rows",
-                    w[0].0,
-                    w[0].1,
-                    w[1].1,
-                    self.spec_rows_cap(w[0].1 as usize)
-                );
+                    w[0].0, w[0].1, w[1].1, self.spec_rows_cap(w[0].1 as usize));
             }
         }
-        // a sequence with several rows (below the prefill size): prefill kernels (K::pf).
-        // L-006: the verify batch (spec 2) is multi-row but runs the DECODE kernels (1..8 rows, tuned decode
-        // shapes; the L-019 race was cross-microbatch interleave on aux1, single-slot here).
         let multi = spec != 2 && batch.rows.windows(2).any(|w| w[0].0 == w[1].0) && std::env::var("AUX_NO_MULTI_PF").is_err();
-        let maxkeys = self.write_tick(0, batch)?;
-        // L-017 / L-021: QSA is armed per microbatch. Every run in the batch must (a) be on an armed slot,
-        // (b) continue that slot's indexer stream (start at its frontier, positions contiguous), and
-        // (c) fit the 8-run grid the append kernel is dispatched on. A miss runs the batch dense and
-        // advances no frontier: since no indexer append happened there is no hole, so the slot stays
-        // armed and the next pass retries. Under --ram-kv a dense pass is refused outright by
-        // `segment_cb`, so sticky disarms (the L-017 fallout under host-resident KV) are gone.
-        // L-020a4: the recipe itself must also be gatherable (qsa_all_ok = the same predicate the
-        // per-visit qsa_full gate uses). Arming a batch whose indexer appends the gate suppresses
-        // advanced qsa_frontier over a stream with no keys, and under --ram-kv segment_cb's dense
-        // refusal was then bypassed: O(depth^2) host-pool reads (audit finding 6). A recipe-level
-        // miss arms nothing and disarms nothing (nothing was ever appended: no hole to mark).
+        let maxkeys = self.write_tick(0, batch, dev_emb)?;
         let mut qsa = false;
         if self.card.qsa.is_some() && self.card.qsa_on.get() && !self.emu && std::env::var("AUX_NO_ATTN3").is_err() && n <= NMAX && self.qsa_all_ok() {
-            let mut runs = 0usize;
-            let mut ok = true;
-            let mut i = 0;
+            let (mut runs, mut ok, mut i) = (0usize, true, 0usize);
             while i < n {
                 let res = batch.rows[i].0;
                 let mut j = i + 1;
                 while j < n && batch.rows[j].0 == res {
-                    if batch.rows[j].1 != batch.rows[j - 1].1 + 1 {
-                        ok = false;
-                    }
+                    if batch.rows[j].1 != batch.rows[j - 1].1 + 1 { ok = false; }
                     j += 1;
                 }
-                if self.card.qsa_disarmed[res].get() || batch.rows[i].1 != self.card.qsa_frontier[res].get() {
-                    ok = false;
-                }
+                if self.card.qsa_disarmed[res].get() || batch.rows[i].1 != self.card.qsa_frontier[res].get() { ok = false; }
                 runs += 1;
                 i = j;
             }
-            if ok && runs <= 8 {
-                qsa = true;
-            } else if std::env::var("CHERRY_QSA_LOG").is_ok() {
-                let at: Vec<(usize, u32)> = batch.rows.iter().step_by(1).take(8).map(|r| (r.0, r.1)).collect();
-                eprintln!("qsa: batch runs {runs} failed the stream check -> dense, frontier unchanged (rows {at:?})");
-            }
+            qsa = ok && runs <= 8;
         }
-        // L-021b: below 4*kblk keys (2048 with the shipped K=512) every full slot fits in the card's
-        // cache even when the pool lives in host RAM. Skip qsa_q/score/sel/attn_qsa and their ~31
-        // dispatches per layer; keep the qsa_k appends above so the frontier crosses 2048 seamlessly.
-        // CHERRY_QSA_SHORT=0 pins the shipped L-021 chain for A/B measurements.
         let short_dense = std::env::var("CHERRY_QSA_SHORT").map_or(true, |v| v != "0")
             && self.card.qsa.as_ref().is_some_and(|q| maxkeys.0 <= 4 * q.cfg.kblk);
         let qsa_chain = qsa && !short_dense;
-        // L-024c: union gather is exact only when every verify row shares one sequence. The
-        // per-visit !pf / gatherable-slot gates are applied in record_into; this shape bit also
-        // joins the replay key so armed and unarmed recordings can never alias.
         let mut qsa_union = false;
         if let Some(qs) = self.card.qsa.as_ref() {
             let same_seq = batch.rows.windows(2).all(|w| w[0].0 == w[1].0);
             let cap = qsa_union_cap(qs.cfg.kblk);
             if qsa_chain && (2..=4).contains(&n) && same_seq && qs.cfg.kblk <= 1024
                 && cap * 392 * 4 * 8 * n <= PART_BYTES
-                && std::env::var("CHERRY_QSA_UNION").map_or(true, |v| v != "0") {
-                qsa_union = true;
-            }
+                && std::env::var("CHERRY_QSA_UNION").map_or(true, |v| v != "0") { qsa_union = true; }
         }
-        let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys, qsa, qsa_chain, qsa_union)?;
-        let c = &self.card;
-        gpu::submit(&c.g, c.g.cq, cb, c.fences[0])?;
+        let runs1 = batch.rows.windows(2).all(|w| w[0].0 == w[1].0);
+        Ok(RoundPlan { multi, maxkeys, qsa, qsa_chain, qsa_union, runs1 })
+    }
+
+    /// Shared part of `run` / `run_cands`: write the tick, record-or-replay, submit, wait.
+    fn run_cb(&mut self, batch: &Batch, cands: bool, spec: u8) -> Result<()> {
+        self.drain_seal("tick")?;
+        let (n, nout) = (batch.rows.len(), batch.outs.len());
+        let pl = self.plan_batch(batch, spec, false)?;
+        let RoundPlan { multi, maxkeys, qsa, qsa_chain, qsa_union, runs1 } = pl;
+        let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys, qsa, qsa_chain, qsa_union, runs1, false)?;
+        gpu::submit(&self.card.g, self.card.g.cq, cb, self.card.fences[0])?;
         // spin a while before blocking: decode-step latency is the point
-        gpu::wait(&c.g, c.fences[0], 500_000)?;
+        gpu::wait(&self.card.g, self.card.fences[0], 500_000)?;
+        self.reap_cb();
+        let c = &self.card;
         if self.prof {
             let mut p = std::mem::take(&mut self.profile);
             c.recs[0].borrow().profile(&c.g, &mut p)?;
@@ -3156,16 +3322,64 @@ impl Engine {
     /// which only spans the last `tail_cap` rows up to `pass_end` (a verify batch's pass end includes
     /// the rejected ghosts; the committed prefix is what gets sealed - L-020a). Runs per committed
     /// pass (seal_after) and per settled verify round (spec_after_round).
+    /// L-027 R2: a consumed seal CB is freed only after its fence wait proves completion; a failed
+    /// wait parks it until a later successful wait on the same queue-serialized fence.
+    fn reap_cb(&mut self) {
+        if self.card.cb_retire.is_empty() { return; }
+        let g = &self.card.g;
+        match gpu::fence_done(g, self.card.fences[0]) {
+            Ok(true) => {
+                let dead = std::mem::take(&mut self.card.cb_retire);
+                let cbs: Vec<_> = dead.iter().map(|r| r.cb).collect();
+                unsafe { g.device.free_command_buffers(g.pool, &cbs) };
+            }
+            _ => {}
+        }
+    }
+
+    /// L-027 R1: PEEK across the fallible submit; take() only on Ok. A failed submit never enqueued
+    /// the CB, so the seal stays pending for the next drain point.
+    fn drain_seal(&mut self, what: &str) -> Result<()> {
+        let Some(r) = self.pending_seal.as_ref() else { return Ok(()); };
+        let g = &self.card.g;
+        let fence = self.card.fences[0];
+        gpu::submit(g, g.cq, r.cb, fence)?;
+        let r = self.pending_seal.take().unwrap();
+        let w = gpu::wait(g, fence, 500_000);
+        match w {
+            Ok(()) => unsafe { g.device.free_command_buffers(g.pool, &[r.cb]) },
+            Err(_) => self.card.cb_retire.push(r),
+        }
+        self.reap_cb();
+        if what == "debug" { /* call-site marker for CHERRY_KV_DEBUG */ }
+        w
+    }
+
+    /// Non-handoff path: record, submit and wait exactly as before, freeing after an Ok wait only.
+    fn seal_upto_tagged(&mut self, res: usize, committed: u32, pass_end: u32, tag: &str) -> Result<()> {
+        let Some(rec) = self.seal_upto_record(res, committed, pass_end, tag)? else { return Ok(()); };
+        let g = &self.card.g;
+        let fence = self.card.fences[0];
+        gpu::submit(g, g.cq, rec.cb, fence)?;
+        let w = gpu::wait(g, fence, 500_000);
+        match w {
+            Ok(()) => unsafe { g.device.free_command_buffers(g.pool, &[rec.cb]) },
+            Err(_) => self.card.cb_retire.push(rec),
+        }
+        self.reap_cb();
+        w
+    }
+
     fn seal_upto(&mut self, res: usize, committed: u32, pass_end: u32) -> Result<()> {
         self.seal_upto_tagged(res, committed, pass_end, "c")
     }
 
-    fn seal_upto_tagged(&mut self, res: usize, committed: u32, pass_end: u32, tag: &str) -> Result<()> {
+    fn seal_upto_record(&mut self, res: usize, committed: u32, pass_end: u32, tag: &str) -> Result<Option<Rec>> {
         let c = &self.card;
         let g = &c.g;
         let ks: Vec<usize> = (0..8).filter(|&s| c.kvf.kfull[s] >= 12).collect();
         if ks.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let tail_cap = c.tail_cap as u32;
         let tres = (c.kvf.ntslots() * 2 * c.tail_cap * 1024) as u32;
@@ -3227,13 +3441,6 @@ impl Engine {
             }
         }
         rec.end(g)?;
-        let f = g.fence()?;
-        gpu::submit(g, g.cq, rec.cb, f)?;
-        gpu::wait(g, f, 0)?;
-        unsafe {
-            g.device.destroy_fence(f, None);
-            g.device.free_command_buffers(g.pool, &[rec.cb]);
-        }
         if let Some(dir) = dump {
             std::fs::create_dir_all(&dir).ok();
             let staging = self.host_arena.borrow_mut().alloc(g, 1 << 21)?;
@@ -3269,7 +3476,7 @@ impl Engine {
                 }
             }
         }
-        Ok(())
+        Ok(Some(rec))
     }
 
     /// L-020a debug: raw copy-out of resident slot `res`'s tail ring (all tail slots, both planes) to
@@ -3650,6 +3857,7 @@ impl Engine {
     /// Detach speculation. A pending conv rewind is flushed first (the restore must land before any later pass
     /// reads the conv state); then the control block is cleared.
     pub fn spec_off(&mut self) -> Result<()> {
+        self.drain_seal("off")?;
         if let Some(sp) = self.spec.take() {
             if sp.rewind {
                 self.spec_rewind_flush(sp.keep, sp.res)?;
@@ -3658,6 +3866,7 @@ impl Engine {
                 d.ctl.write(0, &[0u32; crate::dspark::SPEC_WORDS]);
             }
         }
+        self.handoff_active = false;
         Ok(())
     }
 
@@ -3683,6 +3892,41 @@ impl Engine {
     /// `dlen` (`drafter_state()`; a `None` tag marks the drafter as owned by no tracked sequence).
     /// KVarN pools are allowed since L-020a4b: the verify batch stays inside one seal tile (`spec_rows_cap`),
     /// which keeps its read sources equal to the plain stream's.
+    /// L-027: the device handoff is greedy-only, needs the candidate path, and needs the pinned Q4_K
+    /// embedding table attached. Bit-exact but wall-neutral on cherry (GPU-bound rounds), so OPT-IN
+    /// with `CHERRY_SPEC_HANDOFF=1`; the host round-trip remains the default.
+    pub fn handoff_on(&self, greedy: bool) -> bool {
+        self.card.draft.is_some() && self.topk && !self.emu && !self.prof && greedy
+            && self.card.emb_tab.is_some()
+            && std::env::var("CHERRY_SPEC_HANDOFF").is_ok_and(|v| v == "1")
+    }
+
+    /// Pin `token_embd.weight` in host RAM with a device address for H0/H1. No literal geometry:
+    /// every number comes from TensorInfo; the shader mirror supports Q4_K rows only. A failed
+    /// validation or allocation leaves handoff off (the host path is unchanged).
+    fn attach_emb_table(&mut self) -> Result<()> {
+        use bespoke_sdk_weights::gguf::GgmlType;
+        let info = self.model.gguf.info("token_embd.weight")?.clone();
+        let (be, bb) = info.ty.block();
+        let gain = self.model.gguf.info("token_embd_norm.weight")?.clone();
+        let ok = info.ty == GgmlType::Q4_K
+            && info.dims.first() == Some(&D)
+            && info.dims.len() >= 2 && info.dims[1] >= self.hp.vocab_used
+            && info.row_bytes() == bb * D / be
+            && info.nbytes == info.row_bytes() * info.dims[1]
+            && gain.ty == GgmlType::F32 && gain.nbytes == D * 4;
+        ensure!(ok, "handoff: unsupported token_embd geometry ({:?}, {} bytes/row)", info.ty, info.row_bytes());
+        let g = &self.card.g;
+        let mut arena = Arena::new(Place::Host, 0);
+        // deadends: page-sized host weight allocations need trailing slack before the next chunk
+        let tab = arena.alloc(g, info.nbytes + 64)?;
+        tab.write(0, self.model.gguf.bytes("token_embd.weight")?);
+        self.card.emb_row_bytes = info.row_bytes();
+        self.card.emb_tab = Some(tab);
+        self.card.embarena = Some(arena);
+        Ok(())
+    }
+
     pub fn spec_attach(&mut self, res: usize, dlen: usize, w: usize, frow: usize, tag: Option<usize>) -> Result<()> {
         self.spec = Some(Spec { res, dlen, w: w.min(crate::dspark::DBLOCK - 1), frow, rewind: false, keep: 0 });
         self.dseq = tag;
@@ -3693,6 +3937,13 @@ impl Engine {
             let mut cw = d.ctl.read::<u32>(0, crate::dspark::SPEC_WORDS);
             cw[3] = 0;
             d.ctl.write(0, &cw);
+        }
+        if self.card.draft.is_some() && self.card.emb_tab.is_none() {
+            if let Err(err) = self.attach_emb_table() {
+                eprintln!("{}: handoff off: {err:#}", self.card.g.name);
+                self.card.emb_tab = None;
+                self.card.embarena = None;
+            }
         }
         Ok(())
     }
@@ -3732,7 +3983,15 @@ impl Engine {
             eprintln!("round: res {res} rows {rows} acc {accepted} committed {committed} pass_end {pass_end}");
         }
         if self.card.kvf.kvarn() && res < self.card.nres {
-            self.seal_upto_tagged(res, committed as u32, pass_end as u32, "s")?;
+            if self.handoff_active {
+                // L-027: record only; the CB is prepended to the next round's single submission,
+                // never dropped (R1/R3).
+                if let Some(rec) = self.seal_upto_record(res, committed as u32, pass_end as u32, "s")? {
+                    self.pending_seal = Some(rec);
+                }
+            } else {
+                self.seal_upto_tagged(res, committed as u32, pass_end as u32, "s")?;
+            }
         }
         // L-017: a verify pass (spec 2) does not advance the indexer stream itself; the accepted
         // prefix is what the stream continues from (rejected rows' appends get overwritten when
@@ -3778,6 +4037,13 @@ impl Engine {
         if let Some(sp) = &mut self.spec {
             sp.rewind = false;
         }
+        // L-019a: with the merged submission the old mid-round `ctl[3]` clear is gone (the guarded
+        // rewind is idempotent). At a stop point the NEXT action is a plain tick, which replays that
+        // guard: clear it here so the final committed row is not computed from stale conv taps.
+        if let Some(d) = &self.card.draft {
+            d.ctl.write(3, &[0u32; 1]);
+        }
+        self.handoff_active = false;
     }
 
     /// Track an external truncation of the attached sequence (checkpoint rollback) in the drafter's coverage.
@@ -3790,8 +4056,10 @@ impl Engine {
         }
     }
 
+
     /// One draft round with the attached sequence's frow / rewind state (see `spec_draft`).
     pub fn spec_draft_round(&mut self, anchor: u32, pos0: usize, w: usize) -> Result<Vec<u32>> {
+        self.drain_seal("draft")?;
         let (frow, rewind, keep) = match self.spec {
             Some(sp) => (sp.frow, sp.rewind, sp.keep),
             None => anyhow::bail!("no spec attached"),
@@ -3803,8 +4071,76 @@ impl Engine {
         Ok(drafts)
     }
 
+    /// L-027 Card A: one greedy round in ONE submission: [pending seal?] [draft+H0] [verify+H1+H2].
+    /// The tick/ctl writes and all safety planning are the same as the host path; the embedding, the
+    /// accept decision and the candidate readback move onto the device.
+    pub fn spec_round_begin(&mut self, anchor: u32, pos0: usize, w: usize) -> Result<SpecRound> {
+        ensure!(self.handoff_on(true), "handoff unavailable (toggle, emu/prof, topk or embedding table)");
+        let w = w.min(crate::dspark::DBLOCK - 1).max(1);
+        let (res, frow, rewind, keep) = match self.spec {
+            Some(sp) => (sp.res, sp.frow, sp.rewind, sp.keep),
+            None => anyhow::bail!("no spec attached"),
+        };
+        self.handoff_active = true;
+        self.write_draft_ctl(anchor, pos0, frow, keep, rewind, w)?;
+        let seq = self.card.mb[0].hand.read::<u32>(15, 1)[0].wrapping_add(1).max(1);
+        self.card.mb[0].hand.write(15, &[seq]);
+        let mut rows = vec![(res, pos0 as u32, anchor)];
+        rows.extend((0..w).map(|j| (res, (pos0 + 1 + j) as u32, 0u32)));
+        let batch = Batch { rows, outs: (0..w + 1).collect(), img_rows: vec![] };
+        let pl = self.plan_batch(&batch, 2, true)?;
+        let c = &self.card;
+        let d = c.draft.as_ref().unwrap();
+        let dkey = (w, 1u8);
+        let draft_cb = if !(self.prof || self.emu || std::env::var("AUX_NO_REPLAY").is_ok()) && c.dcache.borrow().contains_key(&dkey) {
+            c.dcache.borrow()[&dkey].cb
+        } else {
+            let mut rec = Rec::new(&c.g, false)?;
+            rec.begin(&c.g, false)?;
+            d.record(c, &self.hp, self.emu, &mut rec, w, true)?;
+            rec.end(&c.g)?;
+            let cb = rec.cb;
+            c.dcache.borrow_mut().insert(dkey, rec);
+            cb
+        };
+        let verify_cb = self.segment_cb(0, w + 1, w + 1, pl.multi, true, 2, pl.maxkeys,
+            pl.qsa, pl.qsa_chain, pl.qsa_union, pl.runs1, true)?;
+        let c = &self.card;
+        let mut cbs = Vec::with_capacity(3);
+        // R1: peek, never take, across the fallible submit.
+        if let Some(r) = self.pending_seal.as_ref() { cbs.push(r.cb); }
+        cbs.push(draft_cb);
+        cbs.push(verify_cb);
+        gpu::submit_many(&c.g, c.g.cq, &cbs, c.fences[0])?;
+        // Ok => the seal entered queue order; consume it now, but retire only after the wait proves completion.
+        let seal = self.pending_seal.take();
+        let wr = gpu::wait(&c.g, c.fences[0], 500_000);
+        if let Some(r) = seal {
+            match &wr {
+                Ok(()) => unsafe { c.g.device.free_command_buffers(c.g.pool, &[r.cb]) },
+                Err(_) => self.card.cb_retire.push(r),
+            }
+        }
+        self.reap_cb();
+        wr?;
+        Ok(SpecRound { seq, w })
+    }
+
+    /// Read the 16-word hand block after `spec_round_begin` completed. A missing/stale echo (a fallback
+    /// round that never ran H2, or a queued CB that did not complete) is rejected rather than guessed.
+    pub fn spec_round_end(&mut self, r: &SpecRound) -> Result<SpecHand> {
+        let hand = self.card.mb[0].hand.read::<u32>(0, 16);
+        ensure!(hand[0] == r.seq, "handoff seq mismatch: {} != {} (stale hand block)", hand[0], r.seq);
+        let w = r.w;
+        let drafts = hand[8..8 + w].to_vec();
+        let n = self.card.mb[0].hand.read::<u32>(0, 6);
+        Ok(SpecHand { drafts, acc: n[1] as usize, final_tok: n[2], rows: n[3] as usize,
+            rewind_next: n[4] != 0, dctx_bail: n[5] != 0 })
+    }
+
     /// Run the guarded conv rewind once, now (the control block carries keep and, L-014, the owning slot).
     fn spec_rewind_flush(&mut self, keep: usize, res: usize) -> Result<()> {
+        self.drain_seal("rewind")?;
         let c = &self.card;
         let d = c.draft.as_ref().unwrap();
         let mut cw = [0u32; crate::dspark::SPEC_WORDS];
@@ -3812,7 +4148,7 @@ impl Engine {
         cw[4] = keep as u32;
         cw[crate::dspark::SPEC_SLOT] = res as u32;
         d.ctl.write(0, &cw);
-        let key = usize::MAX;
+        let key = (usize::MAX, 0u8);
         let cb = if !(self.prof || self.emu || std::env::var("AUX_NO_REPLAY").is_ok()) && c.dcache.borrow().contains_key(&key) {
             c.dcache.borrow()[&key].cb
         } else {
@@ -3826,6 +4162,7 @@ impl Engine {
         };
         gpu::submit(&c.g, c.g.cq, cb, c.fences[0])?;
         gpu::wait(&c.g, c.fences[0], 500_000)?;
+        self.reap_cb();
         Ok(())
     }
 
@@ -3845,11 +4182,29 @@ impl Engine {
     /// pos0+1..pos0+w; f_rnn comes from tap row `frow` of the last committed pass (the last committed row's
     /// index); when `rewind`, the conv state is first restored to `keep` rows of the last verify batch.
     /// Returns the w draft tokens (element j = draft for position pos0+1+j).
+    /// The host-written draft control block and ticks. Shared verbatim by the host and device-handoff paths;
+    /// only the anchor embedding moves to H0.
+    fn write_draft_ctl(&mut self, anchor: u32, pos0: usize, frow: usize, keep: usize, rewind: bool, _w: usize) -> Result<()> {
+        let d = self.card.draft.as_ref().unwrap();
+        ensure!(pos0 < d.dctx, "draft context full at pos {pos0} (dctx {})", d.dctx);
+        let nch_full = (pos0 + 8 + 255) / 256;
+        let lo_swa = if pos0 > 1024 { pos0 - 1024 } else { 0 };
+        let nch_swa = (pos0 - lo_swa + 8 + 255) / 256;
+        let res = self.spec.map_or(0, |sp| sp.res) as u32;
+        d.ctl.write(0, &[anchor, frow as u32, pos0 as u32, rewind as u32, keep as u32, nch_full as u32, nch_swa as u32, res, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut dt = vec![0u32; crate::engine::TICK_WORDS];
+        dt[0] = crate::dspark::DBLOCK as u32;
+        dt[8] = nch_full as u32; dt[9] = 8; dt[10] = 1;
+        dt[12] = nch_swa as u32; dt[13] = 8; dt[14] = 1;
+        d.dtick.write(0, &dt);
+        let mut ot = vec![0u32; crate::engine::TICK_WORDS];
+        ot[0] = 1; ot[2] = 1;
+        d.otick.write(0, &ot);
+        Ok(())
+    }
+
     pub fn spec_draft(&mut self, anchor: u32, pos0: usize, frow: usize, keep: usize, rewind: bool, w: usize) -> Result<Vec<u32>> {
         let w = w.min(crate::dspark::DBLOCK - 1).max(1);
-        let c = &self.card;
-        let d = c.draft.as_ref().unwrap();
-        ensure!(pos0 < d.dctx, "draft context full at pos {pos0} (dctx {})", d.dctx);
         // anchor row: gain * rmsnorm(target embedding row) (graph_inkling2's `anchors`)
         let mut row = vec![0.0f32; D];
         self.model.embed_row(anchor, &mut row)?;
@@ -3861,39 +4216,24 @@ impl Engine {
         for (i, x) in row.iter_mut().enumerate() {
             *x = *x * inv * f32::from_le_bytes(gain[i * 4..i * 4 + 4].try_into().unwrap());
         }
-        d.cur.write(0, &row);
-        let nch_full = (pos0 + 8 + 255) / 256;
-        let lo_swa = if pos0 > 1024 { pos0 - 1024 } else { 0 };
-        let nch_swa = (pos0 - lo_swa + 8 + 255) / 256;
-        // L-014: word 7 = the attached resident slot (conv_rewind restores only that slot's conv state)
-        let res = self.spec.map_or(0, |sp| sp.res) as u32;
-        d.ctl.write(0, &[anchor, frow as u32, pos0 as u32, rewind as u32, keep as u32, nch_full as u32, nch_swa as u32, res, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let mut dt = vec![0u32; crate::engine::TICK_WORDS];
-        dt[0] = crate::dspark::DBLOCK as u32;
-        dt[8] = nch_full as u32;
-        dt[9] = 8;
-        dt[10] = 1;
-        dt[12] = nch_swa as u32;
-        dt[13] = 8;
-        dt[14] = 1;
-        d.dtick.write(0, &dt);
-        let mut ot = vec![0u32; crate::engine::TICK_WORDS];
-        ot[0] = 1;
-        ot[2] = 1;
-        d.otick.write(0, &ot);
-        let cb = if !(self.prof || self.emu || std::env::var("AUX_NO_REPLAY").is_ok()) && c.dcache.borrow().contains_key(&w) {
-            c.dcache.borrow()[&w].cb
+        self.card.draft.as_ref().unwrap().cur.write(0, &row);
+        self.write_draft_ctl(anchor, pos0, frow, keep, rewind, w)?;
+        let c = &self.card;
+        let d = c.draft.as_ref().unwrap();
+        let dkey = (w, 0u8);
+        let cb = if !(self.prof || self.emu || std::env::var("AUX_NO_REPLAY").is_ok()) && c.dcache.borrow().contains_key(&dkey) {
+            c.dcache.borrow()[&dkey].cb
         } else {
             let mut rec = Rec::new(&c.g, false)?;
             rec.begin(&c.g, false)?;
-            d.record(c, &self.hp, self.emu, &mut rec, w)?;
+            d.record(c, &self.hp, self.emu, &mut rec, w, false)?;
             rec.end(&c.g)?;
             let cb = rec.cb;
-            c.dcache.borrow_mut().insert(w, rec);
+            c.dcache.borrow_mut().insert(dkey, rec);
             cb
         };
-        gpu::submit(&c.g, c.g.cq, cb, c.fences[0])?;
-        gpu::wait(&c.g, c.fences[0], 500_000)?;
+        gpu::submit(&self.card.g, self.card.g.cq, cb, self.card.fences[0])?;
+        gpu::wait(&self.card.g, self.card.fences[0], 500_000)?;
         // L-019a: the draft pass above has now consumed the guarded conv rewind (it is prepended to the
         // draft record and applied first), so retire the device-side flag right here. Every committed /
         // verify pass is recorded with the rewind guard prepended (`record_into`, spec != 0) and obeys
@@ -3912,6 +4252,7 @@ impl Engine {
         d.ctl.write(3, &[0u32; 1]);
         let ids = d.dids.read::<u32>(0, w * TOPK);
         c.tune.borrow_mut().save();
+        self.reap_cb();
         Ok((0..w).map(|i| ids[i * TOPK]).collect())
     }
 

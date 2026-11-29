@@ -3,7 +3,7 @@
 mod serve;
 
 use anyhow::{Context, Result};
-use bespoke_cherry_inkling2::engine::{Batch, Engine};
+use bespoke_cherry_inkling2::engine::{Batch, Engine, NOUT, TOPK};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -816,23 +816,39 @@ fn main() -> Result<()> {
                         decide = cd;
                         continue;
                     }
-                    let drafts = e.spec_draft_round(pending, pos0, wr)?;
-                    let mut rows = vec![(0usize, pos0 as u32, pending)];
-                    rows.extend((0..wr).map(|j| (0usize, (pos0 + 1 + j) as u32, drafts[j])));
-                    let cd = e.run_cands_spec(&Batch { rows, outs: (0..wr + 1).collect(), img_rows: vec![] }, 2)?;
-                    let mut acc = 0usize;
-                    let mut fin = 0u32;
-                    while acc < wr {
-                        if cd[acc][0].0 == drafts[acc] {
-                            acc += 1;
+                    let (drafts, cd, acc, fin) = if e.handoff_on(true) {
+                        // L-027: exercise the exact serve path (one submission + 64-B hand). The
+                        // cands readback stays in the test harness so dlogit parity remains checkable.
+                        // CHERRY_SPEC_HANDOFF_FAST=1 drops the harness-only cands readback so the
+                        // wall number measures the real serve path (dlogit column then meaningless).
+                        let fast = std::env::var("CHERRY_SPEC_HANDOFF_FAST").is_ok();
+                        let r = e.spec_round_begin(pending, pos0, wr)?;
+                        let h = e.spec_round_end(&r)?;
+                        let cd: Vec<Vec<(u32, f32)>> = if fast {
+                            vec![vec![(h.final_tok, 0.0)]; wr + 1]
                         } else {
-                            fin = cd[acc][0].0;
-                            break;
+                            let hc = &e.card.mb[0].cands;
+                            (0..wr + 1).map(|row| {
+                                let ids = hc.read::<u32>(row * TOPK, TOPK);
+                                let vals = hc.read::<f32>(NOUT * TOPK + row * TOPK, TOPK);
+                                ids.into_iter().zip(vals).collect()
+                            }).collect()
+                        };
+                        anyhow::ensure!(h.rows == wr + 1, "handoff row count {} != {}", h.rows, wr + 1);
+                        (h.drafts, cd, h.acc, h.final_tok)
+                    } else {
+                        let drafts = e.spec_draft_round(pending, pos0, wr)?;
+                        let mut rows = vec![(0usize, pos0 as u32, pending)];
+                        rows.extend((0..wr).map(|j| (0usize, (pos0 + 1 + j) as u32, drafts[j])));
+                        let cd = e.run_cands_spec(&Batch { rows, outs: (0..wr + 1).collect(), img_rows: vec![] }, 2)?;
+                        let mut acc = 0usize;
+                        let mut fin = 0u32;
+                        while acc < wr {
+                            if cd[acc][0].0 == drafts[acc] { acc += 1; } else { fin = cd[acc][0].0; break; }
                         }
-                    }
-                    if acc == wr {
-                        fin = cd[wr][0].0;
-                    }
+                        if acc == wr { fin = cd[wr][0].0; }
+                        (drafts, cd, acc, fin)
+                    };
                     // emitted[i].1 must be the deciding row of token i, exactly like the W=0 base:
                     // token i (position p0+i) is decided by verify row i; the tuple stored at round r
                     // covers positions pos0-1.. so position pos0-1 keeps the previous round's row (cd[acc])
