@@ -21,6 +21,5 @@ void main() {
         v[e] = ldf(p.img, uint64_t(base));
     }
     V4 outp = V4(p.x + (uint64_t(gl_WorkGroupID.x) * 1216u + i * 4u) * 4ul);
-    if (v.x == 0.0f && v.y == 0.0f && v.z == 0.0f) v.x = 42.0f; // probe
     outp.v[0] = v;
 }

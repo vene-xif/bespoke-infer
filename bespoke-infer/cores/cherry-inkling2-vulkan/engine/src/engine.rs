@@ -1808,13 +1808,15 @@ impl Engine {
             w[OUTS_OFF + k] = r as u32;
         }
         // chunks of >= 512 keys for full attention (fewer partials to merge, enough workgroups; attn3 takes up to 1024 keys
-        // per chunk, which holds for batches below the prefill threshold at any context), >= 256 for the sliding window
-        let chunking = |maxkeys: usize, min: usize| -> (u32, u32) {
-            let (ck, nch) = attn_chunk(n, maxkeys, min);
+        // per chunk, which holds for batches below the prefill threshold at any context), >= 256 for the sliding window.
+        // Use the replay bucket nb = next_power_of_two(n) for full attention so tick.nchf ALWAYS equals attn_pf's gz.
+        let nb = n.next_power_of_two().min(NMAX);
+        let chunking = |rows: usize, maxkeys: usize, min: usize| -> (u32, u32) {
+            let (ck, nch) = attn_chunk(rows, maxkeys, min);
             (ck as u32, nch as u32)
         };
-        let (ckf, nchf) = chunking(maxkeys_full, ckf_min());
-        let (cks, nchs) = chunking(maxkeys_swa, 256);
+        let (ckf, nchf) = chunking(nb, maxkeys_full, ckf_min());
+        let (cks, nchs) = chunking(n, maxkeys_swa, 256);
         // L-009: with bg compensation the partial stride is one chunk wider (the virtual tail chunk); the attn3
         // dispatch keeps the real chunk count, the extra slot is written by attn_bg alone. Only batches that can
         // actually run sparse (n <= SPARSE_ROWS) widen: for others the extra slot could exceed the PART budget.
@@ -2248,7 +2250,7 @@ impl Engine {
             // a prefill batch, so a z-window keyed off the segment's klo would not line up with
             // merge's per-row chunk slots (L-020a's exactness condition is window = 0).
             let gz = if which == 0 && (sp[0] >= 12 || k.maxkeys.0 as usize > ATTN_PF_SPLIT_FROM) {
-                attn_chunk(k.n, k.maxkeys.0 as usize, ckf_min()).1 as u32
+                attn_chunk(k.n.next_power_of_two().min(NMAX), k.maxkeys.0 as usize, ckf_min()).1 as u32
             } else {
                 1
             };
@@ -3951,9 +3953,15 @@ impl Engine {
     /// After a committed (spec=1) pass of `rows` rows on the attached sequence: the last row is the next f_rnn
     /// source; the drafter's context KV covers `rows` more positions.
     pub fn spec_note_pass(&mut self, rows: usize) {
+        self.spec_note_pass_batch(rows, rows);
+    }
+
+    /// Like [`spec_note_pass`], when a tick executes multiple microbatches: `total_rows` advances `dlen`,
+    /// while `last_rows` (the final microbatch's row count, <= NMAX) sets `frow` in `d.taps`.
+    pub fn spec_note_pass_batch(&mut self, total_rows: usize, last_rows: usize) {
         if let Some(sp) = &mut self.spec {
-            sp.frow = rows - 1;
-            sp.dlen += rows;
+            sp.frow = last_rows - 1;
+            sp.dlen += total_rows;
             self.ddlen = sp.dlen;
         }
     }
@@ -4123,6 +4131,10 @@ impl Engine {
         }
         self.reap_cb();
         wr?;
+        // L-019a parity with host path: retire ctl[SPEC_REWIND] so a trailing plain spec=1 pass never replays a stale rewind.
+        if let Some(d) = &self.card.draft {
+            d.ctl.write(3, &[0u32; 1]);
+        }
         Ok(SpecRound { seq, w })
     }
 

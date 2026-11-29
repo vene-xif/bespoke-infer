@@ -51,7 +51,7 @@ void main() {
                     if (p.method == SP_M_A) av[h] += (qd * qd) * f16at(a + 256u + 2u * d);
                 }
             }
-            [[unroll]] for (uint h = 0u; h < 3u; ++h) acc[h] += 0.5 * p.scale * av[h];
+            [[unroll]] for (uint h = 0u; h < 3u; ++h) acc[h] += 0.5 * p.scale * p.scale * av[h];
         } else if (p.method == SP_M_B8) {
             uint64_t a = p.m2 + (uint64_t(sg) * 8192ul + b) * 1024ul + uint64_t(c8) * 256ul;
             for (uint d = 0u; d < 128u; ++d) {

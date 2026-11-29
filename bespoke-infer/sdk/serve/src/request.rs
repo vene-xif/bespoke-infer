@@ -22,13 +22,23 @@ pub fn normalize_messages(messages: &Value, vision: bool) -> Result<(Value, Vec<
                 let f = if c.get("function").is_some() { c.get_mut("function").unwrap() } else { c };
                 if let Some(Value::String(a)) = f.get("arguments") {
                     let parsed = if a.trim().is_empty() {
-                        Some(Value::Object(Map::new()))
+                        Value::Object(Map::new())
                     } else {
-                        serde_json::from_str::<Value>(a).ok().filter(|v| v.is_object())
+                        let v = serde_json::from_str::<Value>(a).ok().and_then(|v| match v {
+                            Value::Object(_) => Some(v),
+                            // Unwrap double-encoded JSON strings from clients/histories.
+                            Value::String(inner) => serde_json::from_str::<Value>(&inner).ok().filter(|v| v.is_object()),
+                            _ => None,
+                        });
+                        v.unwrap_or_else(|| {
+                            // Never leave a String for strict templates (e.g. Inkling's chat_template.jinja):
+                            // preserve malformed/truncated historical arguments as {"_raw": ...}.
+                            let mut m = Map::new();
+                            m.insert("_raw".into(), Value::String(a.clone()));
+                            Value::Object(m)
+                        })
                     };
-                    if let Some(v) = parsed {
-                        f["arguments"] = v;
-                    }
+                    f["arguments"] = parsed;
                 }
             }
         }

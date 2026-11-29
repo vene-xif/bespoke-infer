@@ -428,7 +428,11 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
         // the remaining token budget is too small (the committed passes keep running spec=1 meanwhile).
         // the drafter needs real context: at sub-64-token depths the chain head's per-step vocab head mat-vec
         // never pays for itself (measured: a 5-token prompt drafts at ~10 % acceptance, net 2.5x slower).
-        if e.borrow().spec.is_some() && active[0].spec && active[0].fed >= active[0].job.prompt.len().max(64) {
+        if e.borrow().spec.is_some()
+            && active[0].spec
+            && active[0].fed >= active[0].job.prompt.len()
+            && kv.seq(active[0].seq).tokens.len() >= 64
+        {
             // `if let` scrutinee temporaries live to the end of the block: copying spec out to its own
             // statement is what frees the borrow before the borrow_mut in spec_round (L-012: the first real
             // speculative round under serve panicked here - the gates only ever reach spec via spec-check,
@@ -688,9 +692,11 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
             }
         }
         if spec_pass == 1 {
-            // the drafter's context KV covers all committed rows of the pass; its last row is the next f_rnn source
+            // the drafter's context KV covers all committed rows of the pass; the last microbatch's final row
+            // is the f_rnn source in d.taps (each microbatch writes rows 0..batch.len()-1, never summed across microbatches).
             let nrows: usize = batches.iter().map(|b| b.rows.len()).sum();
-            e.borrow_mut().spec_note_pass(nrows);
+            let last_rows = batches.last().map_or(nrows, |b| b.rows.len());
+            e.borrow_mut().spec_note_pass_batch(nrows, last_rows);
         }
         // checkpoints at turn starts and at the end of the prompt
         for w in &works {
