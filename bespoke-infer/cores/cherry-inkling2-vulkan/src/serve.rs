@@ -61,12 +61,12 @@ fn dbg_kv() -> bool {
 
 /// L-025 F-B: finish at most one deferred end-of-turn snapshot and hand it to the KV bookkeeping. The single
 /// `Option` slot is the whole staging state machine; no other code may touch the pending DMA destination.
-fn finish_dsnap(e: &Engine, kv: &mut Kv, pending: &mut Option<(usize, PendingSnap)>) -> Result<()> {
-    if let Some((seq, p)) = pending.take() {
+fn finish_dsnap(e: &Engine, kv: &mut Kv, pending: &mut Option<(usize, u64, PendingSnap)>) -> Result<()> {
+    if let Some((seq, gen, p)) = pending.take() {
         match e.drafter_snap_finish(p) {
             Ok(sn) => {
-                // Sequence may have been evicted while the async snapshot was in flight.
-                if kv.has_seq(seq) {
+                // Sequence may have been evicted (or its slot reused by a new conversation) while the async snapshot was in flight.
+                if kv.has_seq_gen(seq, gen) {
                     kv.set_dsnap_end(seq, sn);
                 }
             }
@@ -78,8 +78,8 @@ fn finish_dsnap(e: &Engine, kv: &mut Kv, pending: &mut Option<(usize, PendingSna
 
 /// Non-blocking variant for the top of the worker tick: if the fence has not signalled, the DMA/copy keeps
 /// overlapping this tick's GPU work and the slot is drained later (before any stage user or shutdown).
-fn try_finish_dsnap(e: &Engine, kv: &mut Kv, pending: &mut Option<(usize, PendingSnap)>) -> Result<()> {
-    if let Some((_, p)) = pending.as_ref() {
+fn try_finish_dsnap(e: &Engine, kv: &mut Kv, pending: &mut Option<(usize, u64, PendingSnap)>) -> Result<()> {
+    if let Some((_, _, p)) = pending.as_ref() {
         if !gpu::fence_done(&e.card.g, p.fence)? {
             return Ok(());
         }
@@ -326,7 +326,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
     let mut tw = (0u32, 0usize, 0f64, 0f64, 0usize); // (ticks, rows, gpu_ms, wall_ms, decode ticks)
     let mut t_tick = Instant::now();
     // L-025 F-B: at most one in-flight end-of-turn drafter snapshot, owned by this worker.
-    let mut pending_dsnap: Option<(usize, PendingSnap)> = None;
+    let mut pending_dsnap: Option<(usize, u64, PendingSnap)> = None;
     loop {
         try_finish_dsnap(&e.borrow(), &mut kv, &mut pending_dsnap)?;
         // admission
@@ -928,7 +928,7 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
     Ok(())
 }
 
-fn finish_done(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>, pending: &mut Option<(usize, PendingSnap)>) {
+fn finish_done(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>, pending: &mut Option<(usize, u64, PendingSnap)>) {
     let mut i = 0;
     while i < active.len() {
         if !active[i].done {
@@ -953,9 +953,11 @@ fn finish_done(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>, pending: &
             }
         }
         if let Some((ds, dl)) = e.drafter_state() {
-            if ds == a.seq && dl == kv.seq(a.seq).tokens.len() && dl > 0 {
+            let s = kv.seq(a.seq);
+            if ds == a.seq && dl == s.tokens.len() && dl > 0 {
+                let sgen = s.gen;
                 match e.drafter_snap_issue(dl) {
-                    Ok(Some(p)) => *pending = Some((a.seq, p)),
+                    Ok(Some(p)) => *pending = Some((a.seq, sgen, p)),
                     Ok(None) => {}
                     Err(err) => eprintln!("[serve] drafter snapshot issue failed: {err:#}"),
                 }

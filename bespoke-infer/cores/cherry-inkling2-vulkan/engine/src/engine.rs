@@ -1854,6 +1854,11 @@ impl Engine {
                 emb.write(r * D, &row);
             }
         } else {
+            // Vision rows (projector output) must NOT pass through token_embd_norm (inkling2.cpp:269-272).
+            // Pre-normalize only text rows on CPU here, and record_into copies mbb.emb -> b.x directly.
+            let gbytes = self.model.gguf.bytes("token_embd_norm.weight")?;
+            let gain: Vec<f32> = gbytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            let eps = self.hp.eps;
             let map: std::collections::HashMap<usize, (usize, &std::sync::Arc<Vec<f32>>)> =
                 b.img_rows.iter().map(|(r, i, e)| (*r, (*i, e))).collect();
             for (r, &(_, _, tok)) in b.rows.iter().enumerate() {
@@ -1864,6 +1869,11 @@ impl Engine {
                     }
                     None => {
                         self.model.embed_row(tok, &mut row)?;
+                        let ss: f32 = row.iter().map(|&v| v * v).sum::<f32>() / (D as f32);
+                        let inv = 1.0f32 / (ss + eps).sqrt();
+                        for d in 0..D {
+                            row[d] *= inv * gain[d];
+                        }
                         emb.write(r * D, &row);
                     }
                 }
@@ -2696,7 +2706,7 @@ impl Engine {
         if k.spec == 2 && k.runs1 { a |= 8; }
         Ok(a)
     }
-    fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool, qsa_chain: bool, qsa_union: bool, runs1: bool, dev: bool) -> Result<vk::CommandBuffer> {
+    fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool, qsa_chain: bool, qsa_union: bool, runs1: bool, dev: bool, has_img: bool) -> Result<vk::CommandBuffer> {
         let c = &self.card;
         // L-007: the attn3 arrays are sized per command buffer by the deepest row of the batch, so the replay
         // cache keeps shallow batches (all rows < 256 keys: the depth-0 decode hot path) apart from deep ones
@@ -2717,9 +2727,9 @@ impl Engine {
         if c.ram.get() != 0 && !qsa {
             anyhow::bail!("the KV pool is host-resident (L-017 Phase B): only QSA-masked passes may run");
         }
-        if self.prof || self.emu || oracle_live || c.recs[m].borrow().step.is_some() || std::env::var("AUX_NO_REPLAY").is_ok() {
+        if has_img || self.prof || self.emu || oracle_live || c.recs[m].borrow().step.is_some() || std::env::var("AUX_NO_REPLAY").is_ok() {
             let mut rec = c.recs[m].borrow_mut();
-            self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1, dev)?;
+            self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1, dev, has_img)?;
             return Ok(rec.cb);
         }
         let nb = n.next_power_of_two().min(NMAX);
@@ -2733,13 +2743,13 @@ impl Engine {
             return Ok(r.cb);
         }
         let mut rec = Rec::new(&c.g, false)?;
-        self.record_into(&mut rec, m, nb, ob, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1, dev)?;
+        self.record_into(&mut rec, m, nb, ob, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1, dev, false)?;
         let cb = rec.cb;
         c.cache.borrow_mut().insert(key, rec);
         Ok(cb)
     }
 
-    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool, qsa_chain: bool, qsa_union: bool, arms: u8, runs1: bool, dev: bool) -> Result<()> {
+    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool, qsa_chain: bool, qsa_union: bool, arms: u8, runs1: bool, dev: bool, has_img: bool) -> Result<()> {
         let c = &self.card;
         let g = &c.g;
         let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1 };
@@ -2883,7 +2893,11 @@ impl Engine {
                         rec.dispatch(g, &hp1, &push, (n as u32, 1, 1));
                     }
                 }
-                k.rmsnorm(rec, mbb.emb.addr, b.x.addr, Some(&c.w.globals["token_embd_norm.weight"]), D)?;
+                if has_img {
+                    k.copy(rec, &mbb.emb, &b.x, D);
+                } else {
+                    k.rmsnorm(rec, mbb.emb.addr, b.x.addr, Some(&c.w.globals["token_embd_norm.weight"]), D)?;
+                }
                 for v in visits(0, 18) {
                     tap_cap(rec, v.slot);
                     self.visit(&k, rec, m, &v)?;
@@ -3104,7 +3118,7 @@ impl Engine {
         let (n, nout) = (batch.rows.len(), batch.outs.len());
         let pl = self.plan_batch(batch, spec, false)?;
         let RoundPlan { multi, maxkeys, qsa, qsa_chain, qsa_union, runs1 } = pl;
-        let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys, qsa, qsa_chain, qsa_union, runs1, false)?;
+        let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys, qsa, qsa_chain, qsa_union, runs1, false, !batch.img_rows.is_empty())?;
         gpu::submit(&self.card.g, self.card.g.cq, cb, self.card.fences[0])?;
         // spin a while before blocking: decode-step latency is the point
         gpu::wait(&self.card.g, self.card.fences[0], 500_000)?;
@@ -4112,7 +4126,7 @@ impl Engine {
             cb
         };
         let verify_cb = self.segment_cb(0, w + 1, w + 1, pl.multi, true, 2, pl.maxkeys,
-            pl.qsa, pl.qsa_chain, pl.qsa_union, pl.runs1, true)?;
+            pl.qsa, pl.qsa_chain, pl.qsa_union, pl.runs1, true, false)?;
         let c = &self.card;
         let mut cbs = Vec::with_capacity(3);
         // R1: peek, never take, across the fallible submit.

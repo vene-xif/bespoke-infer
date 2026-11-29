@@ -15,7 +15,7 @@ void main() {
     uint d = gl_LocalInvocationID.x;
     float M = -1e30, L = 0.0, acc = 0.0;
     for (uint c = 0u; c < nch; ++c) {
-        F32 e = F32(p.part + ((((uint64_t(c) * 8u + g) * 24u) + (3u * r + j)) * 130u) * 4u);
+        GF32 e = GF32(p.part + ((((uint64_t(c) * 8u + g) * 24u) + (3u * r + j)) * 130u) * 4u);
         float m = e.v[0u], l = e.v[1u];
         float a = e.v[2u + d];
         float Mn = max(M, m);

@@ -165,6 +165,8 @@ pub struct Seq {
     pub qsa: Option<Rc<QsaSnap>>,
     pub last_used: Instant,
     pub busy: bool,
+    /// Monotonic sequence generation ID (prevents ABA index-reuse in async drafter snapshots).
+    pub gen: u64,
 }
 
 /// Which pool pages of a parked sequence already have a host copy that stays valid while the pool page id is
@@ -190,6 +192,7 @@ pub struct Kv {
     /// the LRU idle sequence's snapshots are dropped (one conversation's snapshots are ~5-20 MiB).
     pub dsnap_bytes: usize,
     pub dsnap_cap: usize,
+    next_gen: u64,
 }
 
 impl Kv {
@@ -213,6 +216,7 @@ impl Kv {
             ckpts_per_seq: 3,
             dsnap_bytes: 0,
             dsnap_cap: std::env::var("CHERRY_DSNAP_TOTAL_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024) << 20,
+            next_gen: 1,
         })
     }
 
@@ -246,7 +250,9 @@ impl Kv {
     }
 
     pub fn new_seq(&mut self) -> usize {
-        let s = Seq { tokens: vec![], spans: vec![], pages: vec![], res: None, dstate: None, parked: None, ckpts: vec![], dsnap_end: None, qsa: None, last_used: Instant::now(), busy: false };
+        let gen = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let s = Seq { tokens: vec![], spans: vec![], pages: vec![], res: None, dstate: None, parked: None, ckpts: vec![], dsnap_end: None, qsa: None, last_used: Instant::now(), busy: false, gen };
         if let Some(i) = self.seqs.iter().position(|x| x.is_none()) {
             self.seqs[i] = Some(s);
             i
@@ -310,6 +316,9 @@ impl Kv {
 
     pub fn has_seq(&self, i: usize) -> bool {
         self.seqs.get(i).is_some_and(Option::is_some)
+    }
+    pub fn has_seq_gen(&self, i: usize, gen: u64) -> bool {
+        self.seqs.get(i).and_then(|s| s.as_ref()).is_some_and(|s| s.gen == gen)
     }
     pub fn seq(&self, i: usize) -> &Seq {
         self.seqs[i].as_ref().unwrap()
@@ -391,10 +400,12 @@ impl Kv {
         }
         let keep = len.div_ceil(PAGE);
         let extra: Vec<u32> = s.pages.drain(keep.min(s.pages.len())..).collect();
-        // L-014: checkpoints past the new length (and their drafter snapshots) die with the positions
+        // L-014: checkpoints past the new length (and their drafter snapshots + host state slots) die with the positions
+        let mut freed_slots = vec![];
         s.ckpts.retain(|c| {
             if c.pos > len {
                 freed_dsnap += c.dsnap.as_ref().map_or(0, |d| d.bytes.len());
+                freed_slots.push(c.slot);
                 false
             } else {
                 true
@@ -404,6 +415,9 @@ impl Kv {
             freed_dsnap += s.dsnap_end.take().unwrap().1.bytes.len();
         }
         self.dsnap_bytes -= freed_dsnap;
+        for slot in freed_slots {
+            self.states.give(slot);
+        }
         for p in extra.into_iter().rev() {
             self.release(p);
         }
