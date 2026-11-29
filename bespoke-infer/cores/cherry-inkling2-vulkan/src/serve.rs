@@ -353,6 +353,18 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                     continue;
                 }
             };
+            // Re-validate context bounds after image placeholder expansion (each image adds many rows).
+            let max_ctx = (kv.npages * 256).min(bespoke_cherry_inkling2::engine::MAXPAGES * 256);
+            if job.prompt.len() >= max_ctx {
+                let err = format!(
+                    "prompt ({} tokens after image expansion) exceeds context limit {max_ctx}",
+                    job.prompt.len()
+                );
+                eprintln!("[serve] admission rejected: {err}");
+                let _ = job.out.send(Err(err));
+                continue;
+            }
+            job.max_tokens = job.max_tokens.min(max_ctx - job.prompt.len());
             match admit(&mut e.borrow_mut(), &mut kv, &o, job, imgs) {
                 Ok(a) => active.push(a),
                 Err((job, err)) => {

@@ -732,9 +732,11 @@ impl Kv {
             .map(|c| (c.pos, c.slot, c.qsa.clone()));
         match best {
             Some((p, slot, qsa)) if p > 0 => {
+                // Truncate (and allocate any COW partial page) before overwriting resident state, so an OOM
+                // cannot leave the resident GPU state rolled back while `tokens`/`pages` still reflect the old length.
+                self.truncate(e, i, p)?;
                 let h = self.states.slice(slot, 1);
                 e.copy_state(r, &h, false)?;
-                self.truncate(e, i, p)?;
                 // L-021: restore the indexer keys/tail of the checkpoint we rolled back to, not the
                 // stale stream of the longer prefix; there is no dense fallback on a host pool.
                 if let Some(s) = qsa {
@@ -795,10 +797,7 @@ impl Kv {
         if std::env::var("CHERRY_KV_DEBUG").is_ok() {
             eprintln!("kv: detach seq {i} res {r} len {}", self.seq(i).tokens.len());
         }
-        // L-021: save the indexer stream while the sequence still owns its resident slot, so the
-        // next cold attach / unpark of this conversation can re-arm without a dense host-pool pass.
         let pos = self.seq(i).tokens.len();
-        let qsa = match self.qsa_snapshot(e, i, pos) { Ok(s) => s, Err(err) => { eprintln!("qsa: snapshot failed on detach: {err:#}"); None } };
         let ck = self.seq(i).ckpts.iter().find(|c| c.pos == pos).map(|c| c.slot);
         let slot = match ck.or_else(|| {
             // L-014: checkpoints can starve the state pool under churn - free a slot by dropping one
@@ -825,6 +824,9 @@ impl Kv {
                 c.slot
             }
         };
+        // L-021: save the indexer stream only after a state slot is secured (so an early Ok(false) never
+        // leaks a QsaSnap), while the sequence still owns its resident slot.
+        let qsa = match self.qsa_snapshot(e, i, pos) { Ok(s) => s, Err(err) => { eprintln!("qsa: snapshot failed on detach: {err:#}"); None } };
         if ck != Some(slot) {
             let h = self.states.slice(slot, 1);
             e.copy_state(r, &h, true)?; // zero-copy detach: skipped when a checkpoint holds the exact end state
