@@ -1,0 +1,233 @@
+#version 460
+// Decode P2.5: projection uber-dispatch. Fuses up to 4 dense mat-vecs that read the SAME activation vector x
+// (q + rel + gate + sink at the inkling2 call site, K = 2304 for all four) into ONE dispatch. Each workgroup is
+// assigned to exactly one tensor by flattening the per-tensor row-tile ranges over gl_WorkGroupID.x:
+//
+//     [0 .. e0) -> tensor 0, [e0 .. e1) -> tensor 1, [e1 .. e2) -> tensor 2, [e2 .. e3) -> tensor 3
+//
+// where eX = sum of the workgroup counts of tensors 0..X. The tensor choice (and therefore the weight format) is
+// identical for every lane of a workgroup, so no warp anywhere diverges on the format branch. The arithmetic is
+// mmv6.comp's for the same lane layout: 8 rows per wave, 8 lanes per row, lane ib decodes 32-weight group
+// ib, ib + 8, ... of the row in ascending order, then a subgroupShuffleXor 4/2/1 tree. The per-row FMA order is
+// therefore bit-identical to four separate mmv6 dispatches (all mmv6 lane-layout variants are bit-identical).
+//
+// Formats: F32 / BF16 / Q8_0 / Q4_K / Q5_K / Q6_K (fmt 0..5; any other value takes the Q6_K arm). These are the
+// dense-projection formats and none of them uses a codebook, so there is no `tabs` traffic: the format switch is
+// uniform per workgroup and only picks a decode body (no TLDS / SGN / MoE / SiTU specialization here; they never
+// apply to the q/rel/gate/sink group).
+//
+// Bit-exactness is codegen-sensitive: the format branch is hoisted around the per-lane group loop (see main), not
+// folded into group_dot per iteration. With the branch inside the loop RADV contracts mul+add into FMA differently
+// than it does for a monomorphic mmv6 specialization and ~60 % of outputs differ by 1 ulp; with the hoisted loop
+// every format matches mmv6 bit for bit (verified on RX 6900 XT / RADV: 0 diffs over 6 552 outputs per case for
+// Q8_0/Q4_K/Q5_K/Q6_K/BF16/F32 mixes, WAVES 1 and 4, XLDS 0 and 2, UNR 0 and 1). Keep the hoist.
+//
+// Precondition (asserted by the host): mmv6_rpw(fmt, K) == 8 for every tensor, i.e. G = K/32 is a multiple of 8
+// (G = 72 at the call site), which fixes 8 rows per wave and 8 lanes per row; MAXG >= G sizes the shared x array.
+// K, G and x are shared by all four tensors; only w/y/row_bytes/M/fmt/wg_end are per tensor (push constants,
+// 148 B, under the 256 B limit).
+#include "dq.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x_id = 3) in;                 // = 64 * WAVES (constant_id 3)
+layout(constant_id = 0) const uint WAVES = 1u;
+layout(constant_id = 1) const uint XLDS = 2u;   // 0: global loads; 1: x in LDS; 2: x padded (2 f32 per 32) in LDS
+layout(constant_id = 2) const uint UNR = 0u;    // 0: rolled superblock loop, 1: compiler-unrolled
+layout(constant_id = 4) const uint MAXG = 72u;  // upper bound of G for the shared x array (host sets >= G)
+
+layout(push_constant, scalar) uniform P {
+    uint64_t x;                                    // activation row (all four projections read it)
+    uint64_t w0, y0, w1, y1, w2, y2, w3, y3;       // weight / output base per tensor
+    uint G, acc;                                   // 32-weight groups per row; 0 none, 1 add y, 2 softcap
+    float alpha;
+    uint rb0, m0, f0, e0;                          // row_bytes, rows, fmt, workgroup range end per tensor
+    uint rb1, m1, f1, e1;
+    uint rb2, m2, f2, e2;
+    uint rb3, m3, f3, e3;
+} p;
+
+shared vec4 XS[XLDS == 1u ? MAXG * 8u : 1u];
+shared vec2 XP[XLDS == 2u ? MAXG * 17u : 1u];
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16b { uint16_t v[]; };
+
+uint64_t g_x;
+vec4 xv(uint i) {
+    if (XLDS == 2u) {
+        uint b = (i >> 3) * 17u + 2u * (i & 7u);
+        return vec4(XP[b], XP[b + 1u]);
+    }
+    return XLDS != 0u ? XS[i] : V4(g_x).v[i];
+}
+vec4 cvb(uint q) { return vec4(float(q & 255u), float((q >> 8) & 255u), float((q >> 16) & 255u), float(q >> 24)); }
+vec4 cvs(uint q) { return vec4(float(bitfieldExtract(int(q), 0, 8)), float(bitfieldExtract(int(q), 8, 8)), float(bitfieldExtract(int(q), 16, 8)), float(int(q) >> 24)); }
+uint u8a(uint64_t a) { return uint(U8(a).v[0]); }
+uint u16a(uint64_t a) { return uint(U16b(a).v[0]); }
+uint u32h(uint64_t a) { return u16a(a) | (u16a(a + 2u) << 16); }
+float h16(uint64_t a) { return unpackHalf2x16(u16a(a)).x; }
+// K-quant 6-bit (scale, min) of group `is` from the 12 scale bytes in three dwords (mmv6.comp verbatim)
+uvec2 kscale(uint S0, uint S1, uint S2, uint is) {
+    uint q[3] = uint[](S0, S1, S2);
+    #define KB(i) ((q[(i) >> 2] >> (8u * ((i) & 3u))) & 255u)
+    if (is < 4u) return uvec2(KB(is) & 63u, KB(is + 4u) & 63u);
+    return uvec2((KB(is + 4u) & 15u) | ((KB(is - 4u) >> 6) << 4), (KB(is + 4u) >> 4) | ((KB(is) >> 6) << 4));
+    #undef KB
+}
+uvec2 ld8(uint64_t a) {
+    uint mis = uint(a & 3ul);
+    U32 w = U32(a - mis);
+    uint w0 = w.v[0], w1 = w.v[1], w2 = w.v[2];
+    return mis == 0u ? uvec2(w0, w1) : uvec2((w0 >> 16) | (w1 << 16), (w1 >> 16) | (w2 << 16));
+}
+uvec2 ld8e(uint64_t a) {
+    uint mis = uint(a & 3ul);
+    U32 w = U32(a - mis);
+    uint w0 = w.v[0], w1 = w.v[1];
+    if (mis == 0u) return uvec2(w0, w1);
+    uint w2 = w.v[2];
+    return uvec2((w0 >> 16) | (w1 << 16), (w1 >> 16) | (w2 << 16));
+}
+
+// dot of group g (32 weights) of the row at `row` with x; `fmt` is uniform across the workgroup
+float group_dot(uint64_t row, uint g, uint fmt) {
+    uint ib = g & 7u;
+    uint xo = g * 8u;
+    float r = 0.0;
+    if (fmt == 0u) {           // F32: 32 floats (8 vec4) per 32-weight group
+        uint64_t blk = row + uint64_t(g) * 128u;
+        for (uint i = 0u; i < 8u; ++i) r += dot(V4(blk).v[i], xv(xo + i));
+    } else if (fmt == 1u) {    // BF16: 32 bf16 (16 u32) per 32-weight group
+        uint64_t blk = row + uint64_t(g) * 64u;
+        for (uint i = 0u; i < 8u; ++i) {
+            uint w0 = U32(blk).v[2u * i], w1 = U32(blk).v[2u * i + 1u];
+            vec4 wv = uintBitsToFloat(uvec4(w0 << 16, w0 & 0xFFFF0000u, w1 << 16, w1 & 0xFFFF0000u));
+            r += dot(wv, xv(xo + i));
+        }
+    } else if (fmt == 2u) {    // Q8_0: d, qs[32] int8
+        uint64_t blk = row + uint64_t(g) * 34u;
+        float sl = 0.0;
+        for (uint i = 0u; i < 8u; ++i) sl += dot(cvs(u32h(blk + 2u + 4u * i)), xv(xo + i));
+        r = h16(blk) * sl;
+    } else if (fmt == 3u || fmt == 4u) {
+        // Q4_K: d, dmin, scales[12], qs[128]; Q5_K: d, dmin, scales[12], qh[32], qs[128] (4-byte aligned superblocks).
+        // Lane i of a superblock takes chunk j = i / 2 (64 weights) and positions l0 .. l0 + 15 (l0 = 16 (i % 2)).
+        uint j = ib >> 1, l0 = 16u * (ib & 1u);
+        uint64_t blk = row + uint64_t(g >> 3) * (fmt == 3u ? 144u : 176u);
+        U32 sw = U32(blk + 4u);
+        uint S0 = sw.v[0], S1 = sw.v[1], S2 = sw.v[2];
+        uvec2 sm0 = kscale(S0, S1, S2, 2u * j), sm1 = kscale(S0, S1, S2, 2u * j + 1u);
+        U32 qw = U32(blk + (fmt == 3u ? 16u : 48u) + 32u * j + l0);
+        U32 hw = U32(blk + 16u + l0);
+        uint xb = (g >> 3) * 64u + 16u * j + (l0 >> 2);
+        float s0 = 0.0, s1 = 0.0, x0s = 0.0, x1s = 0.0;
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            uint qv = qw.v[t];
+            uint lo = qv & 0x0F0F0F0Fu, hi = (qv >> 4) & 0x0F0F0F0Fu;
+            if (fmt == 4u) {
+                uint hv = hw.v[t];
+                lo |= ((hv >> (2u * j)) & 0x01010101u) << 4;
+                hi |= ((hv >> (2u * j + 1u)) & 0x01010101u) << 4;
+            }
+            vec4 xa = xv(xb + t), xc = xv(xb + 8u + t);
+            s0 += dot(cvb(lo), xa);
+            s1 += dot(cvb(hi), xc);
+            x0s += dot(xa, vec4(1.0));
+            x1s += dot(xc, vec4(1.0));
+        }
+        r = h16(blk) * (float(sm0.x) * s0 + float(sm1.x) * s1) - h16(blk + 2u) * (float(sm0.y) * x0s + float(sm1.y) * x1s);
+    } else if (fmt == 5u) {    // Q6_K: ql[128], qh[64], scales i8[16], d. Lane j takes half h = j / 4 and positions
+                               // l0 .. l0 + 7 (l0 = 8 (j % 4)) of each quarter q; 24 bytes, each read once
+        uint h = ib >> 2, l0 = 8u * (ib & 3u);
+        uint64_t blk = row + uint64_t(g >> 3) * 210u;
+        uint64_t a0 = blk + 64u * h + l0, a1 = a0 + 32u, ah = blk + 128u + 32u * h + l0;
+        uvec2 L0 = ld8(a0), L1 = ld8(a1), H = ld8(ah);
+        uvec2 S = ld8e(blk + 192u + 8u * h);
+        uint xb = (g >> 3) * 64u + 32u * h + (l0 >> 2);
+        float acc6 = 0.0;
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+            uvec2 L = (q & 1u) != 0u ? L1 : L0;
+            uint sh = 4u * (q >> 1);
+            uint qa = ((L.x >> sh) & 0x0F0F0F0Fu) | (((H.x >> (2u * q)) & 0x03030303u) << 4);
+            uint qb = ((L.y >> sh) & 0x0F0F0F0Fu) | (((H.y >> (2u * q)) & 0x03030303u) << 4);
+            vec4 x0 = xv(xb + 8u * q), x1 = xv(xb + 8u * q + 1u);
+            float sq = dot(cvb(qa), x0) + dot(cvb(qb), x1) - 32.0 * dot(x0 + x1, vec4(1.0));
+            uint k = (l0 >> 4) + 2u * q;
+            acc6 += float(int((k < 4u ? S.x : S.y) << (24u - 8u * (k & 3u))) >> 24) * sq;
+        }
+        r = h16(blk + 208u) * acc6;
+    }
+    return r;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t & 63u, wave = t >> 6;
+    // Flattened range select: every lane in the workgroup takes the same branch, so `fmt` (and the decode body it
+    // selects) is workgroup-uniform.
+    uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u;
+    if (wg >= p.e3) return;
+    uint base, fmt;
+    uint64_t w, y;
+    uint rb, m;
+    if (wg < p.e0) {
+        base = 0u; w = p.w0; y = p.y0; rb = p.rb0; m = p.m0; fmt = p.f0;
+    } else if (wg < p.e1) {
+        base = p.e0; w = p.w1; y = p.y1; rb = p.rb1; m = p.m1; fmt = p.f1;
+    } else if (wg < p.e2) {
+        base = p.e1; w = p.w2; y = p.y2; rb = p.rb2; m = p.m2; fmt = p.f2;
+    } else {
+        base = p.e2; w = p.w3; y = p.y3; rb = p.rb3; m = p.m3; fmt = p.f3;
+    }
+    const uint WGS = 64u * WAVES;
+    // 8 rows per wave, 8 lanes per row (mmv6_rpw == 8 for every supported format at G % 8 == 0)
+    uint row0 = ((wg - base) * WAVES + wave) * 8u;
+    g_x = p.x;
+    if (XLDS == 1u) {
+        for (uint i = t; i < p.G * 8u; i += WGS) XS[i] = V4(g_x).v[i];
+    } else if (XLDS == 2u) {
+        for (uint i = t; i < p.G * 8u; i += WGS) {
+            vec4 v = V4(g_x).v[i];
+            uint b = (i >> 3) * 17u + 2u * (i & 7u);
+            XP[b] = v.xy;
+            XP[b + 1u] = v.zw;
+        }
+    }
+    if (XLDS != 0u) barrier();
+    uint row = row0 + (lane >> 3), ib = lane & 7u;
+    float acc = 0.0;
+    if (row < m) {
+        uint64_t wr = w + uint64_t(row) * uint64_t(rb);
+        // The format branch is hoisted around the whole group loop instead of sitting inside `group_dot` per
+        // iteration: RADV's FMA-contraction formation then sees the same monomorphic loop body it sees in an mmv6
+        // specialization, which is what keeps the result bit-identical (a branch inside the loop makes ~60 % of the
+        // outputs differ by 1 ulp even though the source arithmetic is the same). `fmt` is workgroup-uniform, so
+        // exactly one arm runs per workgroup and no lane diverges.
+        if (fmt == 0u) {
+            if (UNR != 0u) { for (uint g = ib; g < p.G; g += 8u) acc += group_dot(wr, g, 0u); }
+            else { [[dont_unroll]] for (uint g = ib; g < p.G; g += 8u) acc += group_dot(wr, g, 0u); }
+        } else if (fmt == 1u) {
+            if (UNR != 0u) { for (uint g = ib; g < p.G; g += 8u) acc += group_dot(wr, g, 1u); }
+            else { [[dont_unroll]] for (uint g = ib; g < p.G; g += 8u) acc += group_dot(wr, g, 1u); }
+        } else if (fmt == 2u) {
+            if (UNR != 0u) { for (uint g = ib; g < p.G; g += 8u) acc += group_dot(wr, g, 2u); }
+            else { [[dont_unroll]] for (uint g = ib; g < p.G; g += 8u) acc += group_dot(wr, g, 2u); }
+        } else if (fmt == 3u) {
+            if (UNR != 0u) { for (uint g = ib; g < p.G; g += 8u) acc += group_dot(wr, g, 3u); }
+            else { [[dont_unroll]] for (uint g = ib; g < p.G; g += 8u) acc += group_dot(wr, g, 3u); }
+        } else if (fmt == 4u) {
+            if (UNR != 0u) { for (uint g = ib; g < p.G; g += 8u) acc += group_dot(wr, g, 4u); }
+            else { [[dont_unroll]] for (uint g = ib; g < p.G; g += 8u) acc += group_dot(wr, g, 4u); }
+        } else {
+            if (UNR != 0u) { for (uint g = ib; g < p.G; g += 8u) acc += group_dot(wr, g, 5u); }
+            else { [[dont_unroll]] for (uint g = ib; g < p.G; g += 8u) acc += group_dot(wr, g, 5u); }
+        }
+    }
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+    if (ib == 0u && row < m) {
+        uint64_t ya = y + uint64_t(row) * 4u;
+        float o = p.acc == 2u ? p.alpha * tanh_s(acc / p.alpha) : p.alpha * acc;
+        if (p.acc == 1u) o += F32(ya).v[0];
+        F32(ya).v[0] = o;
+    }
+}
