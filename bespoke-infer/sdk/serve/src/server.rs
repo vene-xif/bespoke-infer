@@ -917,6 +917,11 @@ pub(crate) fn stop_strings(req: &Value) -> Vec<String> {
     }
 }
 
+/// Byte offset of the first stop string in generated text, or None.
+fn earliest_stop(text: &str, stops: &[String]) -> Option<usize> {
+    stops.iter().filter_map(|s| text.find(s.as_str())).min()
+}
+
 pub(crate) fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -972,6 +977,17 @@ impl Detok {
         let text = tok.decode(&self.ids).unwrap_or_default();
         // Hold back an incomplete UTF-8 sequence (decoded as U+FFFD at the end).
         if text.ends_with('\u{FFFD}') || text.len() < self.emitted {
+            return String::new();
+        }
+        let new = text[self.emitted..].to_owned();
+        self.emitted = text.len();
+        new
+    }
+
+    /// Emit the held-back tail at stream/response end, including a trailing partial UTF-8 sequence (U+FFFD).
+    fn flush(&mut self, tok: &Tokenizer) -> String {
+        let text = tok.decode(&self.ids).unwrap_or_default();
+        if text.len() <= self.emitted {
             return String::new();
         }
         let new = text[self.emitted..].to_owned();
@@ -1166,6 +1182,12 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
                 }
             }
             if !stopped {
+                let tail = detok.flush(&st2.tok);
+                if !tail.is_empty() {
+                    emit(parser.feed(&tail), &mut n_tool, &mut content_so_far, &mut emitted_len, &mut stopped);
+                }
+            }
+            if !stopped {
                 emit(parser.finish(), &mut n_tool, &mut content_so_far, &mut emitted_len, &mut stopped);
                 if !stopped && emitted_len < content_so_far.len() {
                     let _ = etx.send(Ok(chunk(json!({"content": &content_so_far[emitted_len..]}), None)));
@@ -1188,34 +1210,60 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
         return Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(erx)).keep_alive(KeepAlive::default()).into_response();
     }
 
-    // Non-streaming.
+    // Non-streaming. Feed the parser incrementally so stop strings match assistant content (not reasoning),
+    // cancel the worker immediately on a hit, and never parse post-stop tool calls.
     let mut ids = vec![];
+    let mut detok = Detok { ids: vec![], emitted: 0 };
+    let mut parser = Parser::new(in_reasoning, tools_owned.as_ref());
+    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), vec![]);
+    let mut stopped_by_str = false;
+    let apply = |evs: Vec<Event>, reasoning: &mut String, content: &mut String, calls: &mut Vec<Value>, stopped: &mut bool| {
+        for ev in evs {
+            if *stopped {
+                break;
+            }
+            match ev {
+                Event::Reasoning(r) => reasoning.push_str(&r),
+                Event::Content(c) => {
+                    content.push_str(&c);
+                    if let Some(cut) = earliest_stop(content, &stops) {
+                        content.truncate(cut);
+                        *stopped = true;
+                        break;
+                    }
+                }
+                Event::ToolCall { name, arguments } => {
+                    let n = calls.len();
+                    calls.push(openai_tool_call(n, &format!("call_{:x}", rand_id()), &name, &arguments));
+                }
+            }
+        }
+    };
     while let Some(msg) = rx.recv().await {
         match msg {
-            Ok(t) => ids.push(t),
+            Ok(t) => {
+                ids.push(t);
+                let chunk = detok.push(&st.tok, t);
+                if !chunk.is_empty() {
+                    apply(parser.feed(&chunk), &mut reasoning, &mut content, &mut calls, &mut stopped_by_str);
+                    if stopped_by_str {
+                        break; // drop rx: the worker ends at its next send
+                    }
+                }
+            }
             Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
         }
     }
-    let text = st.tok.decode(&ids).unwrap_or_default();
-    let mut parser = Parser::new(in_reasoning, tools_owned.as_ref());
-    let mut evs = parser.feed(&text);
-    evs.extend(parser.finish());
-    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), vec![]);
-    for ev in evs {
-        match ev {
-            Event::Reasoning(r) => reasoning.push_str(&r),
-            Event::Content(c) => content.push_str(&c),
-            Event::ToolCall { name, arguments } => {
-                let n = calls.len();
-                calls.push(openai_tool_call(n, &format!("call_{:x}", rand_id()), &name, &arguments));
-            }
+    if !stopped_by_str {
+        let tail = detok.flush(&st.tok);
+        if !tail.is_empty() {
+            apply(parser.feed(&tail), &mut reasoning, &mut content, &mut calls, &mut stopped_by_str);
         }
     }
-    let mut finish = if ids.len() >= max_tokens { "length" } else { "stop" };
-    if let Some(cut) = stops.iter().filter_map(|s| content.find(s.as_str())).min() {
-        content.truncate(cut);
-        finish = "stop";
+    if !stopped_by_str {
+        apply(parser.finish(), &mut reasoning, &mut content, &mut calls, &mut stopped_by_str);
     }
+    let mut finish = if stopped_by_str { "stop" } else if ids.len() >= max_tokens { "length" } else { "stop" };
     let content = content.trim().to_owned();
     let mut msg = json!({"role": "assistant", "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { Value::String(content) }});
     if !reasoning.is_empty() {
@@ -1279,15 +1327,23 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
         Err(r) => return r,
     };
     let mut ids = vec![];
+    let mut detok = Detok { ids: vec![], emitted: 0 };
+    let mut text = String::new();
     while let Some(msg) = rx.recv().await {
         match msg {
-            Ok(t) => ids.push(t),
+            Ok(t) => {
+                ids.push(t);
+                text.push_str(&detok.push(&st.tok, t));
+                if !stops.is_empty() && earliest_stop(&text, &stops).is_some() {
+                    break; // drop rx: the worker ends at its next send
+                }
+            }
             Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
         }
     }
-    let mut text = st.tok.decode(&ids).unwrap_or_default();
+    text.push_str(&detok.flush(&st.tok));
     let mut finish = if ids.len() >= max_tokens { "length" } else { "stop" };
-    if let Some(cut) = stops.iter().filter_map(|s| text.find(s.as_str())).min() {
+    if let Some(cut) = earliest_stop(&text, &stops) {
         text.truncate(cut);
         finish = "stop";
     }
@@ -1302,7 +1358,9 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<Value>) ->
             offs.push(cur);
             cur = st.tok.decode(&ids[..=i]).unwrap_or_default().len();
         }
-        offs.push(cur);
+        if p.len() > ids.len() {
+            offs.push(cur); // the final entry is the EOS recorded when generation ended on a stop token
+        }
         let top_maps: Vec<Value> = p
             .iter()
             .map(|tp| {
@@ -1393,6 +1451,149 @@ mod tests {
         let job = Job { prompt: vec![1, 2, 3, 4, 5, 6, 50], params: greedy, max_tokens: 2, stop_ids: vec![], turn_start: None, prev_turn_start: None, out: tx, stats: Default::default(), constraint: Default::default(), n_probs: 0, probs: Default::default(), progress: None, images: vec![] };
         let s = run_job(&mut b, &job).unwrap();
         assert_eq!(s.reused_tokens, 6);
+    }
+    use axum::extract::State;
+    use axum::Json;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Byte-level BPE with no merges: token id == byte value, so tests can hand-pick byte sequences.
+    fn toy_tokenizer() -> crate::text::Tokenizer {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let byte_char = |b: u8| {
+            let printable = |x: u8| (33..=126).contains(&x) || (161..=172).contains(&x) || x >= 174;
+            if printable(b) { b as char } else { char::from_u32(256 + (0..b).filter(|&x| !printable(x)).count() as u32).unwrap() }
+        };
+        let mut vocab = serde_json::Map::new();
+        for b in 0..=255u8 {
+            vocab.insert(byte_char(b).to_string(), json!(b));
+        }
+        vocab.insert("<unk>".into(), json!(256));
+        let spec = json!({
+            "version": "1.0",
+            "model": {"type": "BPE", "vocab": vocab, "merges": [], "unk_token": "<unk>"},
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}
+        });
+        let dir = std::env::temp_dir().join(format!("bespoke-sdk-serve-tok-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tokenizer.json");
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let t = crate::text::Tokenizer::open(&dir).unwrap();
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_dir(dir);
+        t
+    }
+
+    /// State with a worker that emits `tokens` (ids are bytes), records their probs, and reports whether the client
+    /// dropped the receiver before it had sent everything.
+    fn served(bytes: Vec<u8>, eos_extra: bool) -> (Arc<AppState>, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let tokens: Vec<u32> = bytes.into_iter().map(u32::from).collect();
+        let (jtx, jrx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let st = Arc::new(AppState {
+            vision: false,
+            model_name: "test".into(),
+            tpl: crate::text::ChatTemplate::from_source("{{ messages[-1].content }}".into()).unwrap(),
+            tok: toy_tokenizer(),
+            jobs: Mutex::new(jtx),
+            eos_ids: vec![],
+            defaults: SamplerParams::default(),
+            default_max_tokens: 16,
+            default_thinking: false,
+            n_ctx: 1024,
+            grammar: None,
+            health: Arc::new(Mutex::new(crate::contract::Health::Ready)),
+            caps: json!({}),
+        });
+        let c = cancelled.clone();
+        let h = std::thread::spawn(move || {
+            let Ok(job) = jrx.recv() else { return };
+            if job.n_probs > 0 {
+                let mut p = job.probs.lock().unwrap();
+                for &t in &tokens {
+                    p.push(TokenProbs { chosen: t, logprob: -0.5, top: vec![(t, -0.5)] });
+                }
+                if eos_extra {
+                    p.push(TokenProbs { chosen: 999, logprob: -0.1, top: vec![(999, -0.1)] });
+                }
+            }
+            for &t in &tokens {
+                if job.out.send(Ok(t)).is_err() {
+                    break;
+                }
+            }
+            *job.stats.lock().unwrap() = Some(JobStats { prompt_tokens: 1, generated: tokens.len(), ..Default::default() });
+            let t0 = Instant::now();
+            while !job.out.is_closed() && t0.elapsed() < Duration::from_millis(500) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            c.store(job.out.is_closed(), Ordering::SeqCst);
+        });
+        (st, cancelled, h)
+    }
+
+    async fn body(r: Response) -> Value {
+        serde_json::from_slice(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn detok_flush_emits_held_back_utf8() {
+        let tok = toy_tokenizer();
+        let mut d = Detok { ids: vec![], emitted: 0 };
+        assert_eq!(d.push(&tok, 0xE2), "");
+        assert_eq!(d.push(&tok, 0x82), "");
+        assert_eq!(d.flush(&tok), "\u{FFFD}");
+        assert_eq!(d.flush(&tok), "");
+        let mut d = Detok { ids: vec![], emitted: 0 };
+        assert_eq!(d.push(&tok, 0xE2), "");
+        assert_eq!(d.push(&tok, 0x82), "");
+        assert_eq!(d.push(&tok, 0xAC), "€");
+        assert_eq!(d.flush(&tok), "");
+    }
+
+    #[tokio::test]
+    async fn chat_stops_before_post_stop_tool_call() {
+        let _d = crate::DialectGuard::set(crate::parse::Dialect::Qwen);
+        let (st, cancelled, h) = served(b"aSTOP<tool_call><function=f>x</function></tool_call>".to_vec(), false);
+        let v = body(chat(State(st), Json(json!({"messages": [{"role": "user", "content": "a"}], "stop": ["STOP"]}))).await).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        assert_eq!(v["choices"][0]["message"]["content"], "a");
+        assert!(v["choices"][0]["message"].get("tool_calls").is_none());
+        assert_eq!(v["usage"]["completion_tokens"], 5); // "aSTOP": no post-stop tokens counted
+        h.join().unwrap();
+        assert!(cancelled.load(Ordering::SeqCst), "worker kept generating after the stop matched");
+    }
+
+    #[tokio::test]
+    async fn completion_logprobs_offsets_follow_recorded_entries() {
+        let _d = crate::DialectGuard::set(crate::parse::Dialect::Qwen);
+        let (st, _, h) = served(b"abcd".to_vec(), false);
+        let v = body(completions(State(st), Json(json!({"prompt": "a", "max_tokens": 4, "logprobs": 1}))).await).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "length");
+        assert_eq!(v["choices"][0]["logprobs"]["tokens"].as_array().unwrap().len(), 4);
+        assert_eq!(v["choices"][0]["logprobs"]["text_offset"].as_array().unwrap().len(), 4);
+        h.join().unwrap();
+        let (st, _, h) = served(b"abc".to_vec(), true);
+        let v = body(completions(State(st), Json(json!({"prompt": "a", "max_tokens": 10, "logprobs": 1}))).await).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        assert_eq!(v["choices"][0]["logprobs"]["tokens"].as_array().unwrap().len(), 4); // 3 + EOS
+        assert_eq!(v["choices"][0]["logprobs"]["text_offset"].as_array().unwrap().len(), 4);
+        h.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_emits_held_back_suffix_before_finish() {
+        let _d = crate::DialectGuard::set(crate::parse::Dialect::Qwen);
+        let (st, _, h) = served(vec![0xE2, 0x82], false); // incomplete UTF-8: held back by Detok::push
+        let r = chat(State(st), Json(json!({"messages": [{"role": "user", "content": "a"}], "stream": true}))).await;
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let s = String::from_utf8_lossy(&bytes).to_string();
+        let tail = s.find("\"content\":\"\u{FFFD}\"").unwrap_or_else(|| panic!("no flushed tail: {s}"));
+        let fin = s.find("\"finish_reason\":\"stop\"").unwrap();
+        assert!(tail < fin, "{s}");
+        h.join().unwrap();
     }
 }
 

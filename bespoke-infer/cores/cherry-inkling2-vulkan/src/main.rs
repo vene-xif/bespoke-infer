@@ -685,7 +685,7 @@ fn main() -> Result<()> {
                     kv.hpages.allocated() >> 20
                 );
                 ready();
-                serve::worker(e, kv, jrx, serve::Opts { nres: slots, prefill_with_decode: 256, max_seqs: 64, spec_w, mmproj })
+                serve::worker(e, kv, jrx, serve::Opts { nres: slots, prefill_with_decode: 256, max_seqs: 64, spec_w, mmproj, n_ctx: ctx })
             })?;
         }
         Cmd::BenchMmv { device } => {
@@ -1242,7 +1242,7 @@ fn spec_mt(model: &std::path::Path, device: &str, pool_pages: Option<usize>, tok
         let (jtx, jrx) = channel::<bespoke_serve::server::Job>();
         let toks2 = toks.clone();
         let drv = std::thread::spawn(move || spec_mt_scenario(&jtx, &toks2, steps));
-        serve::worker(e.clone(), kv, jrx, serve::Opts { nres: 2, prefill_with_decode: 256, max_seqs, spec_w: w, mmproj: None })?;
+        serve::worker(e.clone(), kv, jrx, serve::Opts { nres: 2, prefill_with_decode: 256, max_seqs, spec_w: w, mmproj: None, n_ctx: usize::MAX })?;
         drv.join().map_err(|_| anyhow::anyhow!("scenario thread panicked"))?
     };
 

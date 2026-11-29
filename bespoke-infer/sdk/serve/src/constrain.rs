@@ -291,6 +291,7 @@ fn tool_rules_hy4(i: usize, tool: &Value, h: &Hy4Toks, rules: &mut Vec<String>) 
                 body.push(if required.contains(&p.as_str()) { rule } else { format!("{rule}?") });
             }
         }
+        Some(p) if p.is_empty() && params.and_then(|x| x.get("additionalProperties")).and_then(|v| v.as_bool()) == Some(false) => {}
         _ => {
             rules.push(format!("pa_{i}: {ks} /[A-Za-z0-9_.\\-]+/ {ke} {vs} va_{i} {ve}"));
             rules.push(format!("va_{i}: /(.|\\n)*/"));
@@ -341,6 +342,7 @@ fn tool_rules(i: usize, tool: &Value, toks: &SpecialToks, rules: &mut Vec<String
                 body.push(if required.contains(&p.as_str()) { rule } else { format!("{rule}?") });
             }
         }
+        Some(p) if p.is_empty() && params.and_then(|x| x.get("additionalProperties")).and_then(|v| v.as_bool()) == Some(false) => {}
         _ => {
             // No schema: any parameters, raw values.
             rules.push(format!("pa_{i}: \"<parameter=\" /[A-Za-z0-9_.\\-]+/ \">\\n\" va_{i}"));
@@ -516,6 +518,28 @@ mod tests {
         let none = json!("none");
         sp.tool_choice = Some(&none);
         assert!(grammar(&sp).unwrap().is_none());
+    }
+
+    #[test]
+    fn closed_zero_parameter_tools_have_no_wildcard() {
+        let closed = json!({"type": "object", "properties": {}, "additionalProperties": false});
+        let tool = json!({"type": "function", "function": {"name": "noop", "parameters": closed}});
+        for hy4 in [false, true] {
+            let mut rules = vec![];
+            let call = if hy4 {
+                tool_rules_hy4(0, &tool, &Hy4Toks::default(), &mut rules)
+            } else {
+                tool_rules(0, &tool, &SpecialToks::default(), &mut rules)
+            }
+            .unwrap();
+            assert_eq!(call, "call_0");
+            assert!(!rules.iter().any(|r| r.contains("pa_0") || r.contains("va_0")), "hy4 {hy4}: {rules:?}");
+        }
+        // An open empty schema still permits arbitrary parameters (the previous behaviour).
+        let open = json!({"type": "object", "properties": {}});
+        let mut rules = vec![];
+        tool_rules(0, &json!({"function": {"name": "any", "parameters": open}}), &SpecialToks::default(), &mut rules).unwrap();
+        assert!(rules.iter().any(|r| r.contains("pa_0")));
     }
 
     // Inkling: `parse::feed_inkling` discards output outside the content-marker envelope, so every grammar

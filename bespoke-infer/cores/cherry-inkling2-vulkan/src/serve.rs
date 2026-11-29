@@ -97,6 +97,8 @@ pub struct Opts {
     pub spec_w: usize,
     /// L-010: mmproj file (identity for the embedding cache key); None = text-only server
     pub mmproj: Option<std::path::PathBuf>,
+    /// Configured client-facing context limit (`--ctx`), advertised to clients by the SDK.
+    pub n_ctx: usize,
 }
 
 /// L-010: the chat template emits one `<|unused_200054|>` per `content_image` part; the worker expands it into
@@ -354,7 +356,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                 }
             };
             // Re-validate context bounds after image placeholder expansion (each image adds many rows).
-            let max_ctx = (kv.npages * 256).min(bespoke_cherry_inkling2::engine::MAXPAGES * 256);
+            let max_ctx = (kv.npages * 256).min(bespoke_cherry_inkling2::engine::MAXPAGES * 256).min(o.n_ctx);
             if job.prompt.len() >= max_ctx {
                 let err = format!(
                     "prompt ({} tokens after image expansion) exceeds context limit {max_ctx}",
@@ -795,6 +797,10 @@ fn cands_ok(a: &Active) -> bool {
 /// Some(token) to continue, None when the job is finished.
 fn sample_next_cands(a: &mut Active, cands: &[(u32, f32)]) -> Result<Option<u32>> {
     let job = &a.job;
+    // n_predict=0: prefill still happens, but no token may be emitted.
+    if job.max_tokens == 0 {
+        return Ok(None);
+    }
     let pos = (job.prompt.len() + a.generated.len()) as u64;
     if dbg_top2() {
         let g = if cands.len() > 1 { cands[0].1 - cands[1].1 } else { f32::NAN };
@@ -819,6 +825,10 @@ fn sample_next_cands(a: &mut Active, cands: &[(u32, f32)]) -> Result<Option<u32>
 /// Sample the next token of `a` from `logits`; Some(token) to continue, None when the job is finished.
 fn sample_next(a: &mut Active, logits: &mut [f32]) -> Result<Option<u32>> {
     let job = &a.job;
+    // n_predict=0: prefill still happens, but no token may be emitted.
+    if job.max_tokens == 0 {
+        return Ok(None);
+    }
     let mut cons = job.constraint.lock().unwrap();
     if let Some(c) = cons.as_mut() {
         c.mask(logits)?;

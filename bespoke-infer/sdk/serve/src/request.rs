@@ -112,7 +112,14 @@ pub fn thinking_kwargs(req: &Value, default_thinking: bool) -> Map<String, Value
         .and_then(|v| v.as_str())
         .or_else(|| req.get("reasoning_effort").and_then(|v| v.as_str()))
         .or_else(|| req.get("reasoning").and_then(|r| r.get("effort")).and_then(|v| v.as_str()))
-        .map(str::to_owned);
+        .map(|s| s.trim().to_ascii_lowercase());
+    // Inkling's template also takes a numeric effort (a token budget): keep the JSON number when thinking is on.
+    let effort_number = kw
+        .get("reasoning_effort")
+        .or_else(|| req.get("reasoning_effort"))
+        .or_else(|| req.get("reasoning").and_then(|r| r.get("effort")))
+        .filter(|v| v.is_number())
+        .cloned();
     let effort = effort_word.as_deref().and_then(template_effort);
     let enabled = kw
         .get("enable_thinking")
@@ -139,9 +146,14 @@ pub fn thinking_kwargs(req: &Value, default_thinking: bool) -> Map<String, Value
             Some(w) if ok.contains(&w) => {
                 kw.insert("reasoning_effort".into(), Value::String(w.into()));
             }
-            _ => {
-                kw.remove("reasoning_effort");
-            }
+            _ => match effort_number {
+                Some(v) => {
+                    kw.insert("reasoning_effort".into(), v);
+                }
+                None => {
+                    kw.remove("reasoning_effort");
+                }
+            },
         }
         return kw;
     }
@@ -211,7 +223,24 @@ mod tests {
     }
 
     #[test]
+    fn thinking_kwargs_inkling_normalizes_and_keeps_numeric_effort() {
+        let _d = crate::DialectGuard::set(crate::parse::Dialect::Inkling);
+        let k = thinking_kwargs(&json!({"reasoning_effort": "  HIGH  "}), true);
+        assert_eq!(k["enable_thinking"], true);
+        assert_eq!(k["reasoning_effort"], "high");
+        let k = thinking_kwargs(&json!({"chat_template_kwargs": {"reasoning_effort": 128}}), true);
+        assert_eq!(k["enable_thinking"], true);
+        assert_eq!(k["reasoning_effort"], 128);
+        let k = thinking_kwargs(&json!({"reasoning": {"effort": 0.5}}), true);
+        assert_eq!(k["reasoning_effort"], 0.5);
+        let k = thinking_kwargs(&json!({"reasoning_effort": 7}), false);
+        assert_eq!(k["enable_thinking"], false);
+        assert_eq!(k["reasoning_effort"], "none");
+    }
+
+    #[test]
     fn thinking_dialects() {
+        let _d = crate::DialectGuard::set(crate::parse::Dialect::Qwen);
         // Strata's agent: chat_template_kwargs with "high" (the template only knows xhigh/medium/low).
         let k = thinking_kwargs(&json!({"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "high"}}), true);
         assert_eq!(k["enable_thinking"], true);
