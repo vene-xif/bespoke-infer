@@ -14,10 +14,9 @@
 // 12..18: KVarN 2..8 bit — pool only (a KVarN slot's batch cells are f16, fmt 7: the verify batch's in-flight
 //        tokens must match their exact f16 tail-ring cells; ring cells stay at the SWA formats): the pool plane of a 256-token
 //        page holds 8 kv heads x 2 tiles of 128 tokens; a tile is `codes` (128 rows of 128 N-bit unsigned codes,
-//        N*16 B per row) followed by 1024 B of axes: K[t][c] = Ck[t] * (Ak[c] * q + Bk[c]) from per-channel pairs
-//        [c*8]: Ak f32 | Bk f16 in the low half of the next dword (L-018: one uvec4 read serves four channels),
-//        Ck f16[128] at +768; V[t][c] = Cv[c] * (Av[t] * q + Bv[t]) from Cv f32[128], Av f16[128] (512),
-//        Bv f16[128] (768). Sealed by kvarn_seal from the f16 tail ring.
+//        N*16 B per row) followed by 1024 B of axes: K[t][c] = Ck[t] * (Ak[c] * q + Bk[c]) from split arrays
+//        Ak f32[128] at +0, Bk f16[128] at +512, Ck f16[128] at +768; V[t][c] = Cv[c] * (Av[t] * q + Bv[t]) from
+//        Cv f32[128] at +0, Av f16[128] at +512, Bv f16[128] at +768. Sealed by kvarn_seal from the f16 tail ring.
 // Scales: one f16 per 32 dims per plane row (8 B, 16 B for q4_1, 0 B for bf16 / f16). Pages hold all 8 full-attention
 // slots of the GPU with a per-slot (K, V) format: page = sum of slot pairs at 16 B-aligned `slot_off[s]`
 // (cache_loc takes the pushed page_bytes / slot_off); rings hold the 40 sliding-window slots of a sequence (cap
@@ -245,7 +244,8 @@ uvec4 kvn_codes8(uint f, uint64_t tile, uint row, uint l, out uint xw) {
     uint64_t rb = uint64_t(N) * 16u;
     uint d0 = min((N * 8u * l) >> 5, N * 4u - 4u);
     xw = d0 * 32u;
-    return U4(tile + uint64_t(row) * rb + uint64_t(d0) * 4ul).v[0];
+    uint64_t base = tile + uint64_t(row) * rb + uint64_t(d0) * 4ul;
+    return uvec4(U32(base).v[0], U32(base + 4ul).v[0], U32(base + 8ul).v[0], U32(base + 12ul).v[0]);
 }
 // the 8 raw N-bit codes from the window returned by kvn_codes8 (L-020a2: split out of kvn_unpack8 so the
 // hoisted attn3 loop can dot the raw codes against the per-tile hoisted axes)

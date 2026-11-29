@@ -942,8 +942,8 @@ fn quant_cell(x: &[f32], f: u32) -> Vec<u8> {
     for blk in 0..4usize {
         let s = &x[blk * 32..blk * 32 + 32];
         let (amin, d) = if f == 5 {
-            let mx = s.iter().fold(0.0f32, |a, &v| a.max(v));
-            let mn = s.iter().fold(f32::MAX, |a, &v| a.min(v));
+            let mx = s.iter().copied().fold(s[0], f32::max);
+            let mn = s.iter().copied().fold(s[0], f32::min);
             (mn, (mx - mn) / 15.0)
         } else {
             let mut amax = 0.0f32;

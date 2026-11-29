@@ -33,8 +33,8 @@ void main() {
     }
     float amax = 0.0, amin = 0.0, maxv = 0.0;
     if (fmt == 5u) {
-        amin = src.v[0];
-        for (uint i = 0u; i < 32u; ++i) { amax = max(amax, src.v[i]); amin = min(amin, src.v[i]); }
+        amax = src.v[0]; amin = src.v[0];
+        for (uint i = 1u; i < 32u; ++i) { amax = max(amax, src.v[i]); amin = min(amin, src.v[i]); }
     } else {
         for (uint i = 0u; i < 32u; ++i) {
             float a = abs(src.v[i]);
