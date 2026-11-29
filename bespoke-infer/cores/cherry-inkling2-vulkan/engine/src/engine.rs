@@ -4383,12 +4383,14 @@ impl Engine {
     /// L-025 F-B: wait for an issued snapshot and copy it out of the staging slice.
     pub fn drafter_snap_finish(&self, p: PendingSnap) -> Result<DraftSnap> {
         let g = &self.card.g;
-        let bytes = gpu::wait(g, p.fence, 0).map(|_| p.stage.read::<u8>(0, p.total));
+        // Only destroy fence / free CB after wait proves completion; on timeout/error never UAF an executing DMA.
+        gpu::wait(g, p.fence, 0)?;
+        let bytes = p.stage.read::<u8>(0, p.total);
         unsafe {
             g.device.destroy_fence(p.fence, None);
             g.device.free_command_buffers(g.pool, &[p.rec.cb]);
         }
-        Ok(DraftSnap { pos: p.pos, bytes: std::rc::Rc::new(bytes?) })
+        Ok(DraftSnap { pos: p.pos, bytes: std::rc::Rc::new(bytes) })
     }
 
     /// L-014: snapshot the drafter's KV (linear prefix `0..pos` + full SWA rings) to host memory: one batched

@@ -1049,7 +1049,13 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::res
         let r = (|| -> Result<usize> {
             // a parked fork source: checkpoints are host-side, but the pages to share are not -> unpark it
             // into a free slot first (L-011: admit may fork from parked sequences)
-            if kv.seq(src).parked.is_some() {
+            if let Some(pk) = kv.seq(src).parked.as_ref() {
+                let need = pk.pages.iter().filter(|p| matches!(p, bespoke_cherry_inkling2::kv::PPage::Host(_))).count();
+                while kv.free_pages.len() < need {
+                    if evict_one(e, kv, Want::Pages, &[src]).is_none() {
+                        break;
+                    }
+                }
                 if kv.free_res().is_none() {
                     evict_one(e, kv, Want::Slot, &[src]);
                 }

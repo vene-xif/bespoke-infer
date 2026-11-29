@@ -808,16 +808,20 @@ impl Kv {
             // still zero-copy, and `fork` at this length reads the state straight through `dstate`.
             // L-014: a drafter snapshot riding that checkpoint moves to `dsnap_end` (the end-of-turn resume
             // point) - the detached sequence stays resumable for speculation.
-            let moved = self.seq_mut(i).ckpts.iter().position(|c| c.slot == slot && c.pos == pos).and_then(|ix| self.seq_mut(i).ckpts.remove(ix).dsnap);
+            let moved = self.seq_mut(i).ckpts.iter().position(|c| c.slot == slot && c.pos == pos).map(|ix| self.seq_mut(i).ckpts.remove(ix));
             self.seq_mut(i).ckpts.retain(|c| c.slot != slot);
-            if let Some(d) = moved {
-                if let Some((_, old)) = self.seq_mut(i).dsnap_end.replace((pos, d)) {
-                    self.dsnap_bytes -= old.bytes.len();
+            if let Some(c) = moved {
+                if let Some(d) = c.dsnap {
+                    if let Some((_, old)) = self.seq_mut(i).dsnap_end.replace((pos, d)) {
+                        self.dsnap_bytes -= old.bytes.len();
+                    }
                 }
+                self.recycle_qsa(c.qsa);
             }
         }
         self.seq_mut(i).dstate = Some(slot);
-        self.seq_mut(i).qsa = qsa;
+        let old_qsa = std::mem::replace(&mut self.seq_mut(i).qsa, qsa);
+        self.recycle_qsa(old_qsa);
         self.seq_mut(i).res = None;
         self.res_owner[r] = None;
         Ok(true)
@@ -931,9 +935,6 @@ impl Kv {
                 return Ok(true);
             }
         };
-        // L-021: save the stream before the slot is handed out (park may be called directly on a
-        // resident sequence, with no preceding detach).
-        let qsa = match self.qsa_snapshot(e, i, self.seq(i).tokens.len()) { Ok(s) => s, Err(err) => { eprintln!("qsa: snapshot failed on park: {err:#}"); None } };
         if self.hpages.free() < self.page_host_need(i) {
             return Ok(false);
         }
@@ -942,6 +943,8 @@ impl Kv {
         if self.states.free() == 0 && !self.prune_ckpt_for_state() {
             return Ok(false);
         }
+        // L-021: save the stream after preconditions pass and before the slot is handed out.
+        let qsa = match self.qsa_snapshot(e, i, self.seq(i).tokens.len()) { Ok(s) => s, Err(err) => { eprintln!("qsa: snapshot failed on park: {err:#}"); None } };
         let st = self.states.take().unwrap();
         let pages: Vec<u32> = std::mem::take(&mut self.seq_mut(i).pages);
         let mut out: Vec<PPage> = vec![];
@@ -956,7 +959,8 @@ impl Kv {
             self.release(p);
         }
         self.seq_mut(i).parked = Some(Parked { pages: out, state: st });
-        self.seq_mut(i).qsa = qsa;
+        let old_qsa = std::mem::replace(&mut self.seq_mut(i).qsa, qsa);
+        self.recycle_qsa(old_qsa);
         self.seq_mut(i).res = None;
         self.res_owner[r] = None;
         Ok(true)
@@ -966,9 +970,17 @@ impl Kv {
     /// single batched submission (L-011 C2), pinned shared pages are re-attached with zero PCIe traffic, and the
     /// state lands in the same submission.
     pub fn unpark(&mut self, e: &Engine, i: usize, r: usize) -> Result<()> {
-        let parked = self.seq_mut(i).parked.take().expect("unpark of a sequence that is not parked");
-        let npriv = parked.pages.iter().filter(|p| matches!(p, PPage::Host(_))).count();
+        let npriv = self
+            .seq(i)
+            .parked
+            .as_ref()
+            .expect("unpark of a sequence that is not parked")
+            .pages
+            .iter()
+            .filter(|p| matches!(p, PPage::Host(_)))
+            .count();
         ensure!(self.free_pages.len() >= npriv, "KV pool exhausted while restoring a parked sequence");
+        let parked = self.seq_mut(i).parked.take().unwrap();
         let mut pages: Vec<u32> = vec![];
         let mut regions: Vec<(u32, Slice)> = vec![];
         let mut hosts: Vec<usize> = vec![];

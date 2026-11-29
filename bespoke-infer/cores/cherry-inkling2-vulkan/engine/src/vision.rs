@@ -711,15 +711,15 @@ impl Vision {
         // just started) instead of block il's (submitted last round, long landed while compute ran) - the
         // whole 39 ms weight stream serialized against compute. Parity fences give the copy a full block of
         // compute time to overlap; the measured host wait drops to ~0.
-        let mut rt = Rec::new(g, true)?;
+        let mut rt2 = [Rec::new(g, true)?, Rec::new(g, true)?];
         let ft2 = [g.fence()?, g.fence()?]; // completion of the last copy INTO each slot
         let mut fqs: Vec<vk::Fence> = Vec::with_capacity(n_blk);
-        let mut cbs = vec![rt.cb];
+        let mut cbs = vec![rt2[0].cb, rt2[1].cb];
         if self.stream {
-            rt.begin(g, false)?;
-            copy_blk(g, mm, sc, &mut rt, 0, 0)?;
-            rt.end(g)?;
-            gpu::submit(g, g.tq, rt.cb, ft2[0])?;
+            rt2[0].begin(g, false)?;
+            copy_blk(g, mm, sc, &mut rt2[0], 0, 0)?;
+            rt2[0].end(g)?;
+            gpu::submit(g, g.tq, rt2[0].cb, ft2[0])?;
             gpu::wait(g, ft2[0], 0)?; // block 0 is needed by the very first compute; later copies overlap
         }
 
@@ -732,13 +732,18 @@ impl Vision {
             let slot = il & 1;
             let tw = if vtime >= 1 { Some(std::time::Instant::now()) } else { None };
             if self.stream && il + 1 < n_blk {
+                let dst = slot ^ 1;
                 if il >= 1 {
                     gpu::wait(g, fqs[il - 1], 0)?;
                 }
-                rt.begin(g, false)?;
-                copy_blk(g, mm, sc, &mut rt, il + 1, slot ^ 1)?;
-                rt.end(g)?;
-                gpu::submit(g, g.tq, rt.cb, ft2[slot ^ 1])?;
+                // Wait for the previous copy on rt2[dst] before resetting/reusing it (Vulkan CB lifetime).
+                if il >= 2 {
+                    gpu::wait(g, ft2[dst], 0)?;
+                }
+                rt2[dst].begin(g, false)?;
+                copy_blk(g, mm, sc, &mut rt2[dst], il + 1, dst)?;
+                rt2[dst].end(g)?;
+                gpu::submit(g, g.tq, rt2[dst].cb, ft2[dst])?;
             }
             let mut rq = Rec::new(g, false)?;
             rq.begin(g, false)?;
@@ -949,8 +954,8 @@ impl Vision {
                 g.device.destroy_fence(fq, None);
             }
             g.device.destroy_fence(f, None);
-            g.device.free_command_buffers(g.tpool, &[rt.cb]);
-            g.device.free_command_buffers(g.pool, &cbs[1..]);
+            g.device.free_command_buffers(g.tpool, &[rt2[0].cb, rt2[1].cb]);
+            g.device.free_command_buffers(g.pool, &cbs[2..]);
         }
         if vtime >= 1 {
             let tproj = tblk.elapsed().as_secs_f64() * 1e3;
