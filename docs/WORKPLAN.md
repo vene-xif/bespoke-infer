@@ -160,7 +160,26 @@ Long context:
 
 - **Per-layer KV quantization** (RadianceMemory's autoquant): cheapest K / V layout per attention layer within KL
   noise of q8; KVarN as one candidate layout.
+  - *Cherry (`L-007`, `L-018`) proven findings to transfer:* per-slot mixed-precision block-32 (`q6_0`/`q5_0`/`q4_0`)
+    + **LDS-staged KVarN-4/5** (exact `1024 B` axis block `Ak f32 | Bk f16 | Ck f16`, single-`uvec4` bit unpack,
+    per-128-token-tile shared-memory axis staging) hits 95–99 % of `q6_0` decode speed (faster than `q8_0`) with
+    +15–33 % more KV pages at `~balanced` KL. Skip `fp8` (no native FP8 Tensor Cores on `sm_86`) and skip `kvarn8`
+    (`q8_0` already dominates at 8-bit without tail-ring overhead).
+- **Two-level KV residency & host-RAM offloading** *(Cherry `L-011`)*: zero-copy `detach_slot` while VRAM has room +
+  single-stream `cudaMemcpyAsync` `park`/`unpark` of idle KV pages & recurrent/GDN state checkpoints into lazy pinned
+  host-RAM `HostSlots` + shared-prefix pinning. Eliminates prompt-cache thrashing across interleaved agent sessions.
+- **Prefix-cached & multi-turn speculation resume** *(Cherry `L-014`, `L-019a`)*: hot zero-DMA drafter resume when
+  continuing the active sequence + host-RAM `DraftSnap` snapshot/restore on interleaved chats & forks, so speculation
+  stays active on cached agent turns (not just turn 1).
+- **Compact gather sparse attention + pinned host-RAM full KV (`--ram-kv`)** *(Cherry `L-017`/`L-017b`)*: single
+  contiguous pinned host-RAM KV arena (`cudaHostAlloc`/UVA) paired with compact block-ID gather attention (`attn_qsa`)
+  for the full-attention layers only — frees gigabytes of VRAM for 256k–512k contexts at ~50+ tok/s from host RAM.
 - **Vision** — full plan in [plans/vision.md](plans/vision.md).
+  - *Cherry (`L-010`, `L-015`) proven pattern:* RAM-resident streaming vision tower (`0 MiB` persistent VRAM) with
+    ping-pong host→device copy streams, full-row GEMM occupancy, and cached `mmproj` SHA-256 at load (~2× faster encode).
+- **Serving hardening & live stress gate** *(Cherry `L-012`, `L-013`)*: `64 MiB` axum body limit, `catch_unwind` →
+  `503 Health::Failed`, full OpenAI `logprobs`/`top_logprobs`, grammar-constrained `response_format`/`tool_choice`,
+  and the 54-check live `tools/e2e_stress.py` suite as a pre-deploy gate.
 - **Ideas from the Strata forks** (`bespoke-infer/tools/parity/forks/`): decode without PCIe staging (all misses on the
   CPU tier), smaller expert-cache slots, adamant's tuned MTP drafter (ask before downloading).
 
