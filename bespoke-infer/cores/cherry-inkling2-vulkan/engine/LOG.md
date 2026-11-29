@@ -2452,3 +2452,30 @@ the service / GPU oracle). Engine + shaders + selftest fixtures updated coherent
 
 GPU correctness (KL / seal SNR, spec=2 0.00e0 drift, 0 GPUVM faults) and speed gates are **not yet run**;
 verdict PENDING the coordinator's GPU selftest + benchmark pass.
+
+## L-029 · Exact m-row verify + confidence-gated adaptive DFlash-2 W (compile gates only)
+
+2026-11-29 (UTC). Implemented from the wave-1 secondary plan; **no GPU runs in this worker** (the coordinator owns
+the GPU oracle). Changes:
+
+- `write_tick` / `segment_cb`: spec==2 verify uses exact `n.min(NMAX)` / `nout.min(NOUT)` buckets, so W=2/4/5/6
+  verify m=3/5/6/7 rows instead of padding to 8. `spec` is threaded through `plan_batch` so the tick and the
+  replayed CB use the identical bucket.
+- DFlash-2 draft CB cache keys dedup to `(0, dev)` — `record_dflash2` is w-independent.
+- `dflash2_select.comp` writes the T=1 softmax probability of each slot's chosen candidate to
+  out_q[112..119] (no push-constant layout change); `out_q` / `out_q_rb` and their copy grew to 119 floats;
+  the selftest checks the seven confidences against a CPU T=1 softmax.
+- `adaptive_w` / `adaptive_w_thresh` (`CHERRY_ADAPTIVE_W`: unset/"0" off, "1" = 0.22, f32 in (0,1] explicit):
+  adaptive DFlash-2 disables the device handoff so serve / spec-check take the host split path, truncate drafts to
+  the chosen `w`, verify `1+w` rows and count `draft_n` with that `w`. spec-check prints average chosen W.
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `glslc --target-env=vulkan1.2 -I engine/shaders` + `spirv-val --target-env vulkan1.2 --scalar-block-layout` (`dflash2_select.comp`) | PASS, 0 errors |
+| `cargo test -p bespoke-sdk-sample -p bespoke-sdk-serve -p bespoke-cherry-inkling2 --lib` | 35 passed / 0 failed |
+| `cargo build --release` | PASS, 0 errors |
+
+GPU correctness (greedy spec-check bit-exactness, adaptive acceptance, tok/s) is **not yet run**; verdict PENDING
+the coordinator's GPU oracle.

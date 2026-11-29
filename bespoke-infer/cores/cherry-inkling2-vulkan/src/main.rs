@@ -730,6 +730,7 @@ fn main() -> Result<()> {
         }
         Cmd::SpecCheck { tokens, prompt, steps, widths, draft } => {
             use std::time::Instant;
+            use bespoke_cherry_inkling2::dspark::{adaptive_w, adaptive_w_thresh};
             let raw = std::fs::read(&tokens).context("tokens")?;
             let toks: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             let ws: Vec<usize> = widths.split(',').map(|x| x.trim().parse::<usize>().unwrap()).collect();
@@ -767,6 +768,7 @@ fn main() -> Result<()> {
                 eprintln!("   prof {:16} {:8.3} ms/step", "sum", sum / 1e6 / rounds.max(1) as f64);
             };
             for &w in &ws {
+                let adapt = adaptive_w_thresh();
                 e.spec_off()?;
                 e.reset_res(0)?;
                 e.set_pages(0, &pages);
@@ -788,6 +790,7 @@ fn main() -> Result<()> {
                 let mut emitted: Vec<(u32, Vec<(u32, f32)>)> = vec![];
                 let t1 = Instant::now();
                 let (mut dn, mut da) = (0usize, 0usize);
+                let (mut ws_sum, mut ws_n) = (0usize, 0usize);
 
                 let mut hist = vec![0usize; w + 1];
                 if w == 0 {
@@ -809,7 +812,7 @@ fn main() -> Result<()> {
                     // L-020a4b: a KVarN seal-tile boundary inside the round would make the verify rows past it
                     // read the exact bf16 tail where the plain stream reads the quantized pool: cap the
                     // round to the positions that share the anchor's seal tile (engine spec_rows_cap).
-                    let wr = w.min(e.spec_rows_cap(pos0) - 1);
+                    let mut wr = w.min(e.spec_rows_cap(pos0) - 1);
                     if wr == 0 {
                         // no position left in the tile: commit the anchor as a plain pass (the pending conv
                         // rewind has to land first, exactly as on a serve tick)
@@ -843,7 +846,16 @@ fn main() -> Result<()> {
                         anyhow::ensure!(h.rows == wr + 1, "handoff row count {} != {}", h.rows, wr + 1);
                         (h.drafts, cd, h.acc, h.final_tok)
                     } else {
-                        let drafts = e.spec_draft_round(pending, pos0, wr)?;
+                        let mut drafts = e.spec_draft_round(pending, pos0, wr)?;
+                        if let Some(th) = adapt {
+                            if wr > 1 {
+                                if let Some(confs) = e.dflash2_slot_confs(wr) {
+                                    wr = adaptive_w(&confs, wr, th);
+                                    drafts.truncate(wr);
+                                }
+                            }
+                        }
+                        if adapt.is_some() && wr > 0 { ws_sum += wr; ws_n += 1; }
                         let mut rows = vec![(0usize, pos0 as u32, pending)];
                         rows.extend((0..wr).map(|j| (0usize, (pos0 + 1 + j) as u32, drafts[j])));
                         let cd = e.run_cands_spec(&Batch { rows, outs: (0..wr + 1).collect(), img_rows: vec![] }, 2)?;
@@ -888,7 +900,8 @@ fn main() -> Result<()> {
                     }
                 }
                 fails += mism + if emitted.len() >= steps && base.len() >= steps { 0 } else { 1 };
-                eprintln!("W={w}: {} steps in {:.2}s = {:.1} ms/step ({:.1} tok/s), drafted {dn} accepted {da} = {:.1}%, {mism} mismatches (max |dlogit| {max_dl:.2e}), accept len {:?}", steps, el, el * 1e3 / steps as f64, steps as f64 / el, 100.0 * da as f64 / dn as f64, &hist);
+                let avg_w = if ws_n > 0 { format!(", avg W {:.2}", ws_sum as f64 / ws_n as f64) } else { String::new() };
+                eprintln!("W={w}: {} steps in {:.2}s = {:.1} ms/step ({:.1} tok/s), drafted {dn} accepted {da} = {:.1}%, {mism} mismatches (max |dlogit| {max_dl:.2e}), accept len {:?}{}", steps, el, el * 1e3 / steps as f64, steps as f64 / el, 100.0 * da as f64 / dn as f64, &hist, avg_w);
                 dump_prof(&mut e, emitted.len());
             }
             anyhow::ensure!(fails == 0, "spec-check FAILED: {fails} mismatching positions");

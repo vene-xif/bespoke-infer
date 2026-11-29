@@ -1824,7 +1824,7 @@ impl Engine {
     }
 
     /// Fill the tick block of microbatch slot `m` and the batch's embeddings.
-    fn write_tick(&mut self, m: usize, b: &Batch, dev_emb: bool) -> Result<(u32, u32)> {
+    fn write_tick(&mut self, m: usize, b: &Batch, dev_emb: bool, spec: u8) -> Result<(u32, u32)> {
         let n = b.rows.len();
         ensure!(n > 0 && n <= NMAX && b.outs.len() <= NOUT, "batch of {n} rows / {} outputs", b.outs.len());
         let mut w = vec![0u32; TICK_WORDS];
@@ -1863,8 +1863,10 @@ impl Engine {
         }
         // chunks of >= 512 keys for full attention (fewer partials to merge, enough workgroups; attn3 takes up to 1024 keys
         // per chunk, which holds for batches below the prefill threshold at any context), >= 256 for the sliding window.
-        // Use the replay bucket nb = next_power_of_two(n) for full attention so tick.nchf ALWAYS equals attn_pf's gz.
-        let nb = n.next_power_of_two().min(NMAX);
+        // Speculative verify (spec == 2) uses the exact row count: W=2/4/5/6 verify batches are m=3/5/6/7
+        // rows, not rounded up to 8. Other buckets keep the replay nb = next_power_of_two(n) so tick.nchf
+        // ALWAYS equals attn_pf's gz.
+        let nb = if spec == 2 { n.min(NMAX) } else { n.next_power_of_two().min(NMAX) };
         let chunking = |rows: usize, maxkeys: usize, min: usize| -> (u32, u32) {
             let (ck, nch) = attn_chunk(rows, maxkeys, min);
             (ck as u32, nch as u32)
@@ -2786,8 +2788,8 @@ impl Engine {
             self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1, dev, has_img)?;
             return Ok(rec.cb);
         }
-        let nb = n.next_power_of_two().min(NMAX);
-        let ob = if nout == 0 { 0 } else { nout.next_power_of_two().min(NOUT) };
+        let nb = if spec == 2 { n.min(NMAX) } else { n.next_power_of_two().min(NMAX) };
+        let ob = if nout == 0 { 0 } else if spec == 2 { nout.min(NOUT) } else { nout.next_power_of_two().min(NOUT) };
         // L-022: attn_pf's grid.z (= the full-attention chunk count) is baked into every recorded
         // command buffer now, for all KV formats. Encode BOTH the chunk count and the 49152 split-regime
         // bit into pfz so mixed KVarN+block recipes (e.g. compact) never collide across ATTN_PF_SPLIT_FROM.
@@ -3140,7 +3142,7 @@ impl Engine {
             }
         }
         let multi = spec != 2 && batch.rows.windows(2).any(|w| w[0].0 == w[1].0) && std::env::var("AUX_NO_MULTI_PF").is_err();
-        let maxkeys = self.write_tick(0, batch, dev_emb)?;
+        let maxkeys = self.write_tick(0, batch, dev_emb, spec)?;
         let mut qsa = false;
         if self.card.qsa.is_some() && self.card.qsa_on.get() && !self.emu && std::env::var("AUX_NO_ATTN3").is_err() && n <= NMAX && self.qsa_all_ok() {
             let (mut runs, mut ok, mut i) = (0usize, true, 0usize);
@@ -3950,6 +3952,13 @@ impl Engine {
             if d.hp.kind == crate::dspark::DraftKind::Dflash2 { Some(d.sampled_pairs(w)) } else { None }
         })
     }
+    /// DFlash-2 selector's per-slot T=1 confidence of the chosen candidate (slots 112..112+w in out_q_rb).
+    /// None for the point-mass DSpark / 2DSD heads.
+    pub fn dflash2_slot_confs(&self, w_max: usize) -> Option<Vec<f32>> {
+        self.card.draft.as_ref().and_then(|d| {
+            if d.hp.kind == crate::dspark::DraftKind::Dflash2 { Some(d.slot_confs(w_max)) } else { None }
+        })
+    }
     /// Apply a pending conv rewind now (L-014): a plain (spec=0) decode tick feeds a row of the attached
     /// sequence with whatever conv state the last **partial** verify batch left behind - its taps still hold
     /// the rejected draft rows. That row's K/V then stays in the KV pool un-recomputed: the next turn reusing
@@ -4015,6 +4024,7 @@ impl Engine {
     pub fn handoff_on(&self, greedy: bool) -> bool {
         self.card.draft.is_some() && self.topk && !self.emu && !self.prof && greedy
             && self.card.emb_tab.is_some()
+            && !self.card.draft.as_ref().is_some_and(|d| d.hp.kind == crate::dspark::DraftKind::Dflash2 && crate::dspark::adaptive_w_thresh().is_some())
             && std::env::var("CHERRY_SPEC_HANDOFF").is_ok_and(|v| v == "1")
     }
 
@@ -4217,7 +4227,7 @@ impl Engine {
         let pl = self.plan_batch(&batch, 2, true)?;
         let c = &self.card;
         let d = c.draft.as_ref().unwrap();
-        let dkey = (w, 1u8);
+        let dkey = if d.hp.kind == crate::dspark::DraftKind::Dflash2 { (0usize, 1u8) } else { (w, 1u8) };
         let draft_cb = if !(self.prof || self.emu || std::env::var("AUX_NO_REPLAY").is_ok()) && c.dcache.borrow().contains_key(&dkey) {
             c.dcache.borrow()[&dkey].cb
         } else {
@@ -4362,7 +4372,7 @@ impl Engine {
         self.write_draft_ctl(anchor, pos0, frow, keep, rewind, w)?;
         let c = &self.card;
         let d = c.draft.as_ref().unwrap();
-        let dkey = (w, 0u8);
+        let dkey = if d.hp.kind == crate::dspark::DraftKind::Dflash2 { (0usize, 0u8) } else { (w, 0u8) };
         let cb = if !(self.prof || self.emu || std::env::var("AUX_NO_REPLAY").is_ok()) && c.dcache.borrow().contains_key(&dkey) {
             c.dcache.borrow()[&dkey].cb
         } else {

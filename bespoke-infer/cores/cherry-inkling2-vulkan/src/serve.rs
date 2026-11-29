@@ -8,6 +8,7 @@ use anyhow::Result;
 use bespoke_cherry_inkling2::engine::{Batch, Engine, PendingSnap, NMAX, NOUT};
 use bespoke_cherry_inkling2::gpu;
 use bespoke_cherry_inkling2::kv::Kv;
+use bespoke_cherry_inkling2::dspark::{adaptive_w, adaptive_w_thresh};
 use bespoke_cherry_inkling2::vision::IMG_TOK;
 use bespoke_serve::server::{Job, JobStats};
 use std::collections::VecDeque;
@@ -864,6 +865,7 @@ fn sample_next(a: &mut Active, logits: &mut [f32]) -> Result<Option<u32>> {
 /// the sampler's spec_accept coupling (bonus drawn like `sample_next_cands` would). The verify batch commits
 /// the anchor plus the accepted drafts as sequence tokens; the pending token becomes the round's last output.
 fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u32, pos0: usize, w: usize) -> Result<()> {
+    let mut w = w;
     let greedy = a.job.params.temperature <= 0.0;
     let dflash2 = e.draft_kind() == Some(bespoke_cherry_inkling2::dspark::DraftKind::Dflash2);
     if dflash2 {
@@ -882,7 +884,15 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
         let h = e.spec_round_end(&r)?;
         (h.drafts, h.acc, h.final_tok, None)
     } else {
-        let drafts = e.spec_draft_round(anchor, pos0, w)?;
+        let mut drafts = e.spec_draft_round(anchor, pos0, w)?;
+        if w > 1 {
+            if let Some(th) = adaptive_w_thresh() {
+                if let Some(confs) = e.dflash2_slot_confs(w) {
+                    w = adaptive_w(&confs, w, th);
+                    drafts.truncate(w);
+                }
+            }
+        }
         let rows: Vec<_> = std::iter::once((res, pos0 as u32, anchor))
             .chain((0..w).map(|j| (res, (pos0 + 1 + j) as u32, drafts[j]))).collect();
         let cands = e.run_cands_spec(&Batch { rows, outs: (0..w + 1).collect(), img_rows: vec![] }, 2)?;

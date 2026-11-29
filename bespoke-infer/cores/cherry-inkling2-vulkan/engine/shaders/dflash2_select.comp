@@ -15,7 +15,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t succ;    // successor codebook, same layout
     uint64_t sel_ctl; // 16 u32 BAR
     uint64_t out_ids; // [8][32] u32 (row e+1 = slot e's chosen id at word 0)
-    uint64_t out_q;   // [7][16] f32
+    uint64_t out_q;   // [7][16] f32 + 7 confidences at [112..119]
     uint64_t out_idx; // [7] u32
     uint cap;
     uint rank;
@@ -99,6 +99,11 @@ void main() {
             for (uint c = 0u; c < 16u; ++c) {
                 F32(p.out_q + (uint64_t(e) * 16u + c) * 4u).v[0] = qs[c];
             }
+            // T=1 softmax probability of the chosen candidate, independent of the sampling
+            // temperature / greedy walk. Host reads out_q[112..119] to pick an adaptive W.
+            float zc = 0.0;
+            [[unroll]] for (uint c = 0u; c < 16u; ++c) { zc += exp(SH_S[prev][c] - mx); }
+            F32(p.out_q + (uint64_t(7u * 16u + e) * 4u)).v[0] = exp(SH_S[prev][idx] - mx) / zc;
         }
         barrier();
     }

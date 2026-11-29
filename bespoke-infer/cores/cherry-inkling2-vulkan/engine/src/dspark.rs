@@ -128,8 +128,8 @@ pub struct Draft {
     hsel: Slice,       // [8][256] f32
     cand_dev: Slice,   // [8][32] u32 device (unaliased top-32 candidate ids for selector + sampled_pairs)
     cand_rb: Slice,    // [8][32] u32 readback
-    out_q: Slice,      // [7][16] f32 device
-    out_q_rb: Slice,   // [7][16] f32 readback
+    out_q: Slice,      // [7][16] f32 + 7 per-slot confidences at [112..119] device
+    out_q_rb: Slice,   // [7][16] f32 + 7 per-slot confidences at [112..119] readback
     out_idx: Slice,    // [7] u32
     pub sel_ctl: Slice,    // SEL_WORDS u32, BAR
     pub sel: Cell<[u32; SEL_WORDS]>,
@@ -156,6 +156,37 @@ pub fn v2s(t: usize) -> usize {
 pub fn default_tap_slots(kind: DraftKind, target_layers: &[usize]) -> Vec<usize> {
     let n = if kind == DraftKind::TwoDsd { 5 } else { 3 };
     target_layers.iter().take(n).map(|&t| v2s(t)).collect()
+}
+
+/// Adaptive W: keep the longest draft prefix whose cumulative confidence stays at or above `thresh`.
+/// `confs[e]` is the T=1 softmax probability of slot e's chosen candidate (from dflash2_select).
+pub fn adaptive_w(confs: &[f32], w_max: usize, thresh: f32) -> usize {
+    let mut prod = 1.0f32;
+    let mut w = 1usize;
+    for (e, &p) in confs.iter().take(w_max).enumerate() {
+        prod *= p;
+        if prod >= thresh {
+            w = e + 1;
+        } else {
+            break;
+        }
+    }
+    w.min(w_max)
+}
+
+/// `CHERRY_ADAPTIVE_W`: unset / "0" = fixed width; "1" = 0.22; any f32 in (0,1] = explicit threshold.
+pub fn adaptive_w_thresh() -> Option<f32> {
+    match std::env::var("CHERRY_ADAPTIVE_W") {
+        Ok(v) => {
+            if v == "0" { return None; }
+            if v == "1" { return Some(0.22); }
+            match v.parse::<f32>() {
+                Ok(x) if x > 0.0 && x <= 1.0 => Some(x),
+                _ => None,
+            }
+        }
+        Err(_) => None,
+    }
 }
 
 impl Draft {
@@ -390,8 +421,8 @@ impl Draft {
             let hs = f32(scratch, g, DBLOCK * DRANK)?;
             let cdev = scratch.alloc(g, DBLOCK * TOPK * 4)?;
             let crb = rb.alloc(g, DBLOCK * TOPK * 4)?;
-            let oq = f32(scratch, g, 7 * 16)?;
-            let oqrb = f32(rb, g, 7 * 16)?;
+            let oq = f32(scratch, g, 7 * 16 + 7)?;
+            let oqrb = f32(rb, g, 7 * 16 + 7)?;
             let oi = scratch.alloc(g, 7 * 4)?;
             let sc = bar.alloc(g, SEL_WORDS * 4)?;
             sc.write(0, &[0u32; SEL_WORDS]);
@@ -463,6 +494,11 @@ impl Draft {
         let qs = self.out_q_rb.read::<f32>(0, 7 * 16);
         // unaliased candidate sets C[e] live in cand_rb row e+1; chosen path ids live in dids row e
         (0..w.min(7)).map(|e| (0..16).map(|c| (ids[(e + 1) * TOPK + c], qs[e * 16 + c] as f64)).collect()).collect()
+    }
+
+    /// DFlash-2 selector's per-slot T=1 confidence of the chosen candidate (out_q words 112..119).
+    pub fn slot_confs(&self, w_max: usize) -> Vec<f32> {
+        self.out_q_rb.read::<f32>(7 * 16, w_max.min(7))
     }
 
     /// Tensor by (short) name: bare names resolve to `<name>.weight` (`.bias` fallback), like llama.cpp's lookup.
@@ -839,7 +875,7 @@ impl Draft {
         rec.dispatch(g, &ps, &push, (1, 1, 1));
         rec.copy(g, &self.dids_dev, &self.dids, DBLOCK * TOPK * 4);
         rec.copy(g, &self.cand_dev, &self.cand_rb, DBLOCK * TOPK * 4);
-        rec.copy(g, &self.out_q, &self.out_q_rb, 7 * 16 * 4);
+        rec.copy(g, &self.out_q, &self.out_q_rb, (7 * 16 + 7) * 4);
         Ok(())
     }
 
