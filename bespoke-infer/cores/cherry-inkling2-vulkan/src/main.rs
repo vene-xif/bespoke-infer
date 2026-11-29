@@ -649,7 +649,16 @@ fn main() -> Result<()> {
                 extra: serde_json::json!({"core": "cherry-inkling2-vulkan", "machine": "cherry", "quant": "unsloth UD-IQ3_XXS", "slots": slots}),
             };
             let (model, device, pool_pages) = (cli.model.clone(), cli.device.clone(), cli.pool_pages);
-            bespoke_serve::contract::run(&addr, info, move |jrx, progress, ready| {
+            // Inkling 2 Mini server defaults: T=1.0 (model card), top_k=32 (keeps GPU top-32 cands_exact fast path),
+            // top_p=0.95 + min_p=0.05 (prunes 3-bit quant tail noise). Clients can still override per request.
+            let defaults = bespoke_serve::sampler::SamplerParams {
+                temperature: 1.0,
+                top_k: 32,
+                top_p: 0.95,
+                min_p: 0.05,
+                ..Default::default()
+            };
+            bespoke_serve::contract::run_with_defaults(&addr, info, defaults, move |jrx, progress, ready| {
                 progress("loading weights", 0.0);
                 let e = match (&spec, &mmproj) {
                     (Some(d), Some(m)) => Engine::new_mm(&model, &device, slots, pool_pages, Some(d), m)?,
