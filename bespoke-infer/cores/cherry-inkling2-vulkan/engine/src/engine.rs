@@ -588,6 +588,9 @@ thread_local! {
     /// L-008 KVarN recheck knob: CHERRY_KV_GAUGE=1 turns on the gauge renormalization of
     /// `kvarn_seal` (fold the Sinkhorn gauge drift into the geometric mean before the f16 casts).
     static KVG_GAUGE: u32 = std::env::var("CHERRY_KV_GAUGE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    /// Seal-time MSE-optimal affine clipping (kvarn_seal's p.gauge bit 1). Default 0 for A/B; when set,
+    /// each sealed axis searches 9 symmetric shrinks about its midpoint for the lowest exact L2 error.
+    static KVG_MSE: u32 = std::env::var("CHERRY_KV_MSE_CLIP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
 }
 
 /// K slices of a dense prefill GEMM (slices x rows <= 2048: gsplit = NMAX x 2048): enough row tiles x slices to cover
@@ -3488,7 +3491,7 @@ impl Engine {
                         .u(res as u32)
                         .u(idx as u32)
                         .u(tres)
-                        .u(KVG_GAUGE.with(|g| *g));
+                        .u((KVG_GAUGE.with(|g| *g) & 1u32) | (((KVG_MSE.with(|g| *g) != 0) as u32) << 1));
                     let p = g.pipe("kvarn_seal", &c.kvf.spec(Kind::Full(slot)))?;
                     rec.dispatch(g, &p, &push, (ntiles, 8, 2));
                     c.sealed.write(res * 8 + slot, &[hi]);

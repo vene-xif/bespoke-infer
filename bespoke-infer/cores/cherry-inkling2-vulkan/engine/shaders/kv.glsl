@@ -3,10 +3,10 @@
 //   0: bf16      rows of 128 x u16 bf16 (256 B), no scales
 //   1: q8_0      128 B int8 + 4 x f16 scales (d = amax / 127, q = round(x / d))
 //   2: q6_0      96 B (dword l < 16: low nibbles of dims 8l..8l+7, nibble e at bits 4e; u16 l at offset 64: their
-//                high 2 bits at bits 2e; code u = q + 32, q in [-31, 31]) + 4 x f16 (d = amax / 31)
-//   3: q5_0      64 B low nibbles of u = q + 15 + 16 B high bits (dword b: bits 8s + e of dims 32b + 8s + e) +
-//                4 x f16 (d = amax / 15, q in [-15, 15])
-//   4: q4_0      64 B nibbles of u = q + 7 + 4 x f16 (d = amax / 7, q in [-7, 7])
+//                high 2 bits at bits 2e; code u = q + 32, q in [-32, 31]) + 4 x f16 (d = signed_max / -32)
+//   3: q5_0      64 B low nibbles of u = q + 16 + 16 B high bits (dword b: bits 8s + e of dims 32b + 8s + e) +
+//                4 x f16 (d = signed_max / -16, q in [-16, 15])
+//   4: q4_0      64 B nibbles of u = q + 8 + 4 x f16 (d = signed_max / -8, q in [-8, 7])
 //   5: q4_1      64 B unsigned nibbles u in [0, 15] + 4 x f16 scales d = (max - min) / 15 + 4 x f16 mins m: v = u * d + m
 //   6: iq4_nl    64 B nibble indices into IQ4NL + 4 x f16 (d = amax / 127): v = IQ4NL[u] * d
 //   7: f16      rows of 128 x u16 IEEE half (256 B), no scales (lossless recent-token tail and in-flight
@@ -133,9 +133,9 @@ void kv_deq8(uint f, uint64_t data, uint l, uint lo4, uint hi, float d, float mn
     } else if (f == 2u) {
         for (uint e = 0u; e < 8u; ++e) v[e] = float(int(((lo4 >> (4u * e)) & 15u) | (((hi >> (2u * e)) & 3u) << 4)) - 32) * d;
     } else if (f == 3u) {
-        for (uint e = 0u; e < 8u; ++e) v[e] = float(int(((lo4 >> (4u * e)) & 15u) | ((hi >> e) & 1u) << 4) - 15) * d;
+        for (uint e = 0u; e < 8u; ++e) v[e] = float(int(((lo4 >> (4u * e)) & 15u) | ((hi >> e) & 1u) << 4) - 16) * d;
     } else if (f == 4u) {
-        for (uint e = 0u; e < 8u; ++e) v[e] = float(int((lo4 >> (4u * e)) & 15u) - 7) * d;
+        for (uint e = 0u; e < 8u; ++e) v[e] = float(int((lo4 >> (4u * e)) & 15u) - 8) * d;
     } else if (f == 5u) {
         for (uint e = 0u; e < 8u; ++e) v[e] = float(int((lo4 >> (4u * e)) & 15u)) * d + mn;
     } else {

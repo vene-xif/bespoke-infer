@@ -165,6 +165,7 @@ void main() {
                 }
             } else if (KQ == 2u) {
                 // 6-bit: 16 dwords of low nibbles (dword l: dims 8l..8l+7), then 16 u16 of high bits
+                // (full signed-max: d = signed_max / -32, q = u - 32, same codebook as kv.glsl)
                 uvec4 hw[2];
                 hw[0] = U4(kd + 64u).v[0]; hw[1] = U4(kd + 64u).v[1];
                 for (uint i = 0u; i < 4u; ++i) {

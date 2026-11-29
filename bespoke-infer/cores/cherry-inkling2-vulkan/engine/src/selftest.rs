@@ -946,13 +946,17 @@ fn quant_cell(x: &[f32], f: u32) -> Vec<u8> {
             let mn = s.iter().fold(f32::MAX, |a, &v| a.min(v));
             (mn, (mx - mn) / 15.0)
         } else {
-            let amax = s.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
-            (0.0f32, amax / match f {
-                1 => 127.0,
-                2 => 31.0,
-                3 => 15.0,
-                4 => 7.0,
-                _ => 127.0,
+            let mut amax = 0.0f32;
+            let mut maxv = 0.0f32;
+            for &v in s.iter() {
+                let a = v.abs();
+                if a > amax { amax = a; maxv = v; }   // signed element of largest magnitude, as in kvq.comp
+            }
+            (0.0f32, match f {
+                2 => maxv / -32.0,
+                3 => maxv / -16.0,
+                4 => maxv / -8.0,
+                _ => amax / 127.0,                    // q8_0 (1), iq4_nl (6)
             })
         };
         let id = if d != 0.0 { 1.0 / d } else { 0.0 };
@@ -969,9 +973,9 @@ fn quant_cell(x: &[f32], f: u32) -> Vec<u8> {
                 for e in 0..8usize {
                     let v = s[g * 8 + e];
                     let u: u32 = match f {
-                        2 => (qr(v * id).clamp(-31, 31) + 32) as u32,
-                        3 => (qr(v * id).clamp(-15, 15) + 15) as u32,
-                        4 => (qr(v * id).clamp(-7, 7) + 7) as u32,
+                        2 => (qr(v * id).clamp(-32, 31) + 32) as u32,
+                        3 => (qr(v * id).clamp(-16, 15) + 16) as u32,
+                        4 => (qr(v * id).clamp(-8, 7) + 8) as u32,
                         5 => qr((v - amin) * id).clamp(0, 15) as u32,
                         _ => {
                             let y = v * id;
@@ -1041,9 +1045,9 @@ fn dequant_cell(c: &[u8], f: u32) -> Vec<f32> {
                 }
                 3 => {
                     let hb = rdw(64 + (l / 4) * 4) >> (8 * (l % 4));
-                    ((((lo >> (4 * e)) & 15) | (((hb >> e) & 1) << 4)) as i32 - 15) as f32 * d
+                    ((((lo >> (4 * e)) & 15) | (((hb >> e) & 1) << 4)) as i32 - 16) as f32 * d
                 }
-                4 => (((lo >> (4 * e)) & 15) as i32 - 7) as f32 * d,
+                4 => (((lo >> (4 * e)) & 15) as i32 - 8) as f32 * d,
                 5 => {
                     let mn = f16_val(r16(so + 8 + (l / 4) * 2));
                     ((lo >> (4 * e)) & 15) as f32 * d + mn

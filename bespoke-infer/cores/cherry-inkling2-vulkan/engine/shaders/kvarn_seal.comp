@@ -10,7 +10,8 @@ layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t tail, pool, page_bytes, slot_off, pt;   // pt: page table row of the sequence
     uint tail_cap, t0, slot, res, tslot, tres;
-    uint gauge;           // 1: fold the gauge drift into the geometric mean of the best axes before the f16 casts
+    uint gauge;           // bit 0: gauge renormalization; bit 1: MSE-optimal affine clipping of each axis
+                          // (CHERRY_KV_GAUGE / CHERRY_KV_MSE_CLIP, pushed into this one word)
 } p;
 shared uint16_t M[128][129];    // immutable f16 source tile; odd stride avoids LDS bank conflicts (33024 B)
 shared float AUX[4][128];       // std min / max reduction, then the quantized axis min / step
@@ -18,7 +19,7 @@ shared float log_col[128], log_row[128], col_s[128], row_s[128];
 shared float best_col[128], best_row[128], col_std[128], row_std[128];
 shared float best_imb, better;
 
-uint16_t hpack16(float x) { return uint16_t(packHalf2x16(vec2(x, 0.0)) & 0xFFFFu); }
+uint16_t hpack16(float x) { return uint16_t(packHalf2x16(vec2(clamp(x, -65504.0, 65504.0), 0.0)) & 0xFFFFu); }
 float hunpack(uint16_t h) { return unpackHalf2x16(uint(h)).x; }
 
 // kvarn.cu::kvarn_std_col / kvarn_std_row: mean-centered unbiased std of value / (col_s * row_s).
@@ -84,6 +85,30 @@ uint qcode(uint r, uint cj, uint kv, uint mask) {
     }
     return q;
 }
+// Optional seal-time MSE-optimal affine shrink (bit 1 of p.gauge): try a few symmetric shrinks about the
+// axis midpoint and keep the one minimizing the exact 128-element L2 error. One axis per invocation,
+// no barriers; qcode reads the resulting AUX[0]/AUX[1] affine.
+void clip_affine(uint t, uint kv, uint mask, inout float mn, inout float mx) {
+    if ((p.gauge & 2u) == 0u || mx <= mn) return;
+    float mid = 0.5 * (mn + mx), half_r = 0.5 * (mx - mn);
+    float alpha[9] = float[9](1.0, 0.98, 0.96, 0.94, 0.92, 0.90, 0.88, 0.85, 0.82);
+    float best_err = 3.402823466e+38, best_alpha = 1.0;
+    for (uint a = 0u; a < 9u; ++a) {
+        float mna = mid - alpha[a] * half_r, mxa = mid + alpha[a] * half_r;
+        float sta = max((mxa - mna) / float(mask), 1e-10);
+        float err = 0.0;
+        for (uint i = 0u; i < 128u; ++i) {
+            float x = kv == 0u ? hunpack(M[i][t]) / (best_col[t] * best_row[i])
+                               : hunpack(M[t][i]) / (best_col[i] * best_row[t]);
+            float q = clamp(roundEven((x - mna) / sta), 0.0, float(mask));
+            float e = x - (mna + q * sta);
+            err += e * e;
+        }
+        if (err < best_err) { best_err = err; best_alpha = alpha[a]; }
+    }
+    mn = mid - best_alpha * half_r;
+    mx = mid + best_alpha * half_r;
+}
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -122,18 +147,37 @@ void main() {
     update_best(t);   // identity candidate wins at least once (imbalance <= FLT_MAX)
     // 16 alternating Sinkhorn / RMS iterations, exactly as kvarn.cu (no early exit there)
     for (uint it = 0u; it < 16u; ++it) {
-        if (t < 128u) {
-            float c = clamp(col_std[t], 1e-3, 1e3);
-            log_col[t] = clamp(log_col[t] + log(c), -0.3, 10.0);
-            col_s[t] = exp(log_col[t]);
-        }
-        barrier();
-        if (t < 128u) row_std[t] = row_std_at(t);
-        barrier();
-        if (t < 128u) {
-            float r = clamp(row_std[t], 1e-3, 1e3);
-            log_row[t] = clamp(log_row[t] + log(r), -0.3, 10.0);
-            row_s[t] = exp(log_row[t]);
+        // kvarn.cu transposes the K tile to [channel][token] before relaxing; our [token][channel]
+        // layout relaxes the K plane's row axis first, while V keeps the column axis first. kv is
+        // workgroup-uniform (gl_WorkGroupID.z), so both branches and their barriers are legal.
+        if (kv == 0u) {
+            if (t < 128u) {
+                float r = clamp(row_std[t], 1e-3, 1e3);
+                log_row[t] = clamp(log_row[t] + log(r), -0.3, 10.0);
+                row_s[t] = exp(log_row[t]);
+            }
+            barrier();
+            if (t < 128u) col_std[t] = col_std_at(t);
+            barrier();
+            if (t < 128u) {
+                float c = clamp(col_std[t], 1e-3, 1e3);
+                log_col[t] = clamp(log_col[t] + log(c), -0.3, 10.0);
+                col_s[t] = exp(log_col[t]);
+            }
+        } else {
+            if (t < 128u) {
+                float c = clamp(col_std[t], 1e-3, 1e3);
+                log_col[t] = clamp(log_col[t] + log(c), -0.3, 10.0);
+                col_s[t] = exp(log_col[t]);
+            }
+            barrier();
+            if (t < 128u) row_std[t] = row_std_at(t);
+            barrier();
+            if (t < 128u) {
+                float r = clamp(row_std[t], 1e-3, 1e3);
+                log_row[t] = clamp(log_row[t] + log(r), -0.3, 10.0);
+                row_s[t] = exp(log_row[t]);
+            }
         }
         barrier();
         if (t < 128u) {
@@ -143,7 +187,7 @@ void main() {
         barrier();
         update_best(t);
     }
-    if (p.gauge != 0u) {
+    if ((p.gauge & 1u) != 0u) {
         // center the two gauge means: best_col[t] /= G and best_row[t] *= G leaves the product (hence every
         // reconstructed value) unchanged while the f16 axis casts stay in one magnitude band.
         if (t < 128u) {
@@ -172,6 +216,7 @@ void main() {
                 float x = hunpack(M[r][t]) / (best_col[t] * best_row[r]);
                 mn = min(mn, x); mx = max(mx, x);
             }
+            clip_affine(t, 0u, mask, mn, mx);
             float step = mx > mn ? max((mx - mn) / float(mask), 1e-10) : 0.0;
             AUX[0][t] = mn;
             AUX[1][t] = step;
@@ -187,6 +232,7 @@ void main() {
                 float x = hunpack(M[t][cj]) / (best_col[cj] * best_row[t]);
                 mn = min(mn, x); mx = max(mx, x);
             }
+            clip_affine(t, 1u, mask, mn, mx);
             float step = mx > mn ? max((mx - mn) / float(mask), 1e-10) : 0.0;
             AUX[0][t] = mn;
             AUX[1][t] = step;

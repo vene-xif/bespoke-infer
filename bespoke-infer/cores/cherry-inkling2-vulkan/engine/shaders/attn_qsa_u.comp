@@ -141,6 +141,7 @@ void main() {
                             }
                         }
                     } else if (KQ == 2u) {
+                        // full signed-max q6_0: d = signed_max / -32, q = u - 32 (same codebook as kv.glsl)
                         uvec4 hw[2];
                         hw[0] = U4(kd + 64u).v[0]; hw[1] = U4(kd + 64u).v[1];
                         for (uint i = 0u; i < 4u; ++i) {

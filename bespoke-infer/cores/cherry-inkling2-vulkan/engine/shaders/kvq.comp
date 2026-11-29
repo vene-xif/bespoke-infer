@@ -1,8 +1,9 @@
 #version 460
 // bf16 (exact bf16, no scales), f16 (exact IEEE half, no scales - the KVarN in-flight batch cells), q8_0 as
-// ggml's quantize_row_q8_0 (d = amax/127, q = roundf(x/d)), q6_0 d = amax/31,
-// q5_0 d = amax/15 (u = q+15), q4_0 d = amax/7 (u = q+7), q4_1 (u in [0,15] from the block min/max), iq4_nl
-// (nearest codebook entry of x/d, d = amax/127). The scales are stored as f16; the quantization uses the f32 d.
+// ggml's quantize_row_q8_0 (d = amax/127, q = roundf(x/d)); q6_0 / q5_0 / q4_0 use llama.cpp's full signed-max
+// codebook (d = signed_max / -32 / -16 / -8, q in [-32,31] / [-16,15] / [-8,7], u = q + 32 / 16 / 8), q4_1
+// (u in [0,15] from the block min/max) and iq4_nl (nearest codebook entry of x/d, d = amax/127). Scales are
+// stored as f16; the quantization uses the f32 d.
 #include "kv.glsl"
 layout(local_size_x = 64) in;
 layout(push_constant, scalar) uniform P { uint64_t k, v, bkv, tick; uint nmax; } p;
@@ -30,15 +31,22 @@ void main() {
         }
         return;
     }
-    float amax = 0.0, amin = 0.0;
+    float amax = 0.0, amin = 0.0, maxv = 0.0;
     if (fmt == 5u) {
         amin = src.v[0];
         for (uint i = 0u; i < 32u; ++i) { amax = max(amax, src.v[i]); amin = min(amin, src.v[i]); }
     } else {
-        for (uint i = 0u; i < 32u; ++i) amax = max(amax, abs(src.v[i]));
+        for (uint i = 0u; i < 32u; ++i) {
+            float a = abs(src.v[i]);
+            if (a > amax) { amax = a; maxv = src.v[i]; }   // signed element of largest magnitude (llama.cpp)
+        }
     }
-    // quantize with the f32 d, store and dequantize with its f16 value
-    float d = fmt == 5u ? (amax - amin) / 15.0 : amax / (fmt == 1u || fmt == 6u ? 127.0 : fmt == 2u ? 31.0 : fmt == 3u ? 15.0 : 7.0);
+    // quantize with the f32 d, store and dequantize with its f16 value; the signed max uses the full codebook
+    float d = fmt == 5u ? (amax - amin) / 15.0
+            : fmt == 2u ? maxv / -32.0
+            : fmt == 3u ? maxv / -16.0
+            : fmt == 4u ? maxv / -8.0
+            : amax / 127.0;                                  // q8_0 (1), iq4_nl (6)
     float id = d != 0.0 ? 1.0 / d : 0.0;
     if (fmt == 1u) {
         U32 dst = U32(data + blk * 32u);
@@ -60,16 +68,16 @@ void main() {
                 float x = src.v[g * 8u + e];
                 uint u;
                 if (fmt == 2u) {
-                    int q = clamp(int(sign(x * id) * floor(abs(x * id) + 0.5)), -31, 31);
+                    int q = clamp(int(sign(x * id) * floor(abs(x * id) + 0.5)), -32, 31);
                     u = uint(q + 32);
                     h16 |= (u >> 4) << (2u * e);
                 } else if (fmt == 3u) {
-                    int q = clamp(int(sign(x * id) * floor(abs(x * id) + 0.5)), -15, 15);
-                    u = uint(q + 15);
+                    int q = clamp(int(sign(x * id) * floor(abs(x * id) + 0.5)), -16, 15);
+                    u = uint(q + 16);
                     h8 |= (u >> 4) << e;
                 } else if (fmt == 4u) {
-                    int q = clamp(int(sign(x * id) * floor(abs(x * id) + 0.5)), -7, 7);
-                    u = uint(q + 7);
+                    int q = clamp(int(sign(x * id) * floor(abs(x * id) + 0.5)), -8, 7);
+                    u = uint(q + 8);
                 } else if (fmt == 5u) {
                     int q = clamp(int(sign((x - amin) * id) * floor(abs((x - amin) * id) + 0.5)), 0, 15);
                     u = uint(q);

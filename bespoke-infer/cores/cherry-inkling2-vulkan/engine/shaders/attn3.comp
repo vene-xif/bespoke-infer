@@ -230,6 +230,7 @@ void main() {
                 }
             } else if (KQ == 2u) {
                 // 6-bit: 16 dwords of low nibbles (dword l: dims 8l..8l+7), then 16 u16 of high bits
+                // (full signed-max: d = signed_max / -32, q = u - 32, same codebook as kv.glsl)
                 uvec4 hw[2];
                 hw[0] = U4(kd + 64u).v[0]; hw[1] = U4(kd + 64u).v[1];
                 for (uint i = 0u; i < 4u; ++i) {
@@ -403,6 +404,7 @@ void main() {
                 uint scw = uint(U16(vd + (VSC[j] & ((1u << 30) - 1u)) + 2u * (d >> 5)).v[0]);
                 v = float(bitfieldExtract(int(lo4), int(8u * (d & 3u)), 8)) * unpackHalf2x16(scw).x;
             } else if (mode == 0u && VQ == 2u) {
+                // full signed-max q6_0: d = signed_max / -32, q = u - 32 (same codebook as kv.glsl)
                 uint lo4 = U32(vd + 4u * (d >> 3)).v[0];
                 uint hiw = uint(U16(vd + 64u + 2u * (d >> 3)).v[0]);
                 uint scw = uint(U16(vd + (VSC[j] & ((1u << 30) - 1u)) + 2u * (d >> 5)).v[0]);
