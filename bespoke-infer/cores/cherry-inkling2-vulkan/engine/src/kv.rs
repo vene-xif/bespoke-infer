@@ -317,6 +317,12 @@ impl Kv {
         let r = self.seq(src).res.ok_or_else(|| anyhow::anyhow!("no resident QSA source for a fork at {pos}"))?;
         let (frontier, armed) = e.qsa_stream(r);
         ensure!(armed && frontier as usize >= pos, "source QSA stream not armed through {pos} (frontier {frontier})");
+        // For non-4-aligned fork points, qsa_k needs raw tail slots [4*(pos/4), pos) in the 16-slot kt ring;
+        // once frontier advances past (pos & !3) + QSA_TAIL, those slots have been overwritten.
+        ensure!(
+            pos % crate::qsa::QSA_BLK == 0 || (frontier as usize) <= (pos & !(crate::qsa::QSA_BLK - 1)) + crate::qsa::QSA_TAIL,
+            "source QSA tail wrapped past non-aligned fork point {pos} (frontier {frontier})"
+        );
         let snap = self.alloc_qsa_snap(e, pos)?;
         e.qsa_save(r, &snap)?;
         Ok(Rc::new(snap))
@@ -494,15 +500,28 @@ impl Kv {
             .or_else(|| self.seq(src).qsa.clone().filter(|_| pos == self.seq(src).tokens.len() && self.seq(src).res.is_none()));
         ensure!(self.seq(src).parked.is_none() && !self.seq(src).pages.is_empty(), "fork source {src} is parked or page-less");
         let full = pos / PAGE;
-        let mut pages: Vec<u32> = self.seq(src).pages[..full].to_vec();
-        for &p in &pages {
-            self.refs[p as usize] += 1;
+        // Validate / allocate fallible resources BEFORE mutating refs[], free_pages, seqs, or dsnap_bytes.
+        if pos % PAGE != 0 {
+            ensure!(!self.free_pages.is_empty(), "KV pool exhausted (fork)");
         }
+        let qsa = match qsa {
+            Some(s) => Some(s),
+            None if e.qsa_enabled() => Some(self.qsa_snapshot_at(e, src, pos)?),
+            None => None,
+        };
+        let mut pages: Vec<u32> = self.seq(src).pages[..full].to_vec();
         if pos % PAGE != 0 {
             let sp = self.seq(src).pages[full];
             let np = self.alloc_page().ok_or_else(|| anyhow::anyhow!("KV pool exhausted (fork)"))?;
-            e.copy_page(sp, np)?;
+            if let Err(err) = e.copy_page(sp, np) {
+                self.free_pages.push(np);
+                self.recycle_qsa(qsa);
+                return Err(err);
+            }
             pages.push(np);
+        }
+        for &p in &pages[..full] {
+            self.refs[p as usize] += 1;
         }
         let tokens = self.seq(src).tokens[..pos].to_vec();
         let d = self.new_seq();
@@ -519,11 +538,6 @@ impl Kv {
         if let Some((_, sn)) = &dsnap {
             self.dsnap_bytes += sn.bytes.len();
         }
-        let qsa = match qsa {
-            Some(s) => Some(s),
-            None if e.qsa_enabled() => Some(self.qsa_snapshot_at(e, src, pos)?),
-            None => None,
-        };
         {
             let s = self.seq_mut(d);
             s.tokens = tokens;

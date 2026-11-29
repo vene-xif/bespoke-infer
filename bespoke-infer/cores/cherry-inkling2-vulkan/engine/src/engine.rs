@@ -3143,16 +3143,30 @@ impl Engine {
         // L-017: a committed pass that ran the QSA appends advances each run's indexer stream to the
         // pass end. A verify pass (spec 2) does not: the accept length decides where the stream is next,
         // and the speculation owner calls qsa_advance(res, next_pos) when the round settles.
-        if qsa && spec != 2 {
-            let mut i = 0;
-            while i < n {
-                let res = batch.rows[i].0;
-                let mut j = i + 1;
-                while j < n && batch.rows[j].0 == res {
-                    j += 1;
+        if spec != 2 {
+            if qsa {
+                let mut i = 0;
+                while i < n {
+                    let res = batch.rows[i].0;
+                    let mut j = i + 1;
+                    while j < n && batch.rows[j].0 == res {
+                        j += 1;
+                    }
+                    self.card.qsa_frontier[res].set(batch.rows[j - 1].1 + 1);
+                    i = j;
                 }
-                self.card.qsa_frontier[res].set(batch.rows[j - 1].1 + 1);
-                i = j;
+            } else if self.card.qsa.is_some() {
+                // Any committed pass that skipped QSA appends leaves a hole in kc/kt for its runs: disarm them.
+                let mut i = 0;
+                while i < n {
+                    let res = batch.rows[i].0;
+                    self.card.qsa_disarmed[res].set(true);
+                    let mut j = i + 1;
+                    while j < n && batch.rows[j].0 == res {
+                        j += 1;
+                    }
+                    i = j;
+                }
             }
         }
         // L-009: the sparse block metadata advances with the committed frontier (same rollback-safety argument
@@ -4022,9 +4036,12 @@ impl Engine {
             }
         }
         // L-017: a verify pass (spec 2) does not advance the indexer stream itself; the accepted
-        // prefix is what the stream continues from (rejected rows' appends get overwritten when
-        // the stream revisits those positions).
-        if res < self.card.nres {
+        // prefix is what the stream continues from, ONLY if QSA was armed and contiguous at round start.
+        let round_start = committed.saturating_sub(accepted + 1);
+        if res < self.card.nres
+            && !self.card.qsa_disarmed[res].get()
+            && self.card.qsa_frontier[res].get() as usize == round_start
+        {
             self.card.qsa_frontier[res].set(committed as u32);
         }
         Ok(())

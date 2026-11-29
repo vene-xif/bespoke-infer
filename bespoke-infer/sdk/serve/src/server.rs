@@ -1095,7 +1095,9 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
             let _ = etx.send(Ok(chunk(json!({"role": "assistant", "content": ""}), None)));
             let mut finish = "stop";
             let mut stopped = false;
-            let emit = |evs: Vec<Event>, n_tool: &mut usize, content_so_far: &mut String, stopped: &mut bool| {
+            let mut emitted_len = 0usize;
+            let max_stop_hold = stops.iter().map(|s| s.len().saturating_sub(1)).max().unwrap_or(0);
+            let emit = |evs: Vec<Event>, n_tool: &mut usize, content_so_far: &mut String, emitted_len: &mut usize, stopped: &mut bool| {
                 for ev in evs {
                     match ev {
                         Event::Reasoning(r) => {
@@ -1103,16 +1105,22 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
                         }
                         Event::Content(c) => {
                             content_so_far.push_str(&c);
-                            if let Some(s) = stops.iter().find(|s| content_so_far.contains(s.as_str())) {
-                                let cut = content_so_far.find(s.as_str()).unwrap();
-                                let keep = c.len().saturating_sub(content_so_far.len() - cut);
-                                if keep > 0 {
-                                    let _ = etx.send(Ok(chunk(json!({"content": &c[..keep]}), None)));
+                            if let Some(cut) = stops.iter().filter_map(|s| content_so_far.find(s.as_str())).min() {
+                                if cut > *emitted_len {
+                                    let _ = etx.send(Ok(chunk(json!({"content": &content_so_far[*emitted_len..cut]}), None)));
+                                    *emitted_len = cut;
                                 }
                                 *stopped = true;
                                 return;
                             }
-                            let _ = etx.send(Ok(chunk(json!({"content": c}), None)));
+                            let mut safe = content_so_far.len().saturating_sub(max_stop_hold);
+                            while safe > *emitted_len && !content_so_far.is_char_boundary(safe) {
+                                safe -= 1;
+                            }
+                            if safe > *emitted_len {
+                                let _ = etx.send(Ok(chunk(json!({"content": &content_so_far[*emitted_len..safe]}), None)));
+                                *emitted_len = safe;
+                            }
                         }
                         Event::ToolCall { name, arguments } => {
                             let call = openai_tool_call(*n_tool, &format!("call_{:x}", rand_id()), &name, &arguments);
@@ -1138,7 +1146,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
                             }
                         }
                         let txt = detok.push(&st2.tok, t);
-                        emit(parser.feed(&txt), &mut n_tool, &mut content_so_far, &mut stopped);
+                        emit(parser.feed(&txt), &mut n_tool, &mut content_so_far, &mut emitted_len, &mut stopped);
                         if stopped {
                             break;
                         }
@@ -1150,7 +1158,10 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
                 }
             }
             if !stopped {
-                emit(parser.finish(), &mut n_tool, &mut content_so_far, &mut stopped);
+                emit(parser.finish(), &mut n_tool, &mut content_so_far, &mut emitted_len, &mut stopped);
+                if !stopped && emitted_len < content_so_far.len() {
+                    let _ = etx.send(Ok(chunk(json!({"content": &content_so_far[emitted_len..]}), None)));
+                }
             }
             if n_tool > 0 {
                 finish = "tool_calls";
