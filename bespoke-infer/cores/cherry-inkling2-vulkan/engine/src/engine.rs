@@ -420,24 +420,27 @@ impl KvCfg {
                 cfg.tail = n;
             }
         }
-        // a KVarN pool needs the bf16 tail; the default covers any pass length (prefill chunks included)
+        // a KVarN pool needs the f16 tail; the default covers any pass length up to NMAX (1024) plus
+        // seal_lag (256) and up to 127 unsealed tile-remainder rows: 1024 + 256 + 127 = 1407 <= 1536 ring slots.
         if cfg.kvarn() && cfg.tail == 0 {
-            cfg.tail = 1040;
+            cfg.tail = 1280;
         }
         // CHERRY_KV_SEAL_LAG (L-020a3): hold the last N positions of the seal frontier back in exact
-        // bf16 tail-ring cells. Clamped so a 512-row prefill pass (the 131k gate chunk) never slides
-        // the ring window past the frontier: lag <= tail_cap - (128 tile rounding + pass rows);
-        // the seal-time window check in seal_upto stays the backstop for bigger passes.
-        // L-020a5 (owner-approved): KVarN pools default to lag 256 - two full tiles stay exact bf16
+        // f16 tail-ring cells. Clamped against the cycling ring (tail_cap - 128 pinned tile-0 slots)
+        // so an unaligned NMAX-row prefill pass never slides the ring window past the frontier:
+        // lag <= ring - (127 tile rounding + NMAX pass rows); seal_upto_record stays the backstop.
+        // L-020a5 (owner-approved): KVarN pools default to lag 256 - two full tiles stay exact f16
         // behind the frontier; CHERRY_KV_SEAL_LAG=0 restores the sealed-through-frontier behaviour.
+        let ring = cfg.tail_cap().saturating_sub(128);
+        let max_lag = ring.saturating_sub(127 + NMAX);
         if cfg.kvarn() {
-            cfg.seal_lag = 256.min(cfg.tail_cap().saturating_sub(128 + 512));
+            cfg.seal_lag = 256.min(max_lag);
         }
         if let Ok(v) = std::env::var("CHERRY_KV_SEAL_LAG") {
             if let Ok(n) = v.trim().parse::<usize>() {
-                cfg.seal_lag = n.min(cfg.tail_cap().saturating_sub(128 + 512));
+                cfg.seal_lag = n.min(max_lag);
                 if cfg.seal_lag != n {
-                    eprintln!("kv seal lag {n} clamped to {} for tail_cap {}", cfg.seal_lag, cfg.tail_cap());
+                    eprintln!("kv seal lag {n} clamped to {} for tail_cap {} (ring {ring})", cfg.seal_lag, cfg.tail_cap());
                 }
             }
         }
