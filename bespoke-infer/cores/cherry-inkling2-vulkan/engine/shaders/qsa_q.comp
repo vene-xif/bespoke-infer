@@ -36,7 +36,7 @@ void main() {
     const uint n = min(tick_n(p.tick), p.ncap);
     if (n == 0u) return;
     const uint t = gl_LocalInvocationID.x;
-    const uint slot = gl_WorkGroupID.y * 256u + (t >> 4u);   // 0..511
+    const uint slot = (gl_WorkGroupID.y * 16u + gl_WorkGroupID.x) * 16u + (t >> 4u);   // 0..511 (grid (16, 2, 1))
     const uint w = t & 15u;
     const uint64_t wrow = p.w + uint64_t(QLAYER) * LSTRIDE + uint64_t(slot) * (NE * 2ul);
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;

@@ -2030,7 +2030,7 @@ impl Engine {
                 rec.dispatch(g, &pk, &push, (8, (k.n / 4 + 3) as u32, 1));
             }
             let pk = g.pipe("qsa_k", &[i as u32, 0])?;
-            rec.dispatch(g, &pk, &push, (1, 1, 1));
+            rec.dispatch(g, &pk, &push, (8, 1, 1));
         }
         // prefill batches: attn_pf (tiles of rows, relative bias computed inline); others: attn2 with the bias table
         let pf = (k.pf() || k.n >= 2 && pf_fam("attn")) && !self.emu && !attn_pf_off();
@@ -2137,10 +2137,10 @@ impl Engine {
                 let ncap = k.n as u32;
                 let qi = qs.qi.addr + (i as u64) * (8 * 512 * 4);
                 let sco = qs.score.addr + (i as u64) * (8 * qs.nblk as u64 * 4);
-                // qsa_q: raw GEMV, grid (slot octet, half) x 16-lane slot groups (RMS folded into qsa_score)
+                // qsa_q: raw GEMV, grid (16, 2, 1) = 32 workgroups x 16 slots/WG = 512 slots (RMS folded into qsa_score)
                 let pq = g.pipe("qsa_q", &[i as u32])?;
                 let push = Push::new().p(b.nrm[0].addr).p(qi).p(qs.w.addr).p(k.tick).u(ncap);
-                rec.dispatch(g, &pq, &push, (8, 2, 1));
+                rec.dispatch(g, &pq, &push, (16, 2, 1));
                 let ps = g.pipe("qsa_score", &[i as u32])?;
                 let push = Push::new().p(qi).p(qs.kc.addr).p(qs.w.addr).p(sco).p(k.tick).u(qs.nblk).u(qs.cfg.sink).u(qs.cfg.local).u(ncap);
                 rec.dispatch(g, &ps, &push, (qs.nblk.div_ceil(256), k.n as u32, 1));

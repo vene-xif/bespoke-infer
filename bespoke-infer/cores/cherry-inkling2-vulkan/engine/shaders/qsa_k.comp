@@ -90,7 +90,7 @@ void main() {
     if (QKB == 2u) b = (pos0 >> 2u) + gl_WorkGroupID.y;
     else b = (pos0 >> 2u) + gl_WorkGroupID.y * 2u + (t >> 7u);
     const uint d = QKB == 2u ? t : (t & 127u);
-    act = i0 + nseq <= n && b >= pos0 >> 2 && 4u * b + 3u <= pos_end;
+    act = i0 + nseq <= n && b >= (pos0 >> 2) && b < p.nblk && 4u * b + 3u <= pos_end;
     // KBs: the E slice of this dispatch (grid.z in 0..7, 288 dims each, dwords read pairwise)
     const uint z = gl_WorkGroupID.z;
 
@@ -120,7 +120,7 @@ void main() {
             }
         }
         // one dim per lane: store the partial, no reduction (KBf sums the slices)
-        if (act) F32(p.kps + ((uint64_t(res) * 8u + QLAYER) * 64u + (b & 63u)) * (SLICES * 128ul) + uint64_t(z) * 128ul + d).v[0] = acc;
+        if (act) F32(p.kps + (((uint64_t(res) * 8u + QLAYER) * 64u + (b & 63u)) * (SLICES * 128ul) + uint64_t(z) * 128ul + uint64_t(d)) * 4ul).v[0] = acc;
         return;
     }
 
@@ -128,8 +128,8 @@ void main() {
         // decode finalize: dims d of block b (two blocks per workgroup via t >> 7)
         float acc = 0.0;
         if (act) {
-            const uint64_t pb = p.kps + ((uint64_t(res) * 8u + QLAYER) * 64u + (b & 63u)) * (SLICES * 128ul) + uint64_t(d);
-            for (uint s = 0u; s < SLICES; ++s) acc += F32(pb + uint64_t(s) * 128ul).v[0];
+            const uint64_t pb = p.kps + (((uint64_t(res) * 8u + QLAYER) * 64u + (b & 63u)) * (SLICES * 128ul) + uint64_t(d)) * 4ul;
+            for (uint s = 0u; s < SLICES; ++s) acc += F32(pb + uint64_t(s) * (128ul * 4ul)).v[0];
         }
         red[t >> 6u] = subgroupAdd(act ? acc * acc : 0.0);   // one value per wave (per-lane writes would race)
         barrier();
