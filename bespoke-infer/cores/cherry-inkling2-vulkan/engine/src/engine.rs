@@ -813,7 +813,7 @@ pub struct Engine {
     /// L-014: whose state the drafter's VRAM (context KV + rings) holds and up to which committed position.
     /// Set by `spec_attach` with a sequence tag, advanced by the spec'ed passes and **survives `spec_off`**, so
     /// a later turn on the same sequence can resume speculation on its reused prefix without re-prefilling.
-    pub dseq: Option<usize>,
+    pub dseq: Option<u64>,
     pub ddlen: usize,
     /// L-014: reusable host staging for drafter KV snapshots (grow-only, power-of-two steps).
     dsnap_stage: std::cell::RefCell<Option<Slice>>,
@@ -867,6 +867,8 @@ pub struct PendingSnap {
 pub struct QsaSnap {
     pub pos: usize,
     pub nblk: usize,
+    /// Allocated block capacity of `keys` (allows recycling into `Kv::qsa_free` without leaking `host_arena`).
+    pub cap_nblk: usize,
     pub keys: Slice,
     pub tail: Slice,
 }
@@ -3183,7 +3185,7 @@ impl Engine {
         let nblk = (pos / crate::qsa::QSA_BLK).min(q.nblk as usize);
         let keys = host.alloc(&self.card.g, crate::qsa::QSA_NFULL * nblk * crate::qsa::QSA_DIDX * 2)?;
         let tail = host.alloc(&self.card.g, crate::qsa::QSA_NFULL * crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD * 4)?;
-        Ok(QsaSnap { pos, nblk, keys, tail })
+        Ok(QsaSnap { pos, nblk, cap_nblk: nblk, keys, tail })
     }
 
     /// L-021: save resident slot `res`'s indexer keys / hidden tail into `snap` (device -> host).
@@ -3943,7 +3945,7 @@ impl Engine {
         Ok(())
     }
 
-    pub fn spec_attach(&mut self, res: usize, dlen: usize, w: usize, frow: usize, tag: Option<usize>) -> Result<()> {
+    pub fn spec_attach(&mut self, res: usize, dlen: usize, w: usize, frow: usize, tag: Option<u64>) -> Result<()> {
         self.spec = Some(Spec { res, dlen, w: w.min(crate::dspark::DBLOCK - 1), frow, rewind: false, keep: 0 });
         self.dseq = tag;
         self.ddlen = dlen;
@@ -4285,7 +4287,7 @@ impl Engine {
     /// L-014: whose sequence's state the drafter's VRAM (context KV + SWA rings) holds right now, and up to
     /// which committed position. Survives `spec_off`: a later turn on that sequence whose reused prefix hits
     /// this exactly resumes speculation with **zero drafter traffic** (the drafter was never touched since).
-    pub fn drafter_state(&self) -> Option<(usize, usize)> {
+    pub fn drafter_state(&self) -> Option<(u64, usize)> {
         self.dseq.map(|s| (s, self.ddlen))
     }
 

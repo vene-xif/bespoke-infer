@@ -395,24 +395,25 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
             // fed == reused: nothing of this turn's new prompt has been forwarded yet (mid-prefill attach
             // would leave an injection hole below the fed frontier)
             if a.fed == a.reused && cands_ok(a) && a.spans.is_empty() && a.reused < e.borrow().draft_ctx() && kv.seq(a.seq).res.is_some() {
-                let (seq, reused, res) = (a.seq, a.reused, kv.seq(a.seq).res.unwrap());
+                // Always drain any in-flight D2H drafter snapshot before inspecting/restoring d.kv.
+                finish_dsnap(&e.borrow(), &mut kv, &mut pending_dsnap)?;
+                let (seq, sgen, reused, res) = (a.seq, kv.seq(a.seq).gen, a.reused, kv.seq(a.seq).res.unwrap());
                 let fresh = reused == 0 && kv.seq(a.seq).tokens.is_empty();
-                // hot: the drafter still holds `seq`'s state exactly at the reuse depth
-                if !fresh && e.borrow().drafter_state() == Some((seq, reused)) {
-                    match e.borrow_mut().spec_attach(res, reused, o.spec_w, 0, Some(seq)) {
+                // hot: the drafter still holds this exact sequence generation's state at the reuse depth
+                if !fresh && e.borrow().drafter_state() == Some((sgen, reused)) {
+                    match e.borrow_mut().spec_attach(res, reused, o.spec_w, 0, Some(sgen)) {
                         Ok(()) => {
                             active[0].spec = true;
                             eprintln!("[serve] speculation resumed hot at {reused} tokens (sequence {seq})");
                         }
                         Err(err) => eprintln!("[serve] speculation disabled: {err:#}"),
                     }
-                finish_dsnap(&e.borrow(), &mut kv, &mut pending_dsnap)?;
                 } else if let Some(snap) = kv.dsnap_at(seq, reused) {
                     // keep the `e.borrow()` temp out of the block below (match scrutinees live to its end)
                     let r = e.borrow().drafter_restore(&snap);
                     match r {
                         Ok(()) => {
-                            match e.borrow_mut().spec_attach(res, reused, o.spec_w, 0, Some(seq)) {
+                            match e.borrow_mut().spec_attach(res, reused, o.spec_w, 0, Some(sgen)) {
                                 Ok(()) => {
                                     active[0].spec = true;
                                     eprintln!("[serve] speculation restored from the {reused}-token drafter snapshot (sequence {seq})");
@@ -423,7 +424,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                         Err(err) => eprintln!("[serve] drafter snapshot restore failed: {err:#}"),
                     }
                 } else if fresh {
-                    e.borrow_mut().spec_attach(res, 0, o.spec_w, 0, Some(seq))?;
+                    e.borrow_mut().spec_attach(res, 0, o.spec_w, 0, Some(sgen))?;
                     active[0].spec = true;
                 }
             }
@@ -952,9 +953,9 @@ fn finish_done(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>, pending: &
                 eprintln!("[serve] drafter snapshot finish failed: {err:#}");
             }
         }
-        if let Some((ds, dl)) = e.drafter_state() {
+        if let Some((dg, dl)) = e.drafter_state() {
             let s = kv.seq(a.seq);
-            if ds == a.seq && dl == s.tokens.len() && dl > 0 {
+            if dg == s.gen && dl == s.tokens.len() && dl > 0 {
                 let sgen = s.gen;
                 match e.drafter_snap_issue(dl) {
                     Ok(Some(p)) => *pending = Some((a.seq, sgen, p)),

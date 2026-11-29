@@ -193,6 +193,8 @@ pub struct Kv {
     pub dsnap_bytes: usize,
     pub dsnap_cap: usize,
     next_gen: u64,
+    /// Recycled QSA snapshot buffers (prevents unbounded bump-only `host_arena` growth).
+    qsa_free: Vec<QsaSnap>,
 }
 
 impl Kv {
@@ -217,6 +219,7 @@ impl Kv {
             dsnap_bytes: 0,
             dsnap_cap: std::env::var("CHERRY_DSNAP_TOTAL_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024) << 20,
             next_gen: 1,
+            qsa_free: vec![],
         })
     }
 
@@ -262,6 +265,32 @@ impl Kv {
         }
     }
 
+    fn recycle_qsa(&mut self, snap: Option<Rc<QsaSnap>>) {
+        if let Some(rc) = snap {
+            if let Ok(s) = Rc::try_unwrap(rc) {
+                self.qsa_free.push(s);
+            }
+        }
+    }
+
+    fn alloc_qsa_snap(&mut self, e: &Engine, pos: usize) -> Result<QsaSnap> {
+        let need_nblk = e.card.qsa.as_ref().map_or(0, |q| (pos / crate::qsa::QSA_BLK).min(q.nblk as usize));
+        if let Some((idx, _)) = self
+            .qsa_free
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.cap_nblk >= need_nblk)
+            .min_by_key(|(_, s)| s.cap_nblk)
+        {
+            let mut s = self.qsa_free.swap_remove(idx);
+            s.pos = pos;
+            s.nblk = need_nblk;
+            return Ok(s);
+        }
+        let mut arena = e.host_arena.borrow_mut();
+        e.qsa_alloc_snap(pos, &mut arena)
+    }
+
     /// L-021: snapshot a resident sequence's armed QSA stream at `pos`. No snapshot is made for a
     /// disarmed stream (its block keys have a hole) or when the engine has no QSA indexer at all.
     fn qsa_snapshot(&mut self, e: &Engine, i: usize, pos: usize) -> Result<Option<Rc<QsaSnap>>> {
@@ -273,27 +302,22 @@ impl Kv {
         if !armed || (frontier as usize) < pos {
             return Ok(None);
         }
-        let reuse = self.seq(i).qsa.clone().filter(|s| s.pos == pos && Rc::strong_count(s) == 1);
+        let reuse = self.seq(i).qsa.clone().filter(|s| s.pos == pos && Rc::strong_count(s) == 2);
         let snap = match reuse {
-            Some(s) => (*s).clone(),
-            None => {
-                let mut arena = e.host_arena.borrow_mut();
-                e.qsa_alloc_snap(pos, &mut arena)?
-            }
+            Some(s) => s,
+            None => Rc::new(self.alloc_qsa_snap(e, pos)?),
         };
         e.qsa_save(r, &snap)?;
-        Ok(Some(Rc::new(snap)))
+        Ok(Some(snap))
     }
 
     /// L-021: copy a resident source's indexer stream into a new snapshot at a fork point.
-    fn qsa_snapshot_at(&self, e: &Engine, src: usize, pos: usize) -> Result<Rc<QsaSnap>> {
+    fn qsa_snapshot_at(&mut self, e: &Engine, src: usize, pos: usize) -> Result<Rc<QsaSnap>> {
         ensure!(e.qsa_enabled(), "QSA fork snapshot requested without --qsa");
         let r = self.seq(src).res.ok_or_else(|| anyhow::anyhow!("no resident QSA source for a fork at {pos}"))?;
         let (frontier, armed) = e.qsa_stream(r);
         ensure!(armed && frontier as usize >= pos, "source QSA stream not armed through {pos} (frontier {frontier})");
-        let mut arena = e.host_arena.borrow_mut();
-        let snap = e.qsa_alloc_snap(pos, &mut arena)?;
-        drop(arena);
+        let snap = self.alloc_qsa_snap(e, pos)?;
         e.qsa_save(r, &snap)?;
         Ok(Rc::new(snap))
     }
@@ -341,7 +365,9 @@ impl Kv {
                 if let Some(d) = c.dsnap {
                     self.dsnap_bytes -= d.bytes.len();
                 }
+                self.recycle_qsa(c.qsa);
             }
+            self.recycle_qsa(s.qsa);
             if let Some((_, d)) = s.dsnap_end {
                 self.dsnap_bytes -= d.bytes.len();
             }
@@ -402,10 +428,14 @@ impl Kv {
         let extra: Vec<u32> = s.pages.drain(keep.min(s.pages.len())..).collect();
         // L-014: checkpoints past the new length (and their drafter snapshots + host state slots) die with the positions
         let mut freed_slots = vec![];
+        let mut freed_qsa = vec![];
         s.ckpts.retain(|c| {
             if c.pos > len {
                 freed_dsnap += c.dsnap.as_ref().map_or(0, |d| d.bytes.len());
                 freed_slots.push(c.slot);
+                if let Some(q) = &c.qsa {
+                    freed_qsa.push(q.clone());
+                }
                 false
             } else {
                 true
@@ -414,9 +444,16 @@ impl Kv {
         if s.dsnap_end.as_ref().is_some_and(|(p, _)| *p > len) {
             freed_dsnap += s.dsnap_end.take().unwrap().1.bytes.len();
         }
+        // Bump generation on truncate so any pre-truncate async drafter snapshot or hot dseq tag is invalidated.
+        let ng = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        s.gen = ng;
         self.dsnap_bytes -= freed_dsnap;
         for slot in freed_slots {
             self.states.give(slot);
+        }
+        for q in freed_qsa {
+            self.recycle_qsa(Some(q));
         }
         for p in extra.into_iter().rev() {
             self.release(p);
