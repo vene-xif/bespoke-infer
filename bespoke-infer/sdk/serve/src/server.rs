@@ -1101,6 +1101,10 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
                 for ev in evs {
                     match ev {
                         Event::Reasoning(r) => {
+                            if *emitted_len < content_so_far.len() {
+                                let _ = etx.send(Ok(chunk(json!({"content": &content_so_far[*emitted_len..]}), None)));
+                                *emitted_len = content_so_far.len();
+                            }
                             let _ = etx.send(Ok(chunk(json!({"reasoning_content": r}), None)));
                         }
                         Event::Content(c) => {
@@ -1123,6 +1127,10 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respon
                             }
                         }
                         Event::ToolCall { name, arguments } => {
+                            if *emitted_len < content_so_far.len() {
+                                let _ = etx.send(Ok(chunk(json!({"content": &content_so_far[*emitted_len..]}), None)));
+                                *emitted_len = content_so_far.len();
+                            }
                             let call = openai_tool_call(*n_tool, &format!("call_{:x}", rand_id()), &name, &arguments);
                             *n_tool += 1;
                             let _ = etx.send(Ok(chunk(json!({"tool_calls": [call]}), None)));
