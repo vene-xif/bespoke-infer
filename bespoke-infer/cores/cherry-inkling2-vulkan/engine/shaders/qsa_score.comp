@@ -29,6 +29,7 @@ layout(push_constant, scalar) uniform P {
 layout(constant_id = 0) const uint QLAYER = 0u;
 
 const uint LSTRIDE = 2950160u;
+const uint QN_OFF = 2949120u;   // q_norm_w f32[128]
 const uint WH_OFF = 2950144u;   // w_head f32[4] (post-softplus)
 const float INV_SQRT128 = 0.08838834764831845f;
 
@@ -75,15 +76,17 @@ void main() {
         wh2 *= inversesqrt((SQR[2] + SQR[6] + SQR[10] + SQR[14]) * (1.0f / 128.0f) + 1e-6f);
         wh3 *= inversesqrt((SQR[3] + SQR[7] + SQR[11] + SQR[15]) * (1.0f / 128.0f) + 1e-6f);
     }
-    // this lane's fixed Q slice (dims 8w..8w+7 of every head) into registers
+    // this lane's fixed Q slice (dims 8w..8w+7 of every head) into registers, with trained q_norm_w gain
     const uint w16 = t & 15u;
     float q0[8], q1[8], q2[8], q3[8];
     [[unroll]]
     for (uint j = 0u; j < 8u; ++j) {
-        q0[j] = Q[w16 * 8u + j];
-        q1[j] = Q[128u + w16 * 8u + j];
-        q2[j] = Q[256u + w16 * 8u + j];
-        q3[j] = Q[384u + w16 * 8u + j];
+        const uint d = w16 * 8u + j;
+        const float gn = F32(p.w + uint64_t(QLAYER) * LSTRIDE + QN_OFF + uint64_t(d) * 4ul).v[0];
+        q0[j] = Q[d] * gn;
+        q1[j] = Q[128u + d] * gn;
+        q2[j] = Q[256u + d] * gn;
+        q3[j] = Q[384u + d] * gn;
     }
     const uint pos = row_pos(p.tick, r);
     const uint res = row_seq(p.tick, r);

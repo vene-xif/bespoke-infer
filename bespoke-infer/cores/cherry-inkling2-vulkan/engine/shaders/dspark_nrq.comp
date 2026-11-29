@@ -51,8 +51,8 @@ void main() {
     float sc = amax > 0.0 ? amax / 127.0 : 0.0;
     int qv = 0;
     if (sc > 0.0) {
-        float r0 = floor(v / sc + 0.5);
-        qv = int(clamp(r0, -127.0, 127.0));
+        float av = abs(v / sc);
+        qv = int(clamp(floor(av + 0.5), 0.0, 127.0)) * (v < 0.0 ? -1 : 1);
     }
     uint64_t row = p.kv + (uint64_t(slot) * 8u + h) * 136u;
     I8(row + 2u + g * 34u + l).v[0] = int8_t(qv);

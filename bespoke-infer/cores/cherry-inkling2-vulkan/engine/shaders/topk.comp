@@ -18,13 +18,15 @@ layout(push_constant, scalar) uniform P {
     uint vocab, nwg;
     uint stride;   // logits_dev row stride (vocab is the slice width; L-006 spec rows read past row 0)
 } p;
-#define SENT -3.402e38
+#define SENT uintBitsToFloat(0x7FC00000u)
 
 shared uint s_su[64];
 shared uint s_ci[64];
 
-// sortable u32: order-preserving map of the f32 bit pattern
+// sortable u32: order-preserving map of f32; NaN/SENT -> 0 (strictly below -Inf), -0.0 -> +0.0
 uint sortv(float v) {
+    if (isnan(v)) return 0u;
+    if (v == 0.0) v = 0.0;
     uint b = floatBitsToUint(v);
     return b ^ (b >> 31u != 0u ? 0xFFFFFFFFu : 0x80000000u);
 }
@@ -81,14 +83,17 @@ void main() {
         uint ob = (r * p.nwg + wg) * 32u;
         for (uint k = 0u; k < 32u; ++k) {
             float lv = v[0];
+            uint slv = sortv(lv);
             uint li = id[0];
             for (uint j = 1u; j < 13u; ++j) {
-                if (v[j] > lv || (v[j] == lv && id[j] < li)) {
+                uint sj = sortv(v[j]);
+                if (sj > slv || (sj == slv && id[j] < li)) {
                     lv = v[j];
+                    slv = sj;
                     li = id[j];
                 }
             }
-            if (((uint64_t(sortv(lv)) << 32u) | uint64_t(0xFFFFFFFFu - li)) == best_pair(sortv(lv), 0xFFFFFFFFu - li)) {
+            if (((uint64_t(slv) << 32u) | uint64_t(0xFFFFFFFFu - li)) == best_pair(slv, 0xFFFFFFFFu - li)) {
                 stf(p.part, uint64_t(ob + k), lv);
                 U32(p.pid).v[ob + k] = li;
                 for (uint j = 0u; j < 13u; ++j) {
@@ -106,14 +111,17 @@ void main() {
     }
     for (uint k = 0u; k < 32u; ++k) {
         float lv = v[0];
+        uint slv = sortv(lv);
         uint li = id[0];
         for (uint j = 1u; j < 8u; ++j) {
-            if (v[j] > lv || (v[j] == lv && id[j] < li)) {
+            uint sj = sortv(v[j]);
+            if (sj > slv || (sj == slv && id[j] < li)) {
                 lv = v[j];
+                slv = sj;
                 li = id[j];
             }
         }
-        if (((uint64_t(sortv(lv)) << 32u) | uint64_t(0xFFFFFFFFu - li)) == best_pair(sortv(lv), 0xFFFFFFFFu - li)) {
+        if (((uint64_t(slv) << 32u) | uint64_t(0xFFFFFFFFu - li)) == best_pair(slv, 0xFFFFFFFFu - li)) {
             stf(p.vals, uint64_t(r * 32u + k), lv);
             U32(p.ids).v[r * 32u + k] = li;
             for (uint j = 0u; j < 8u; ++j) {

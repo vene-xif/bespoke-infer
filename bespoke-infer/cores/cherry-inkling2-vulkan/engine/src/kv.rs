@@ -584,11 +584,15 @@ impl Kv {
             Some(s) => s,
             None => {
                 // reuse this sequence's oldest checkpoint slot
-                let s = self.seq_mut(i);
-                if s.ckpts.is_empty() {
+                if self.seq(i).ckpts.is_empty() {
                     return Ok(false);
                 }
-                s.ckpts.remove(0).slot
+                let c = self.seq_mut(i).ckpts.remove(0);
+                if let Some(d) = c.dsnap {
+                    self.dsnap_bytes -= d.bytes.len();
+                }
+                self.recycle_qsa(c.qsa);
+                c.slot
             }
         };
         let h = self.states.slice(slot, 1);
@@ -619,15 +623,20 @@ impl Kv {
             s.ckpts.sort_by_key(|c| c.pos);
         }
         let mut freed = vec![];
+        let mut freed_qsa = vec![];
         let mut drop_dsnap = 0usize;
         while self.seq(i).ckpts.len() > cap {
             let c = self.seq_mut(i).ckpts.remove(0);
             freed.push(c.slot);
             drop_dsnap += c.dsnap.map_or(0, |d| d.bytes.len());
+            freed_qsa.push(c.qsa);
         }
         self.dsnap_bytes -= drop_dsnap;
         for f in freed {
             self.states.give(f);
+        }
+        for q in freed_qsa {
+            self.recycle_qsa(q);
         }
         Ok(true)
     }
@@ -786,6 +795,7 @@ impl Kv {
                 if let Some(d) = c.dsnap {
                     self.dsnap_bytes -= d.bytes.len();
                 }
+                self.recycle_qsa(c.qsa);
                 c.slot
             }
         };
@@ -833,6 +843,7 @@ impl Kv {
                 if let Some(d) = c.dsnap {
                     self.dsnap_bytes -= d.bytes.len();
                 }
+                self.recycle_qsa(c.qsa);
                 true
             }
             None => false,
