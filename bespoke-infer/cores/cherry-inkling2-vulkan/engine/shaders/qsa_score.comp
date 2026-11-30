@@ -5,7 +5,8 @@
 // 1e6 (always kept; Strata semantics - the top-K selection then includes them); blocks at or past the
 // causal frontier are never scanned (ascending b, early return).
 // EXQW (CHERRY_QSA_EXCLUDE_QW, default ON): the attn_qsa recent window [kme, pos] is attended exactly
-// and unconditionally (attn_qsa.comp: QW = 1024, kme = (pos + 1 - QW) & ~31), so blocks >= kme >> 2 are
+// and unconditionally (attn_qsa.comp: QW = CHERRY_QSA_QW spec constant, default 1024,
+// kme = (pos + 1 - QW) & ~31), so blocks >= kme >> 2 are
 // NOT scored: scoring them only wastes K selection slots that qsa_sel would hand to blocks attn_qsa
 // then drops (attn_qsa.comp skips every selected block with 4*b >= kme).
 // L-017b roofline rewrite: one wavefront scores FOUR blocks per iteration. The wave splits into 4
@@ -33,7 +34,9 @@ layout(push_constant, scalar) uniform P {
 layout(constant_id = 0) const uint QLAYER = 0u;
 // window exclusion (see header): 1 = score only the remote blocks below the attn_qsa window
 layout(constant_id = 1) const uint EXQW = 1u;
-#define QW 1024u   // SP_WRECENT, identical to attn_qsa.comp
+// exact recent window in tokens (CHERRY_QSA_QW, engine.rs qsa_qw): identical to attn_qsa.comp /
+// qsa_sel.comp / attn_qsa_u.comp - the one kme arithmetic shared by all four shaders
+layout(constant_id = 2) const uint QW = 1024u;
 
 const uint LSTRIDE = 2950160u;
 const uint QN_OFF = 2949120u;   // q_norm_w f32[128]

@@ -42,14 +42,29 @@ pub const QSA_LAYER_BYTES: usize = 2_950_160;
 // (wq @0 f16, wk @2359296 f16, q_norm_w @2949120 f32, k_norm_w @2949632 f32, w_head @2950144 f32 - the shaders read these offsets)
 const QSA_WH_OFF: usize = 2_950_144;
 
+/// One `uhead` buffer (header + 4 entries per block budget) at selection budget `kblk` blocks:
+/// the single source of truth shared by the Qsa::new alloc and the cache_bytes pool arithmetic.
+pub fn uhead_bytes(kblk: u32) -> usize {
+    (8 + 4 * (4 * kblk as usize + 64)) * 4
+}
+
 #[derive(Clone, Copy)]
 pub struct QsaCfg {
-    /// selection budget in 4-token blocks (includes sink + local; Strata's budget_tokens/4)
+    /// per-layer selection budget in 4-token blocks, indexed by full-attention slot (vl
+    /// 5,11,...,47); includes sink + local (Strata's budget_tokens/4). CHERRY_QSA_K_PER_LAYER
+    /// overrides; the default is the uniform CHERRY_QSA_K value.
+    pub k: [u32; QSA_NFULL],
+    /// max layer budget = max(k): the `sel` row stride, the `uhead` sizing and every sizing gate
+    /// (union path, short-dense, PART_BYTES) read this, never a per-layer entry.
     pub kblk: u32,
     /// always-kept local blocks at the causal frontier
     pub local: u32,
     /// always-kept sink blocks at position 0
     pub sink: u32,
+    /// exact recent attention window in tokens (CHERRY_QSA_QW, default 1024 = SP_WRECENT): the
+    /// QW spec constant of qsa_score / qsa_sel / attn_qsa / attn_qsa_u and the WCH chunk math
+    /// (WCH = ceil((QW + 31) / 512), engine qsa_union_cap + attn_qsa_merge fold).
+    pub qw: u32,
 }
 
 /// Loaded indexers + per-resident-slot block-key caches, sized for one context capacity.
@@ -103,7 +118,10 @@ impl Qsa {
     /// Upload indexers and allocate all caches. `ctx` is the pool capacity in tokens; the caller
     /// sizes it so the KV pool still fits (the caches cost `(64 + 36 KiB) x 8 x nres` plus scores).
     pub fn new(g: &Gpu, s: &mut Arena, host: &[u8], nres: usize, ctx: usize, cfg: QsaCfg) -> Result<Qsa> {
-        ensure!((cfg.kblk as usize) > cfg.local as usize + cfg.sink as usize, "QSA budget {k} blocks <= sink+local", k = cfg.kblk);
+        // per-layer: every layer's budget must outpay the forced sink + local pins (I2)
+        for (i, &ki) in cfg.k.iter().enumerate() {
+            ensure!((ki as usize) > cfg.local as usize + cfg.sink as usize, "QSA budget layer {i} {ki} blocks <= sink+local");
+        }
         let nblk = (ctx / QSA_BLK) as u32;
         ensure!(nblk > 0, "QSA needs ctx >= {blk} tokens", blk = QSA_BLK);
         // indexers: upload the file's tensor region verbatim (header stripped). Own BAR-mapped arena
@@ -133,8 +151,7 @@ impl Qsa {
         // slot); a decode visit appends at most n/4 + 1 blocks per run, so the 64-entry window cannot
         // alias within one visit). L-017's 4-key attn3 mask buffer is gone: attn_qsa reads sel directly.
         let kps = s.alloc(g, nres * QSA_NFULL * 64 * 8 * QSA_DIDX * 4)?;
-        let max_entries = 4 * cfg.kblk as usize + 64;
-        let uhead = warena.alloc(g, (8 + 4 * max_entries) * 4)?;
+        let uhead = warena.alloc(g, uhead_bytes(cfg.kblk))?;
         let qargs = warena.alloc(g, 12)?;
         Ok(Qsa { cfg, nblk, warena, w, kc, kt, qi, score, sel, kps, uhead, qargs })
     }
@@ -148,7 +165,7 @@ impl Qsa {
             + 8 * QSA_NFULL * QSA_HIDX * QSA_DIDX * 4
             + 8 * QSA_NFULL * nblk * 4
             + 8 * QSA_NFULL * cfg.kblk as usize * 4
-            + 8 * (8 + 4 * (4 * cfg.kblk as usize + 64)) * 4
+            + uhead_bytes(cfg.kblk)   // uhead: one buffer, same formula as the Qsa::new alloc (was 8x over-count)
             + 12
             + nres * QSA_NFULL * 64 * 8 * QSA_DIDX * 4
     }
@@ -162,9 +179,30 @@ pub fn exclude_qw() -> bool {
     std::env::var("CHERRY_QSA_EXCLUDE_QW").map_or(true, |v| v.trim() != "0")
 }
 
+/// CHERRY_QSA_QW: the exact recent attention window in tokens, parsed once into QsaCfg.qw (the QW
+/// spec constant of the four QSA shaders). Clamped to [512, 2048], default 1024 (SP_WRECENT). The
+/// caller's ensure keeps the window + 32-token kme rounding inside the RING-sized tail ring -
+/// RING is the SWA sliding window, not this window; the check only trips if the two constants
+/// drift apart silently.
+pub fn qsa_qw() -> u32 {
+    std::env::var("CHERRY_QSA_QW").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024).clamp(512, 2048)
+}
+
+/// Parse one CHERRY_QSA_K_PER_LAYER value: 8 comma-separated block budgets, slot order =
+/// the full-attention layers (vl 5,11,17,23,29,35,41,47).
+fn parse_k_per_layer(v: &str) -> Result<[u32; QSA_NFULL]> {
+    let xs: Vec<u32> = v.split(',').filter_map(|s| s.trim().parse::<u32>().ok()).collect();
+    ensure!(xs.len() == QSA_NFULL, "CHERRY_QSA_K_PER_LAYER needs 8 comma integers, got {}: {v:?}", xs.len());
+    let mut k = [0u32; QSA_NFULL];
+    k.copy_from_slice(&xs);
+    Ok(k)
+}
+
 /// CHERRY_QSA / --qsa parsing: the path; budget/local/sink in blocks (CHERRY_QSA_K/_LOCAL/_SINK,
-/// defaults 512 / 64 / 4 = 2048 / 256 / 16 tokens, the artifact's distilled geometry). With
-/// CHERRY_QSA_EXCLUDE_QW on (default) `local` defaults to 0 instead of 64: the exact QW = 1024
+/// defaults 512 / 64 / 4 = 2048 / 256 / 16 tokens, the artifact's distilled geometry).
+/// CHERRY_QSA_K_PER_LAYER overrides the uniform budget per full-attention layer (8 comma values;
+/// `kblk` stays the max: sel stride + all sizing gates). CHERRY_QSA_QW sets the exact window.
+/// With CHERRY_QSA_EXCLUDE_QW on (default) `local` defaults to 0 instead of 64: the exact QW
 /// window already covers 4x more recent context than the distilled local tail, so forcing local
 /// blocks would only burn K budget on tokens the window attends exactly anyway.
 pub fn from_env() -> Result<Option<(std::path::PathBuf, QsaCfg)>> {
@@ -173,18 +211,55 @@ pub fn from_env() -> Result<Option<(std::path::PathBuf, QsaCfg)>> {
         return Ok(None);
     }
     let excl = exclude_qw();
+    let kdef = std::env::var("CHERRY_QSA_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512);
+    let k = match std::env::var("CHERRY_QSA_K_PER_LAYER") {
+        Ok(v) => parse_k_per_layer(&v)?,
+        Err(_) => [kdef; QSA_NFULL],
+    };
     let cfg = QsaCfg {
-        kblk: std::env::var("CHERRY_QSA_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512),
+        kblk: *k.iter().max().unwrap(),
+        k,
         local: std::env::var("CHERRY_QSA_LOCAL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if excl { 0 } else { 64 }),
         sink: std::env::var("CHERRY_QSA_SINK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4),
+        qw: qsa_qw(),
     };
     ensure!((64..=65536).contains(&cfg.kblk), "CHERRY_QSA_K {k} out of 64..65536 blocks", k = cfg.kblk);
+    for (i, &ki) in cfg.k.iter().enumerate() {
+        // union policy cap 2048; the non-union path is merge-safe to 8,152 but is not exposed
+        ensure!((64..=2048).contains(&ki), "QSA K[layer {i}] {ki} out of 64..2048 blocks (CHERRY_QSA_K / CHERRY_QSA_K_PER_LAYER)");
+    }
+    ensure!(cfg.qw + 32 <= crate::engine::RING as u32, "CHERRY_QSA_QW {} does not fit the {}-token tail ring", cfg.qw, crate::engine::RING);
     Ok(Some((std::path::PathBuf::from(path), cfg)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CHERRY_QSA_K_PER_LAYER parsing: profiles accept (whitespace tolerated); wrong count,
+    /// garbage entries and the empty string are rejected with the count in the message.
+    #[test]
+    fn k_per_layer_parsing() {
+        assert_eq!(parse_k_per_layer("768,384,480,384,480,384,480,736").unwrap(), [768, 384, 480, 384, 480, 384, 480, 736]);
+        assert_eq!(parse_k_per_layer(" 512 , 512 ,512,512, 512,512,512,512 ").unwrap(), [512; QSA_NFULL]);
+        assert_eq!(*parse_k_per_layer("1024,640,768,640,768,640,768,896").unwrap().iter().max().unwrap(), 1024);
+        for bad in ["512,512", "768,384,480,384,480,384,480,not", "", "512,512,512,512,512,512,512,512,736"] {
+            assert!(parse_k_per_layer(bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    /// uhead sizing is one formula shared by the alloc and the pool arithmetic (the accounting used
+    /// to 8x over-count it); absolute sizes match the K-cap audit: K=512 -> 33,824 B, K=2048 -> 132,128 B.
+    #[test]
+    fn uhead_sizing() {
+        assert_eq!(uhead_bytes(512), 33_824);
+        assert_eq!(uhead_bytes(1024), 66_592);
+        assert_eq!(uhead_bytes(2048), 132_128);
+        // cache arithmetic keys on the max (kblk): per-layer entries below it change nothing
+        let cfg = QsaCfg { k: [768, 384, 480, 384, 480, 384, 480, 736], kblk: 768, local: 0, sink: 4, qw: 2048 };
+        let uniform = QsaCfg { k: [768; QSA_NFULL], ..cfg };
+        assert_eq!(Qsa::cache_bytes(2, 131072, &cfg), Qsa::cache_bytes(2, 131072, &uniform));
+    }
 
     /// The shipped artifact validates; any mutation of the header or a w_head entry is rejected.
     #[test]

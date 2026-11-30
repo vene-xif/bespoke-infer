@@ -2801,3 +2801,113 @@ guard; every b.xq write remains an x_quant barrier-bracketed dispatch.
 No GPU run, no deploy, live service untouched (zero-GPU task). GPU gates before promoting the
 Q5_K / Q6_K wiring itself: A/B `CHERRY_MMV7_Q56_DOT4 = 0` vs default on `spec-check --widths
 0,1,3,7` + KL, then the AUX_PROF verify wall.
+
+## L-039 · QSA deep-context quality levers: per-layer K, CHERRY_QSA_QW, K-cap 2048 (zero-GPU, pending A/B)
+
+2026-11-30 (UTC). Steps 1-4 of `docs/plans/cherry-inkling2-qsa-deep-quality-plan.md`, plumbing only;
+defaults byte-identical to HEAD (uniform K, QW = 1024), the A/B (§7 of the plan) picks profiles later.
+
+### Wiring
+
+- **Per-layer K (`CHERRY_QSA_K_PER_LAYER`, 8 comma block budgets, slot order vl 5..47).**
+  `QsaCfg.k: [u32; 8]` + `kblk = max(k)` as the single `sel` row stride (I4: one word through
+  `qsa_sel` / `qsa_union` / `attn_qsa`); per-layer entry is a second push word (`k`/`nsel`), the
+  stride field is `kstride`. `qsa_sel.comp`: budget `p.k` bounds emission, the -1 pad now covers
+  `[min(s_pre, K), kstride)` - emission clamps writes at K but ranks past K, so a `s_pre`-anchored
+  pad would leave stale ids in `[K, s_pre)` (plan sketch gap; I1 wins). `qsa_union.comp`: gathers
+  `nsel` entries per row over the `kstride` stride, fail-closed adds `nsel == 0 || nsel > kstride`.
+  `attn_qsa.comp`: `n_sel = min(nblk_g, nsel)`, `kstride` is stride-only; push grows `nsel` + a pad
+  word keeping `uhead` 8-aligned (assert 144 -> 152 B). Engine pushes: `qsa_sel` 44 B, `qsa_union`
+  48 -> 52 B, `attn_qsa` 152 B (the plan's §8 asserts); non-union `qattn` uses the
+  per-layer `ki` and the exact window bound `QW + 31` (was `kblk` + the conservative 1056).
+- **Configurable QW (`CHERRY_QSA_QW`, clamped [512, 2048], default 1024).** `#define QW` becomes a
+  spec constant in all four shaders (id 2 in `qsa_score`/`qsa_sel`, id 6 in `attn_qsa`/`attn_qsa_u`);
+  WCH = ceil((QW+31)/512) replaces both hard-coded 3s: `qsa_union_cap(kblk, qw)` and the new
+  `wch` push word of `attn_qsa_merge` (`nu + wch` fold - a stale `+3` would silently drop the newest
+  window chunks at QW=2048). Window dispatch grid `(3,8,rows)` -> `(WCH,8,rows)`; merge push 52 -> 56 B.
+  `QsaCfg.qw` is the single parsed value (`qsa::qsa_qw()`), carried in every affected `g.pipe` spec.
+- **K cap 1024 -> 2048.** Union gate `qs.cfg.kblk <= 2048` (`engine.rs` plan_batch); the PART_BYTES
+  guard keeps calling `qsa_union_cap` with the MAX-layer K (§9), never a per-layer value. Every
+  per-layer entry (uniform included) is now capped at 2048 in `from_env` - `CHERRY_QSA_K` > 2048
+  (non-union only, never deployed) is deliberately closed off. Boot warns when `kblk > 1024`.
+- **Sink (Lever 4)** stays env-only (`CHERRY_QSA_SINK`); `Qsa::new` now enforces `k_i > sink+local`
+  per layer (I2), so a sink raise without raising every layer's K aborts at boot.
+- **cache_bytes / alloc share `uhead_bytes(kblk)`** - the pool arithmetic 8x over-counted `uhead`
+  (236 KiB at K=512); sizing math keyed on `kblk` = max, per-layer entries change nothing.
+- Boot log prints the per-layer vector, stride, union cap and qw (self-describing A/B logs).
+- Selftest: all QSA fixture pushes/specs updated; new fixtures - `qsa_sel` stride pad (histogram +
+  all-candidates paths, dirty row), `qsa_union` nsel < kstride with stale VALID ids past nsel,
+  nsel=0 fail-closed, and the K=2048 table (max_entries 8,256, U=8,192, nu=256).
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3` + `spirv-val --scalar-block-layout` on all six QSA shaders | green; spirv-dis offsets match the engine pushes exactly (`attn_qsa` uhead@144/152 B, `qsa_union` 52 B, `qsa_sel` 44 B, merge 56 B) |
+| `cargo build --release -p cherry-inkling2-vulkan` | clean, 0 warnings |
+| `cargo test` (workspace default members) | all green (14 engine tests incl. new `k_per_layer_parsing`, `uhead_sizing`) |
+| default-parity arithmetic (CPU) | `qsa_union_cap(k,1024) ==` old cap for all k in 64..2048; `ceil((4min(512,n)+QW+31+511)/512) ==` the old 1056 formula for all n; chunk table reproduces the plan's §2.3 rows (WCH 3/5, union 69/71 and 133/135, agg 7/9 and 11/13) |
+
+No GPU run, no deploy (zero-GPU task). GPU gates before enabling any lever (plan §7/§8):
+`selftest --filter kv` (new fixtures), `spec-check ref/long` 300/2040 W=0,1,3 (0 mismatches) and
+C0 == HEAD stream, then the quality A/B; K >= 1024 on `--ram-kv` is bandwidth-bound (§2.4), not a
+latency claim.
+
+## L-039c · QSA --ram-kv decode triple: attn_qsa axis hoist + short_dense ram cap + image-turn speculation (zero-GPU, pending A/B)
+
+2026-11-30 (UTC). The three --ram-kv decode-speed fixes, on the L-039 working tree (per-layer K /
+QW plumbing). No GPU run: verification is the compile gates plus bit-parity BY CONSTRUCTION.
+
+### 1. KVarN axis hoist in attn_qsa / attn_qsa_u (bit-identical)
+
+- Phase 1 K gather (both shaders): kvn_row8 refetched the tile axis base (cb) and the row's Ck
+  gauge inside EVERY iteration of the 16-iteration dim loop. cb + ck now load once per key; the
+  dim-specific Ak/Bk slices stay per-l via kvn_kaxes8; the dequant runs through kvn_unpack8 with
+  exactly kvn_row8's arguments - per-key values, multiplies and dot order unchanged.
+- Phase 3 V (both shaders): the thread owns dims 8l..8l+7 across the stride-16 key walk, so the V
+  tile's Cv slice (half its axis block) lives in two vec4 registers and reloads only when the VAD
+  tile address changes (attn3's cvc / prev_vd pattern); kvn_row8 refetched it per key before. The
+  window walk stays inside a tile for eight consecutive keys. v[e] = Cv[e] * (Av * q[e] + Bv) and
+  the accumulation order are kvn_row8's own (bit-identical).
+- Mechanism + numbers: per-key axis fetch at K=1024 + QW=1024 over the 8 kv heads is ~8 MiB of
+  axis reads per visit - past the 4 MiB L2, so on the host pool the tile lines came back over
+  PCIe. Per-tile fetching puts the working set under 1 MiB. The algebraic L-020a2 form is
+  deliberately NOT reused (it reorders per-key FP ops; attn3-only, KL-gated). kernel-kb:
+  records/2026-11-30_attn-qsa-kvarn-axis-hoist_attempt01.md.
+
+### 2. short_dense capped on --ram-kv (engine.rs plan_batch)
+
+short_dense (dense attn3 + indexer appends, no score/select/gather chain) fired up to depth
+4*kblk = 4096 keys at K=1024: 758-token image turns at ~3.3k depth were trapped in dense
+host-RAM attention. With `card.ram != 0` the bound becomes maxkeys <= min(qw, 4*kblk)
+(1024 default): past qw attn_qsa attends [kme, pos] + every block < kme - the SAME key set,
+exact while nblk_g <= nsel (depth <= 4K, uniform K) - through the faster compact-ID gather.
+The VRAM-pool arm keeps 4*kblk; CHERRY_QSA_SHORT=0 still disables short-dense entirely. The
+segment_cb host-pool bail comment now states the qw bound for host pools.
+
+### 3. DFlash-2 speculation on image turns (serve.rs attach)
+
+Dropped the L-010 veto `a.spans.is_empty()` from the attach gate. Audit (why it is safe):
+- dspark.rs DFlash-2 inject consumes the tap planes + ctl/tick addressing ONLY - no token ids,
+  no embeddings - so image rows inject as ordinary chronological rows of d.taps / d.kv.
+- While attached EVERY committed pass runs run_cands_spec(.., 1), the img_rows-carrying prefill
+  chunks included (tap_cap / d.inject are independent of has_img; has_img only switches the
+  embedding source, tap_cap flushes the deferred conv first), and the attach is gated by
+  fed == reused, so the drafter's stream starts at the reuse depth with no injection hole.
+- Verify batches (spec 2) never carry image rows: rounds begin only at fed >= prompt.len() and
+  build img_rows = vec![]; rollback / checkpoint / snapshot invariants are token-position based.
+The mid-prefill guard (fed == reused) and the hot/snapshot reuse-depth requirements stay.
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3` + `spirv-val --scalar-block-layout` (attn_qsa, attn_qsa_u) | green |
+| `cargo build --release -p cherry-inkling2-vulkan` | clean, 0 warnings |
+| `cargo test` (workspace) | all green (76 passed, 1 ignored = GPU arm) |
+
+No GPU run, no deploy (zero-GPU task). GPU gates before promoting: `selftest --filter kv`;
+QSA KL arms at 32k/131k byte-comparable to HEAD (the hoists are bit-identical by construction -
+any logit diff is a bug); spec-check ref/long W=0,1,3 with an image-prompt job attached (0
+mismatches, C0 == HEAD stream); then the --ram-kv K=1024 image-turn wall (the trapped turns
+switch to the gather arm, image turns gain the draft rounds).

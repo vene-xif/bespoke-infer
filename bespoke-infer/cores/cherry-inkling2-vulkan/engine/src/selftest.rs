@@ -2622,10 +2622,11 @@ fn attn_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice
 /// shift l / acc; the sel list itself moves keys in and out of the read set between the two runs).
 fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice) -> Result<usize> {
     use crate::engine::NMAX;
+    const QW: u32 = 1024; // the attn_qsa QW spec constant this fixture pins (engine default)
     let kvarn = f.kf >= 12;
     let slot = f.slot;
     let pos = f.nk - 1;
-    let kme = if pos + 1 > 1024 { (pos + 1 - 1024) & !31 } else { 0 };
+    let kme = if pos + 1 > QW as usize { (pos + 1 - QW as usize) & !31 } else { 0 };
     assert!(kme > 0 && kme >= 32, "fixture must place selected blocks below the window");
     let mut seed = 4242 + (f.kf as u64) * 29 + (f.slot as u64) * 3;
     let q: Vec<f32> = (0..3072).map(|_| lcg(&mut seed) * 3.0).collect();
@@ -2712,7 +2713,7 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
         let sel_s = arena.alloc(g, 8 * nsel * 4)?; // engine layout: sel[(row*8+slot)*kstride + i] - row 0, this slot
         sel_s.write(slot * nsel, sel);
         let part = arena.alloc(g, 8 * nch * 392 * 4)?;
-        let spec = [f.kf, f.vf, f.kbf, f.vbf, 512, 4];
+        let spec = [f.kf, f.vf, f.kbf, f.vbf, 512, 4, QW];
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
         let p = g.pipe("attn_qsa", &spec)?;
@@ -2720,9 +2721,10 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
             .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(tail_s.addr)
             .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel_s.addr)
             .u(NMAX as u32).u(slot as u32).u(40).u(1056)
-            .u(nsel as u32).u(nsel as u32).u(nch as u32).u(16)
+            .u(nsel as u32).u(nsel as u32).u(nsel as u32).u(nch as u32).u(16)
             .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
-            .f(scale).p(0u64);
+            .f(scale).u(0).p(0u64);
+        assert_eq!(push.0.len(), 152, "attn_qsa push layout");
         rec.dispatch(g, &p, &push, (nch as u32, 8, 1));
         rec.end(g)?;
         let fl = g.fence()?;
@@ -2847,10 +2849,11 @@ fn qsa_sel_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     let mut rec = Rec::new(g, false)?;
     rec.begin(g, false)?;
     // EXQW = 0: this L-021c case scores/selects the raw 513-block row (window exclusion would cap
-    // the 2052-pos row at kme >> 2 = 256 candidates and take the dense path)
-    let p = g.pipe("qsa_sel", &[0u32, 0u32])?;
+    // the 2052-pos row at kme >> 2 = 256 candidates and take the dense path); QW spec = engine default
+    let p = g.pipe("qsa_sel", &[0u32, 0u32, 1024u32])?;
     let push = Push::new().p(score.addr).p(sel.addr).p(tick.addr)
-        .u(nblk).u(k).u(1u32).u(1u32);   // score, sel, tick, nblk, K, slot, ncap
+        .u(nblk).u(k).u(k).u(1u32).u(1u32);   // score, sel, tick, nblk, K, kstride, slot, ncap
+    assert_eq!(push.0.len(), 44, "qsa_sel push layout");
     rec.dispatch(g, &p, &push, (1, 1, 1));
     rec.end(g)?;
     let fl = g.fence()?;
@@ -2894,7 +2897,7 @@ fn qsa_sel_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
         let push = Push::new().p(score2.addr).p(sel2.addr).p(tick2.addr)
-            .u(nb).u(kk).u(1u32).u(1u32);
+            .u(nb).u(kk).u(kk).u(1u32).u(1u32);
         rec.dispatch(g, &p, &push, (1, 1, 1));
         qsa_submit(g, &mut rec)?;
         let got2 = sel2.read::<i32>(0, 8 * kk as usize);
@@ -2905,6 +2908,51 @@ fn qsa_sel_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
                 eprintln!("  qsa_sel D-DET: first {:?}, want {:?}", &picked2[..8], &want[..8]);
             }
             break;
+        }
+    }
+    // Per-layer K (I1): a layer budget K < row stride kstride must leave the WHOLE stride row
+    // defined: ids in [0, min(ncand, K)), -1 everywhere else. Both selection paths are checked on
+    // a dirty row (0x5A5A stale ids must never survive past the budget).
+    let stride = 768u32;
+    let sel3 = arena.alloc(g, 8 * stride as usize * 4)?;
+    sel3.write(0, &vec![0x5A5Ai32; 8 * stride as usize]);
+    {
+        // histogram path: ncand = 600 > K = 512 - first 512 entries are the D-DET list, [512, 768) all -1
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = Push::new().p(score2.addr).p(sel3.addr).p(tick2.addr)
+            .u(nb).u(kk).u(stride).u(1u32).u(1u32);
+        rec.dispatch(g, &p, &push, (1, 1, 1));
+        qsa_submit(g, &mut rec)?;
+        let row = sel3.read::<i32>(stride as usize, stride as usize);   // row 0, slot 1
+        if row[..kk as usize] != want[..] || row[kk as usize..].iter().any(|&v| v != -1) {
+            bad += 1;
+            eprintln!("  qsa_sel stride pad (hist): first {:?}, pad {:?}", &row[..4], &row[kk as usize..kk as usize + 4]);
+        }
+    }
+    {
+        // all-candidates path: ncand = 100 <= K = 512 - ids [0, 100), [100, 768) all -1
+        let nb2 = 100u32;
+        let score4 = arena.alloc(g, nb2 as usize * 4)?;
+        score4.write(0, &vec![1.0f32; nb2 as usize]);
+        let mut tickw4 = vec![0u32; 16 + 12];
+        tickw4[0] = 1; tickw4[1] = 1;
+        tickw4[16 + 1] = 4 * nb2 - 1;
+        tickw4[16 + 2] = 4 * nb2 - 1;
+        tickw4[16 + 4] = 1;
+        let tick4 = arena.alloc(g, tickw4.len() * 4)?;
+        tick4.write(0, &tickw4);
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = Push::new().p(score4.addr).p(sel3.addr).p(tick4.addr)
+            .u(nb2).u(kk).u(stride).u(1u32).u(1u32);
+        rec.dispatch(g, &p, &push, (1, 1, 1));
+        qsa_submit(g, &mut rec)?;
+        let row = sel3.read::<i32>(stride as usize, stride as usize);
+        let want4: Vec<i32> = (0..nb2 as i32).collect();
+        if row[..nb2 as usize] != want4[..] || row[nb2 as usize..].iter().any(|&v| v != -1) {
+            bad += 1;
+            eprintln!("  qsa_sel stride pad (all-cand): first {:?}, pad {:?}", &row[..4], &row[nb2 as usize..nb2 as usize + 4]);
         }
     }
     eprintln!("{:9} D-DET mismatches {} {}", "qsa_sel", bad, if bad == 0 { "ok" } else { "FAIL" });
@@ -2931,17 +2979,19 @@ fn qsa_union_scan_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     let qargs = arena.alloc(g, 12)?;
     let tick = arena.alloc(g, 64)?;
     tick.write(0, &[4u32, 1, 4, 0]);
-    let run = |nrow: u32, nblk: u32| -> Result<(Vec<u32>, Vec<u32>)> {
+    // nsel = the per-layer gather budget (stride stays k): engine pushes (nblk, kstride, nsel, slot, nrow)
+    let run_ns = |nrow: u32, nblk: u32, nsel: u32| -> Result<(Vec<u32>, Vec<u32>)> {
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
         let p = g.pipe("qsa_union", &[])?;
         let push = Push::new().p(sel.addr).p(uhead.addr).p(qargs.addr).p(tick.addr)
-            .u(nblk).u(k).u(0).u(nrow);
-        assert_eq!(push.0.len(), 48, "qsa_union push layout");
+            .u(nblk).u(k).u(nsel).u(0).u(nrow);
+        assert_eq!(push.0.len(), 52, "qsa_union push layout");
         rec.dispatch(g, &p, &push, (1, 1, 1));
         qsa_submit(g, &mut rec)?;
         Ok((uhead.read::<u32>(0, 8 + max_entries), qargs.read::<u32>(0, 3)))
     };
+    let run = |nrow: u32, nblk: u32| run_ns(nrow, nblk, k);
     let mut bad = 0usize;
     let rows = [
         vec![3i32, 7, 11],
@@ -3056,6 +3106,60 @@ fn qsa_union_scan_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         bad += 1;
         eprintln!("  qsa_union empty: U/nu {}/{} args {:?}", ue[0], ue[1], ae);
     }
+    // Per-layer K: the gather reads exactly nsel entries per row; stale VALID ids in [nsel, kstride)
+    // must stay out of the union (engine-side counterpart of the qsa_sel I1 pad).
+    let mut sw2 = vec![-1i32; 8 * 4 * k as usize];
+    for r in 0..4usize {
+        for j in 0..8usize { sw2[r * 8 * k as usize + j] = (r * 8 + j) as i32; }       // gathered
+        for j in 8..32usize { sw2[r * 8 * k as usize + j] = (8 + j) as i32; }         // stale VALID ids past nsel (16..39 < nblk), ignored
+    }
+    sel.write(0, &sw2);
+    let (un, an) = run_ns(4, nblk, 8)?;
+    let mut ns_ok = un[0] == 32 && un[1] == 1 && an == [1, 8, 1];
+    for b in 0..32u32 {
+        ns_ok &= un[8 + b as usize] == ((((1u32 << (b / 8)) << 16) | b));
+    }
+    if !ns_ok {
+        bad += 1;
+        eprintln!("  qsa_union nsel<kstride: U/nu {}/{} args {:?}, first {:?}", un[0], un[1], an, &un[8..10]);
+    }
+    let (u0, a0) = run_ns(4, nblk, 0)?;   // nsel = 0 divides the gather: must fail closed
+    if u0[0] != 0 || u0[1] != 0 || a0 != [0, 8, 1] {
+        bad += 1;
+        eprintln!("  qsa_union nsel=0: fail-closed header {:?} args {:?}", &u0[..2], a0);
+    }
+    // K ceiling lift to 2048: max_entries = 4*2048+64 = 8,256; 4 rows x 2048 distinct blocks union
+    // to U = 8,192 (one row each), nu = 256, qargs grid = nu (the bitmap / LDS arithmetic at depth).
+    {
+        let k2 = 2048u32;
+        let me2 = 4 * k2 as usize + 64;
+        let sel2 = arena.alloc(g, 8 * 4 * k2 as usize * 4)?;
+        let uh2 = arena.alloc(g, (8 + 4 * me2) * 4)?;
+        let qa2 = arena.alloc(g, 12)?;
+        let mut w = vec![-1i32; 8 * 4 * k2 as usize];
+        for r in 0..4usize {
+            for j in 0..k2 as usize { w[r * 8 * k2 as usize + j] = (r * k2 as usize + j) as i32; }
+        }
+        sel2.write(0, &w);
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("qsa_union", &[])?;
+        let push = Push::new().p(sel2.addr).p(uh2.addr).p(qa2.addr).p(tick.addr)
+            .u(4 * k2).u(k2).u(k2).u(0).u(4);
+        assert_eq!(push.0.len(), 52, "qsa_union push layout");
+        rec.dispatch(g, &p, &push, (1, 1, 1));
+        qsa_submit(g, &mut rec)?;
+        let u = uh2.read::<u32>(0, 8 + me2);
+        let a = qa2.read::<u32>(0, 3);
+        let mut ok = u[0] == 8192 && u[1] == 256 && a == [256, 8, 1];
+        for i in (0..8192usize).step_by(512) {   // ascending entries, row r = block / 2048
+            ok &= u[8 + i] == ((1u32 << (i / 2048)) << 16 | i as u32);
+        }
+        if !ok {
+            bad += 1;
+            eprintln!("  qsa_union K=2048: U/nu {}/{} args {:?}, e0 {:#x}", u[0], u[1], a, u[8]);
+        }
+    }
     eprintln!("{:9} scan/guards mismatches {} {}", "qsa_union", bad, if bad == 0 { "ok" } else { "FAIL" });
     Ok(bad)
 }
@@ -3080,15 +3184,17 @@ fn qsa_fold(part: &[f32], stride: usize, nc: usize, r: usize, g: usize, h: usize
 fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail_s: &gpu::Slice, bkv_s: &gpu::Slice) -> Result<usize> {
     use crate::engine::NMAX;
     use std::collections::{BTreeMap, BTreeSet};
+    const QW: u32 = 1024; // the QW spec constant this fixture pins (engine default)
+    const WCH: usize = ((QW as usize + 31) + 511) / 512; // window chunks: qsa_union_cap / merge fold / window grid
     let n = 4usize;
     let k = 128u32;
     let slot = f.slot;
     let pos0 = f.nk - n;
-    let kme = |pos: usize| if pos + 1 > 1024 { (pos + 1 - 1024) & !31 } else { 0 };
+    let kme = |pos: usize| if pos + 1 > QW as usize { (pos + 1 - QW as usize) & !31 } else { 0 };
     let nblk = f.nk.div_ceil(4) as u32;
     let max_entries = 4 * k as usize + 64;
-    let nch_cap = max_entries.div_ceil(32) + 3;
-    let nch_base = (4 * k as usize + 1056 + 511) / 512;
+    let nch_cap = max_entries.div_ceil(32) + WCH;
+    let nch_base = (4 * k as usize + QW as usize + 31 + 511) / 512;
     let mut seed = 9000 + f.kf as u64 * 31 + f.slot as u64;
     let q: Vec<f32> = (0..n * 3072).map(|_| lcg(&mut seed) * 3.0).collect();
     let qs = arena.alloc(g, q.len() * 4)?;
@@ -3137,15 +3243,15 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
     part_u.write(0, &vec![0f32; n * 8 * nch_cap * 392]);
     let att_b = arena.alloc(g, n * 3072 * 4)?;
     let att_u = arena.alloc(g, n * 3072 * 4)?;
-    let spec = [f.kf, f.vf, f.kbf, f.vbf, 512, 4];
+    let spec = [f.kf, f.vf, f.kbf, f.vbf, 512, 4, QW];
     let scale = 0.1f32;
-    let qsa_push = |kstride: u32, nch: u32, uhead: u64| {
+    let qsa_push = |kstride: u32, nsel: u32, nch: u32, uhead: u64| {
         let push = Push::new()
             .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part_u.addr).p(tick.addr).p(tail_s.addr)
             .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel.addr)
-            .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk).u(kstride).u(nch).u(16)
-            .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32).f(scale).p(uhead);
-        assert_eq!(push.0.len(), 144, "attn_qsa push layout");
+            .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk).u(kstride).u(nsel).u(nch).u(16)
+            .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32).f(scale).u(0).p(uhead);
+        assert_eq!(push.0.len(), 152, "attn_qsa push layout");
         push
     };
 
@@ -3157,14 +3263,14 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
         let mut push = Push::new()
             .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part_b.addr).p(tick.addr).p(tail_s.addr)
             .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel.addr)
-            .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk).u(k).u(nch_base as u32).u(16)
-            .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32).f(scale).p(0u64);
-        assert_eq!(push.0.len(), 144, "attn_qsa baseline push layout");
+            .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk).u(k).u(k).u(nch_base as u32).u(16)
+            .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32).f(scale).u(0).p(0u64);
+        assert_eq!(push.0.len(), 152, "attn_qsa baseline push layout");
         rec.dispatch(g, &p, &push, (nch_base as u32, 8, n as u32));
         let pm = g.pipe("attn_qsa_merge", &[])?;
         push = Push::new().p(part_b.addr).p(att_b.addr).p(tick.addr).p(gate.addr)
-            .p(0u64).u(nch_base as u32).u(0).u(0);
-        assert_eq!(push.0.len(), 52, "attn_qsa_merge baseline push layout");
+            .p(0u64).u(nch_base as u32).u(0).u(0).u(WCH as u32);
+        assert_eq!(push.0.len(), 56, "attn_qsa_merge baseline push layout");
         rec.dispatch(g, &pm, &push, (n as u32, 24, 1));
         qsa_submit(g, &mut rec)?;
     }
@@ -3174,11 +3280,11 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
         rec.begin(g, false)?;
         let pu = g.pipe("qsa_union", &[])?;
         let push = Push::new().p(sel.addr).p(uhead.addr).p(qargs.addr).p(tick.addr)
-            .u(nblk).u(k).u(slot as u32).u(n as u32);
-        assert_eq!(push.0.len(), 48, "qsa_union push layout");
+            .u(nblk).u(k).u(k).u(slot as u32).u(n as u32);
+        assert_eq!(push.0.len(), 52, "qsa_union push layout");
         rec.dispatch(g, &pu, &push, (1, 1, 1));
         rec.barrier(g);
-        let pua = g.pipe("attn_qsa_u", &[f.kf, f.vf, f.kbf, f.vbf, 32, 4])?;
+        let pua = g.pipe("attn_qsa_u", &[f.kf, f.vf, f.kbf, f.vbf, 32, 4, QW])?;
         let push = Push::new()
             .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part_u.addr)
             .p(tick.addr).p(tail_s.addr).p(f.page_bytes as u64).p(f.slot_off as u64)
@@ -3188,11 +3294,11 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
         assert_eq!(push.0.len(), 148, "attn_qsa_u push layout");
         rec.dispatch_indirect(g, &pua, &push, &qargs);
         let pw = g.pipe("attn_qsa", &spec)?;
-        rec.dispatch(g, &pw, &qsa_push(0, nch_cap as u32, uhead.addr), (3, 8, n as u32));
+        rec.dispatch(g, &pw, &qsa_push(0, 0, nch_cap as u32, uhead.addr), (WCH as u32, 8, n as u32));
         let pm = g.pipe("attn_qsa_merge", &[])?;
         let push = Push::new().p(part_u.addr).p(att_u.addr).p(tick.addr).p(gate.addr)
-            .p(uhead.addr).u(nch_cap as u32).u(0).u(0);
-        assert_eq!(push.0.len(), 52, "attn_qsa_merge union push layout");
+            .p(uhead.addr).u(nch_cap as u32).u(0).u(0).u(WCH as u32);
+        assert_eq!(push.0.len(), 56, "attn_qsa_merge union push layout");
         rec.dispatch(g, &pm, &push, (n as u32, 24, 1));
         qsa_submit(g, &mut rec)
     };
@@ -3203,7 +3309,7 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
     let att1 = att_u.read::<f32>(0, n * 3072);
     let base = part_b.read::<f32>(0, n * 8 * nch_base * 392);
     let att_base = att_b.read::<f32>(0, n * 3072);
-    let nc = uh[1] as usize + 3;
+    let nc = uh[1] as usize + WCH;
     let mut bad = 0usize;
     if uh[0] as usize > max_entries || uh[1] as usize > max_entries.div_ceil(32)
         || nc > nch_cap || qa != [uh[1], 8, 1] {

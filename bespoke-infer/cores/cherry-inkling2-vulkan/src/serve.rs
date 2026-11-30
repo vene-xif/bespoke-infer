@@ -409,10 +409,16 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
         // No snapshot matching the reuse depth (or an image job / logit-constraint job): plain decode as before.
         if e.borrow().has_draft() && e.borrow().spec.is_none() && o.spec_w > 0 && active.len() == 1 && e.borrow().topk {
             let a = &active[0];
-            // L-010: image rows come from the injection path; the speculative buckets carry no images -> never attach
+            // L-039c: the L-010 image veto is lifted - attach is safe for image turns. The drafter is fed
+            // purely by the target's tap planes (dspark.rs inject reads d.taps + the tick, never token
+            // identities or embeddings), and while attached EVERY committed pass runs run_cands_spec(.., 1)
+            // - the prefill chunks carrying img_rows included: tap_cap / d.inject are independent of
+            // has_img, image rows are ordinary chronological rows of the tap / drafter-KV streams.
+            // Verify buckets carry no images: rounds start at fed >= prompt.len() and build
+            // img_rows = vec![] batches, so only drafted text rows are ever verified.
             // fed == reused: nothing of this turn's new prompt has been forwarded yet (mid-prefill attach
             // would leave an injection hole below the fed frontier)
-            if a.fed == a.reused && cands_ok(a) && a.spans.is_empty() && a.reused < e.borrow().draft_ctx() && kv.seq(a.seq).res.is_some() {
+            if a.fed == a.reused && cands_ok(a) && a.reused < e.borrow().draft_ctx() && kv.seq(a.seq).res.is_some() {
                 // Always drain any in-flight D2H drafter snapshot before inspecting/restoring d.kv.
                 finish_dsnap(&e.borrow(), &mut kv, &mut pending_dsnap)?;
                 let (seq, sgen, reused, res) = (a.seq, kv.seq(a.seq).gen, a.reused, kv.seq(a.seq).res.unwrap());

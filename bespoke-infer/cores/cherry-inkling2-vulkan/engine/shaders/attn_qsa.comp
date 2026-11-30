@@ -2,19 +2,22 @@
 // L-017b: QSA compact block-ID gather attention (plan Stage 17b): the decoder-side replacement for
 // attn3's whole-context spm scan + qsa_mask. ONE DISPATCH OF A DEPTH-INVARIANT GRID over exactly the
 // keys the trained indexer selected:
-//   - the compact selected-block list sel[(row*8+slot)*K + i] (qsa_sel output: sink + top-K remote +
-//     local blocks, in emission order, valid exactly for i < n_sel = min(nblk_g, K)), as 4-key slots, then
+//   - the compact selected-block list sel[(row*8+slot)*kstride + i] (qsa_sel output: sink + top-K
+//     remote + local blocks, in emission order, valid exactly for i < n_sel = min(nblk_g, nsel),
+//     stride kstride = max-layer budget, gather budget nsel = this layer's budget), as 4-key slots, then
 //   - the exact window [kwin, pos]: keys >= kme (SP_WRECENT-window, identical to attn3's spm path) union
 //     the incomplete tail block (kwin = max(kme, 4*nblk_g) - no overlap with the sel blocks).
 // Grid (nch, 8, rows): workgroup (c, g, r) computes keys [c*CK, c*CK+CK) of that list - CK = KMAX keys
 // (spec 4) - and writes ONE attn3-shape partial (max / sum / 3 x 128 acc at ((r*8+g)*nch + c)*392 of the
-// part buffer) that attn_qsa_merge folds with the sink logit. nch = ceil((4*min(K, nblk_g_max) + 3)/CK)
+// part buffer) that attn_qsa_merge folds with the sink logit. nch =
+// ceil((4*min(nsel, nblk_g_max) + QW + 31)/CK)
 // is constant per visit: the work is O(K) regardless of depth (32k or 512k), and every unselected KV
 // row is never read (that is the PCIe win on the host-resident pool).
 // Key sources exactly as attn3 (L-020a4: every source attn3 can see - the engine gate qsa_slot_ok
 // and the arming check agree on what this kernel decodes): key < sealed from the pool pages (block
-// formats, or KVarN tiles decoded with the portable kvn_row8 loader - attn3's per-tile LDS axis
-// staging cannot index a scattered sel[] gather), sealed <= key < base from the bf16 tail ring
+// formats, or KVarN tiles decoded with the portable per-key loaders - attn3's per-tile LDS axis
+// staging cannot index a scattered sel[] gather; L-039c hoists the per-key/per-tile axis loads,
+// bit-identically, see the phase 1 / phase 3 comments), sealed <= key < base from the bf16 tail ring
 // (exact; the seal frontier is held back by seal_lag <= tail_cap - 640, and every selected key is
 // below the always-exact window kme, so no selected sealed key falls outside the ring), key >= base
 // from the batch planes. The pool pages may be the pinned host arena (L-017 Phase B): Cache.base is
@@ -24,16 +27,18 @@
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t q, tab, bkv, base, part, tick, tail, page_bytes, slot_off, sealed, sel;
-    uint nmax, slot, nsw, ring, nblk, kstride, nch;
+    uint nmax, slot, nsw, ring, nblk, kstride, nsel, nch;
     uint extent, tail_cap, tslot, tres;
     float scale;
+    uint pad;              // keeps uhead 8-byte aligned (engine push asserts 152 B)
     uint64_t uhead;
 } p;
 // KQ / VQ / KVB / VVB (constant_id 0..3) come from kv.glsl, exactly as in attn3.
 layout(constant_id = 4) const uint KMAX = 512u; // keys per split chunk (a multiple of 256)
 layout(constant_id = 5) const uint NSUB = 4u;   // subgroups per workgroup (wave size / 64): sizes acc2
 
-#define QW 1024u   // SP_WRECENT (the always-exact recent window of attn3's masked path)
+// exact recent window in tokens (CHERRY_QSA_QW): identical to qsa_score.comp / qsa_sel.comp
+layout(constant_id = 6) const uint QW = 1024u;
 
 shared vec4 QS[3][32];
 shared float S[3][KMAX];
@@ -71,13 +76,14 @@ void main() {
     //   - every selected block's keys BELOW kme (blocks at/past the window boundary contribute nothing
     //     here - their keys come from the window, each key exactly once), and
     //   - the exact window [kme, pos] (attn3's always-read recent region, which also covers the 0..3
-    //     tail keys of the incomplete block). Worst case 4K + 1055 keys: the engine caps the splits.
+    //     tail keys of the incomplete block). Worst case 4*nsel + QW + 31 keys: the engine caps the splits.
     uint nblk_g = min((pos + 1u) >> 2, p.nblk);
-    uint n_sel = min(nblk_g, p.kstride);
+    uint n_sel = min(nblk_g, p.nsel);   // p.nsel = this layer's budget; p.kstride is only the row stride
     uint kme = pos + 1u > QW ? (pos + 1u - QW) & ~31u : 0u;
     uint total = 4u * n_sel + (pos + 1u - kme);
     uint s0 = c * KMAX;
-    // L-024c window-only mode: kstride == 0 and uhead != 0 means partial chunks nu .. nu+2.
+    // L-024c window-only mode: kstride == 0 and uhead != 0 means partial chunks nu .. nu+WCH-1
+    // (WCH = ceil((QW + 31) / 512), engine's qsa_union_cap window term and the merge fold count).
     uint wbase = (p.kstride == 0u && p.uhead != 0u) ? GU32(p.uhead).v[1] : 0u;
     if (c + wbase >= p.nch) {
         // past-end chunk: the zero-partial slot is c + wbase, exactly as in dst below - the
@@ -114,14 +120,24 @@ void main() {
         if (valid) {
             float d0 = 0.0, d1 = 0.0, d2 = 0.0;
             if (key >= 128u && key < sealed && kvn_fmt(KQ)) {
-                // L-020a4: KVarN pool tile, portable per-key loader (kvn_row8 fetches the tile's
-                // axis once per 8-dim group and reuses them across the three query heads; attn3's
-                // per-tile LDS axis staging indexes consecutive tiles, meaningless for a gather)
+                // L-020a4: KVarN pool tile, portable per-key loader; attn3's per-tile LDS axis
+                // staging indexes consecutive tiles, meaningless for a gather. L-039c axis hoist:
+                // the tile axis base cb and the row's Ck gauge are per-KEY constants - kvn_row8
+                // refetched both inside every iteration of the 16-iteration dim loop (16x the Ck
+                // reads per key). The Ak/Bk slices fetched by kvn_kaxes8 are dim-specific and stay
+                // per-l; the dequant runs through kvn_unpack8 with exactly kvn_row8's arguments,
+                // so every value, multiply and accumulation order is unchanged (bit-identical).
                 uint64_t tl = kvn_tile(cc, pt, 0u, key, g);
                 uint crow = key & 127u;
+                uint64_t cb = tl + uint64_t(2048u * kv_nbits(KQ));
+                float ck = f16_at(cb + 768u + crow * 2u);   // Ck[t]: the row's gauge, ONE load
                 for (uint l = 0u; l < 16u; ++l) {
+                    vec4 aka, bka, akb, bkb;
+                    kvn_kaxes8(KQ, tl, l, aka, bka, akb, bkb);
+                    uint xw;
+                    uvec4 w = kvn_codes8(KQ, tl, crow, l, xw);
                     float v[8];
-                    kvn_row8(KQ, tl, crow, l, true, v);
+                    kvn_unpack8(KQ, tl, crow, l, true, w, xw, aka, bka, akb, bkb, ck, 0.0, 0.0, v);
                     vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
                     d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
                     d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
@@ -281,6 +297,15 @@ void main() {
     barrier();
     // phase 3: V accumulation, thread (grp, l): dims 8l .. 8l + 7 of all three heads, keys grp + 16 u
     uint grp = t >> 4, l = t & 15u;
+    // L-039c: hoisted V-tile channel scales (attn3's cvc / prev_vd pattern): the thread owns dims
+    // 8l..8l+7 for the whole chunk, so Cv - half of each V tile's axis block - refetched per key
+    // before (kvn_row8 is self-contained); at K=1024 + QW that is ~8 MiB of axis reads per visit,
+    // the 4 MiB L2 overflow that turned host-pool gather reads into repeated PCIe traffic. Reload
+    // only when the streamed key crosses into a new 128-key tile (the stride-16 walk stays inside
+    // one tile for eight consecutive exact-window keys). Same values, same v[e] = Cv[e] * (Av *
+    // q[e] + Bv) and the same accumulation order as kvn_row8 (bit-identical).
+    vec4 cva = vec4(0.0), cvb = vec4(0.0);
+    uint64_t prev_vd = ~0ul;
     float a[3][8];
     [[unroll]] for (uint h = 0u; h < 3u; ++h)
         [[unroll]] for (uint e = 0u; e < 8u; ++e) a[h][e] = 0.0;
@@ -296,7 +321,19 @@ void main() {
         } else if (mode == 2u) {
             // KVarN tile: the row-in-tile index is the key's position inside its 128-key tile
             uint crow = qsa_key(s0 + j, n_sel, kme, selb) & 127u;
-            kvn_row8(VQ, vd, crow, l, false, vf);
+            uint64_t vcb = vd + uint64_t(2048u * kv_nbits(VQ));
+            if (vd != prev_vd) {   // tile change: reload this thread's Cv slice from the new tile
+                cva = V4(vcb + l * 32u).v[0];
+                cvb = V4(vcb + l * 32u + 16u).v[0];
+                prev_vd = vd;
+            }
+            float av = f16_at(vcb + 512u + crow * 2u), bv = f16_at(vcb + 768u + crow * 2u);
+            uint xw;
+            uvec4 w = kvn_codes8(VQ, vd, crow, l, xw);
+            uint q[8];
+            kvn_codes_q(VQ, l, w, xw, q);
+            float cf[8] = float[8](cva.x, cva.y, cva.z, cva.w, cvb.x, cvb.y, cvb.z, cvb.w);
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) vf[e] = cf[e] * (av * float(q[e]) + bv);
         } else {
             kv_row8(kv_fmt_bb(1u), vd, vd + (VSC[j] & ((1u << 30) - 1u)), l, vf);
         }

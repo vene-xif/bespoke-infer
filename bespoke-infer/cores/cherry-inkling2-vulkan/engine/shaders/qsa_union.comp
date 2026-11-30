@@ -7,7 +7,8 @@ layout(push_constant, scalar) uniform P {
     uint64_t qargs;
     uint64_t tick;
     uint nblk;
-    uint k;
+    uint kstride;  // sel row stride = max-layer budget Kmax (cfg.kblk)
+    uint nsel;     // this layer's gather budget (CHERRY_QSA_K_PER_LAYER entry) <= kstride
     uint slot;
     uint nrow;
 } p;
@@ -21,9 +22,10 @@ shared uint wmax, sU, snu; // 12 B
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
-    const uint max_entries = 4u * p.k + 64u;
+    const uint max_entries = 4u * p.kstride + 64u;
     if (p.nrow < 2u || p.nrow > 4u || p.nblk == 0u || p.nblk > 65536u ||
-        p.k == 0u || p.k > 65536u || p.slot >= 8u) {
+        p.kstride == 0u || p.kstride > 65536u || p.nsel == 0u || p.nsel > p.kstride ||
+        p.slot >= 8u) {
         if (tid == 0u) {
             U32(p.uhead).v[0] = 0u; U32(p.uhead).v[1] = 0u;
             U32(p.qargs).v[0] = 0u; U32(p.qargs).v[1] = 8u; U32(p.qargs).v[2] = 1u;
@@ -36,10 +38,12 @@ void main() {
     barrier();
 
     // Every thread gathers its share of sel[]; wmax bounds the word scan without a new push arg.
-    const uint total = p.nrow * p.k;
+    // Only the first nsel entries of each row are read (the rest is -1 pad past the layer budget);
+    // the row walk itself uses the stride kstride.
+    const uint total = p.nrow * p.nsel;
     for (uint i = tid; i < total; i += 256u) {
-        const uint r = i / p.k, j = i - r * p.k;
-        const int b = GI32(p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(p.k) * 4ul).v[j];
+        const uint r = i / p.nsel, j = i - r * p.nsel;
+        const int b = GI32(p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(p.kstride) * 4ul).v[j];
         if (b < 0 || uint(b) >= p.nblk) continue;
         atomicOr(bm[r][uint(b) >> 5u], 1u << (uint(b) & 31u));
         atomicMax(wmax, uint(b));

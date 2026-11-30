@@ -465,8 +465,13 @@ pub const NMB: usize = 1;
 const PART_BYTES: usize = 256 << 20;
 /// L-024c: union entries per attn_qsa_u workgroup and the fixed partial stride.
 const QSA_UNION_UC: usize = 32;
-fn qsa_union_cap(kblk: u32) -> usize {
-    (4 * kblk as usize + 64).div_ceil(QSA_UNION_UC) + 3
+/// Partial-chunk cap of the union path at selection budget `kblk` (blocks) and exact window `qw`
+/// (tokens): ceil((4k+64)/UC) union-gather chunks plus the WCH = ceil((QW+31)/512) window chunks
+/// dispatched by attn_qsa (kstride = 0) and folded by attn_qsa_merge (`wch` push word - the same
+/// term, never a literal 3; both sites move together with qw). Sizing gates call this with the
+/// max-layer K (cfg.kblk) and the PART_BYTES guard, never with a per-layer value.
+fn qsa_union_cap(kblk: u32, qw: u32) -> usize {
+    (4 * kblk as usize + 64).div_ceil(QSA_UNION_UC) + (qw as usize + 31).div_ceil(512)
 }
 /// L-022: below the threshold the unsplit block-format scan is safe; past it the 10 s compute-ring
 /// timeout starts, so the full-attention key range switches to the (ck, nch) grid.z split. The
@@ -1554,10 +1559,13 @@ impl Card {
             }
             let q = crate::qsa::Qsa::new(&g, &mut scratch, &host, nres, qsa_ctx, *qcfg)?;
             eprintln!(
-                "{}: qsa: {} (8 indexers, {qsa_ctx} tok cache: {} MiB), budget {} blocks, local {}, sink {}",
+                "{}: qsa: {} (8 indexers, {qsa_ctx} tok cache: {} MiB), budget {:?} blocks (stride {}, union cap {}), local {}, sink {}, qw {}",
                 g.name, path.display(), crate::qsa::Qsa::cache_bytes(nres, qsa_ctx, qcfg) >> 20,
-                qcfg.kblk, qcfg.local, qcfg.sink
+                qcfg.k, qcfg.kblk, qsa_union_cap(qcfg.kblk, qcfg.qw), qcfg.local, qcfg.sink, qcfg.qw
             );
+            if qcfg.kblk > 1024 {
+                eprintln!("{}: qsa: K={k} blocks (8K tokens) - union gather is ~4x the K=512 cost", g.name, k = qcfg.kblk);
+            }
             qsa = Some(q);
         }
         let ours = w.arena.allocated + scratch.allocated + bar.allocated + draft.as_ref().map_or(0, |d| d.warena.allocated) + qsa.as_ref().map_or(0, |q| q.warena.allocated);
@@ -3145,7 +3153,10 @@ impl Engine {
         // skipped and dense attn3 reads the whole bounded context.
         let mut qattn = 0u32; // attn_qsa split count (0: this visit runs the dense attn3 path)
         let mut qsel = 0u64;
-        let mut qcap = (0u32, 0u32); // (score capacity in blocks, budget K) for attn_qsa
+        let mut qcap = (0u32, 0u32); // (score capacity in blocks, per-layer gather budget nsel) for attn_qsa
+        let mut qstride = 0u32; // sel row stride = max-layer budget Kmax (cfg.kblk; I4: the same word qsa_sel / qsa_union use)
+        let mut qw = 1024u32;   // exact window (cfg.qw), also the attn_qsa(_u) QW spec constant
+        let mut qwin = 0u32;    // window chunk count ceil((QW+31)/512): window dispatch grid + merge fold term
         let mut qs_uhead = 0u64;
         let mut qunion = false;
         if let (Some(i), Some(qs)) = (qsa_full, c.qsa.as_ref()) {
@@ -3161,30 +3172,38 @@ impl Engine {
                     rec.dispatch(g, &pq, &push, (16, 2, 1));
                 }
                 // CHERRY_QSA_EXCLUDE_QW (default ON): score / select skip the blocks below the
-                // attn_qsa window boundary kme (qsa_score.comp / qsa_sel.comp EXQW spec constant)
+                // attn_qsa window boundary kme (qsa_score.comp / qsa_sel.comp EXQW spec constant);
+                // QW (CHERRY_QSA_QW) rides as the third spec constant of both. Per-layer budget
+                // (CHERRY_QSA_K_PER_LAYER): ki selects, cfg.kblk (= max) stays the sel row stride.
                 let exq = crate::qsa::exclude_qw() as u32;
-                let ps = g.pipe("qsa_score", &[i as u32, exq])?;
+                let ki = qs.cfg.k[i as usize];
+                qw = qs.cfg.qw;
+                qwin = (qw + 31).div_ceil(512);
+                debug_assert!(ki >= 1 && ki <= qs.cfg.kblk, "per-layer K {ki} must fit the sel stride {}", qs.cfg.kblk);
+                let ps = g.pipe("qsa_score", &[i as u32, exq, qw])?;
                 let push = Push::new().p(qi).p(qs.kc.addr).p(qs.w.addr).p(sco).p(k.tick).u(qs.nblk).u(qs.cfg.sink).u(qs.cfg.local).u(ncap);
                 rec.dispatch(g, &ps, &push, (qs.nblk.div_ceil(256), k.n as u32, 1));
-                let pl = g.pipe("qsa_sel", &[i as u32, exq])?;
-                let push = Push::new().p(sco).p(qs.sel.addr).p(k.tick).u(qs.nblk).u(qs.cfg.kblk).u(i as u32).u(ncap);
+                let pl = g.pipe("qsa_sel", &[i as u32, exq, qw])?;
+                let push = Push::new().p(sco).p(qs.sel.addr).p(k.tick).u(qs.nblk).u(ki).u(qs.cfg.kblk).u(i as u32).u(ncap);
+                assert_eq!(push.0.len(), 44, "qsa_sel push layout");
                 rec.dispatch(g, &pl, &push, (k.n as u32, 1, 1));
                 qsel = qs.sel.addr;
                 qs_uhead = qs.uhead.addr;
-                qcap = (qs.nblk, qs.cfg.kblk);
+                qstride = qs.cfg.kblk;
+                qcap = (qs.nblk, ki);
                 qunion = k.qsa_union && !pf;
                 if qunion {
-                    let nch_cap = qsa_union_cap(qs.cfg.kblk) as u32;
+                    let nch_cap = qsa_union_cap(ki, qw) as u32;
                     // sel -> ascending union blocks with row masks -> indirect args. This runs
                     // before L1152 grouping; the explicit barrier protects INDIRECT_COMMAND_READ.
                     let pu = g.pipe("qsa_union", &[])?;
                     let pushu = Push::new()
                         .p(qs.sel.addr).p(qs.uhead.addr).p(qs.qargs.addr).p(k.tick)
-                        .u(qs.nblk).u(qs.cfg.kblk).u(i as u32).u(k.n as u32);
-                    assert_eq!(pushu.0.len(), 48, "qsa_union push layout");
+                        .u(qs.nblk).u(qs.cfg.kblk).u(ki).u(i as u32).u(k.n as u32);
+                    assert_eq!(pushu.0.len(), 52, "qsa_union push layout");
                     rec.dispatch(g, &pu, &pushu, (1, 1, 1));
                     rec.barrier(g);
-                    let pua = g.pipe("attn_qsa_u", &[sp[0], sp[1], sp[2], sp[3], 32, 4])?;
+                    let pua = g.pipe("attn_qsa_u", &[sp[0], sp[1], sp[2], sp[3], 32, 4, qw])?;
                     let pusha = Push::new()
                         .p(b.q.addr).p(b.tab.addr).p(b.bkv.addr).p(base).p(b.part.addr)
                         .p(k.tick).p(c.tail.addr).p(c.page_bytes as u64).p(so)
@@ -3198,7 +3217,8 @@ impl Engine {
                     rec.dispatch_indirect(g, &pua, &pusha, &qs.qargs);
                     qattn = nch_cap;
                 } else {
-                    qattn = (4 * qs.cfg.kblk.min(qs.nblk) + 1056 + 511) / 512;
+                    // per-row gather: worst-case keys = 4*min(nsel, nblk) + window (QW + 31 max)
+                    qattn = (4 * ki.min(qs.nblk) + qw + 31 + 511) / 512;
                 }
             }
         }
@@ -3290,7 +3310,7 @@ impl Engine {
             // L-020a4: the push grows the attn3-compatible tail / seal fields (the kernel decodes KVarN
             // pool tiles + the bf16 tail ring), field order identical to attn2 / attn3 up to `sealed`,
             // then `sel` and the QSA budget fields.
-            let qsa_push = |kstride: u32, nch: u32, uhead: u64| {
+            let qsa_push = |kstride: u32, nsel: u32, nch: u32, uhead: u64| {
                 let push = Push::new()
                     .p(b.q.addr)
                     .p(b.tab.addr)
@@ -3309,23 +3329,25 @@ impl Engine {
                     .u(RING as u32)
                     .u(qcap.0)
                     .u(kstride)
+                    .u(nsel)
                     .u(nch)
                     .u(hp.extent as u32)
                     .u(c.tail_cap as u32)
                     .u(if ts == usize::MAX { 0 } else { ts as u32 })
                     .u((c.kvf.ntslots() * 2 * c.tail_cap * 2048) as u32)
                     .f(1.0 / (hp.hd as f32).sqrt())
+                    .u(0) // pad: keeps uhead 8-byte aligned
                     .p(uhead);
-                assert_eq!(push.0.len(), 144, "attn_qsa push layout");
+                assert_eq!(push.0.len(), 152, "attn_qsa push layout");
                 push
             };
-            let pq = g.pipe("attn_qsa", &[sp[0], sp[1], sp[2], sp[3], 512, 4])?;
+            let pq = g.pipe("attn_qsa", &[sp[0], sp[1], sp[2], sp[3], 512, 4, qw])?;
             if qunion {
                 // kstride = 0 selects exactly the recent window; uhead supplies its nu chunk offset.
-                let pushw = qsa_push(0, qattn, qs_uhead);
-                rec.dispatch(g, &pq, &pushw, (3, 8, k.n as u32));
+                let pushw = qsa_push(0, 0, qattn, qs_uhead);
+                rec.dispatch(g, &pq, &pushw, (qwin, 8, k.n as u32));
             } else {
-                let pushq = qsa_push(qcap.1, qattn, 0u64);
+                let pushq = qsa_push(qstride, qcap.1, qattn, 0u64);
                 rec.dispatch(g, &pq, &pushq, (qattn, 8, k.n as u32));
             }
         } else if !self.emu && std::env::var("AUX_NO_ATTN3").is_err() {
@@ -3352,8 +3374,8 @@ impl Engine {
             // dense (ck, nch) - fold them with the sink / gate logic of attn_merge in the _merge variant.
             let pm = g.pipe("attn_qsa_merge", &[])?;
             let pushm = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).p(b.gte.addr)
-                .p(if qunion { qs_uhead } else { 0u64 }).u(qattn).u(which).u(rot);
-            assert_eq!(pushm.0.len(), 52, "attn_qsa_merge push layout");
+                .p(if qunion { qs_uhead } else { 0u64 }).u(qattn).u(which).u(rot).u(qwin);
+            assert_eq!(pushm.0.len(), 56, "attn_qsa_merge push layout");
             rec.dispatch(g, &pm, &pushm, (k.n as u32, 24, 1));
         } else {
             // wave 7: attn_merge is wave32-safe (drops VGPRs 72 -> 64); CHERRY_ATTN_MERGE_W64=1 forces wave64
@@ -4052,7 +4074,8 @@ impl Engine {
         let arms = self.arms_for(&kp)?;
         // L-017 Phase B: a host-resident pool answers only QSA-armed passes; dense passes on an
         // unarmed stream would read O(depth^2/chunk) bytes over PCIe. An armed short pass is the
-        // L-021b exception: `qsa_chain == false` means every key is <= 4*kblk and the dense read is bounded.
+        // L-021b exception: `qsa_chain == false` means the dense read is bounded - every key is
+        // <= 4*kblk on a VRAM pool, <= qw on a host pool (L-039c short-dense cap).
         if c.ram.get() != 0 && !qsa {
             anyhow::bail!("the KV pool is host-resident (L-017 Phase B): only QSA-masked passes may run");
         }
@@ -4575,14 +4598,23 @@ impl Engine {
             }
             qsa = ok && runs <= 8;
         }
+        // L-039c: on --ram-kv the short-dense arm reads the WHOLE host-RAM frontier through attn3
+        // over PCIe (at K=1024 the 4*kblk bound is 4096 keys - a 758-token image turn at ~3.3k
+        // depth crawled in dense host attention). Past the exact window the gather arm reads the
+        // SAME keys: attn_qsa attends [kme, pos] plus every block < kme - exact while
+        // nblk_g <= nsel (depth <= 4K, uniform K: 4*kblk) - through the compact-ID path. Cap the
+        // dense arm at the window itself on a host pool; the VRAM-pool bound stays 4*kblk.
         let short_dense = std::env::var("CHERRY_QSA_SHORT").map_or(true, |v| v != "0")
-            && self.card.qsa.as_ref().is_some_and(|q| maxkeys.0 <= 4 * q.cfg.kblk);
+            && self.card.qsa.as_ref().is_some_and(|q| {
+                let lim = if self.card.ram.get() != 0 { q.cfg.qw.min(4 * q.cfg.kblk) } else { 4 * q.cfg.kblk };
+                maxkeys.0 <= lim
+            });
         let qsa_chain = qsa && !short_dense;
         let mut qsa_union = false;
         if let Some(qs) = self.card.qsa.as_ref() {
             let same_seq = batch.rows.windows(2).all(|w| w[0].0 == w[1].0);
-            let cap = qsa_union_cap(qs.cfg.kblk);
-            if qsa_chain && (2..=4).contains(&n) && same_seq && qs.cfg.kblk <= 1024
+            let cap = qsa_union_cap(qs.cfg.kblk, qs.cfg.qw); // max-layer K: the PART_BYTES guard, never a per-layer value
+            if qsa_chain && (2..=4).contains(&n) && same_seq && qs.cfg.kblk <= 2048
                 && cap * 392 * 4 * 8 * n <= PART_BYTES
                 && std::env::var("CHERRY_QSA_UNION").map_or(true, |v| v != "0") { qsa_union = true; }
         }

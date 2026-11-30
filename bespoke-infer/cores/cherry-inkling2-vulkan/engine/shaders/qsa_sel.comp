@@ -4,13 +4,17 @@
 // strata-inkling2's k_qsa_select_topk and L-017 (pass 1 finds the 8-bit bin holding the K-th largest,
 // pass 2 the 8-bit sub-bin within it, then emit strictly above the 16-bit threshold and fill at the
 // threshold, capped at K). Scores are non-negative (relu sums / the fixed 1e6), so IEEE bits of a
-// non-negative float are order-isomorphic to the value. sel[(row * 8 + slot) * K + k] = block id or -1.
+// non-negative float are order-isomorphic to the value. Rows have stride kstride (= the max-layer
+// budget Kmax, cfg.kblk): sel[(row * 8 + slot) * kstride + k] = block id or -1; the budget K = p.k
+// (this layer's CHERRY_QSA_K_PER_LAYER entry) bounds the emitted ids, [K, kstride) is always -1 pad
+// (qsa_union / attn_qsa bound their walks by nsel / n_sel, so stale ids past K would be attended).
 // ncand = min(nblk_g, kme >> 2) under EXQW (CHERRY_QSA_EXCLUDE_QW, default ON; qsa_score.comp): the
 // attn_qsa recent window [kme, pos] is exact and unconditional, so window blocks never compete for
 // the K slots. With EXQW == 0, ncand == nblk_g (legacy full-row selection).
-// When ncand <= K every candidate block is selected and the rest is -1 pad: attn_qsa's sel walk
+// When ncand <= K every candidate block is selected and the rest of the row (up to kstride) is -1
+// pad: attn_qsa's sel walk
 // skips the -1 tail, so the union of sel blocks and the window is EXACTLY dense attention up to
-// QW + 4*K tokens (ncand == 0 - contexts past 1024 only - pads all K entries and the window alone
+// QW + 4*K tokens (ncand == 0 - contexts past QW only - pads all K entries and the window alone
 // covers the context).
 // L-021b roofline: the score row is walked vec4 (float4 per lane per iteration - 4x fewer dependent
 // iterations than the scalar row walk), and pass-1/2 histograms split into 4 LDS slices (one per
@@ -26,13 +30,15 @@ layout(push_constant, scalar) uniform P {
     uint64_t sel;
     uint64_t tick;
     uint nblk;
-    uint k;
+    uint k;        // this layer's selection budget (CHERRY_QSA_K_PER_LAYER entry)
+    uint kstride;  // sel row stride = max-layer budget Kmax (cfg.kblk)
     uint slot;   // full-attention slot (this visit); sel is per (row, slot)
     uint ncap;
 } p;
 // window exclusion (qsa_score.comp header): the engine specializes this to CHERRY_QSA_EXCLUDE_QW
 layout(constant_id = 1) const uint EXQW = 1u;
-#define QW 1024u   // SP_WRECENT, identical to attn_qsa.comp
+// exact recent window in tokens (CHERRY_QSA_QW): identical to qsa_score.comp / attn_qsa.comp
+layout(constant_id = 2) const uint QW = 1024u;
 
 shared uint hist[4][256];       // per-wave slices (conflict-shrunk), merged for the bin scans
 shared uint s_hi;      // pass-1 winning bin and the count strictly above it
@@ -57,9 +63,11 @@ void main() {
     const uint kme = EXQW != 0u && pos + 1u > QW ? (pos + 1u - QW) & ~31u : 0u;
     const uint ncand = min(kme >> 2u, nblk_g);
     const uint K = p.k;
-    const uint64_t selb = p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(K) * 4ul;
+    const uint64_t selb = p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(p.kstride) * 4ul;
     if (ncand <= K) {
-        for (uint k = t; k < K; k += 256u) I32(selb).v[k] = k < ncand ? int(k) : -1;
+        // whole row to stride: ids below ncand, -1 pad from ncand to kstride (both past K and past
+        // ncand must be -1: the readers bound the walk by K = nsel, the pad covers the rest)
+        for (uint k = t; k < p.kstride; k += 256u) I32(selb).v[k] = k < ncand && k < K ? int(k) : -1;
         return;
     }
     const uint64_t scb = p.score + uint64_t(r) * uint64_t(p.nblk) * 4ul;
@@ -211,6 +219,9 @@ void main() {
         barrier();
     }
     // L-021c: fewer than K blocks can clear both emission passes (e.g. all scores are 0); never
-    // leave stale block ids in the rest of the row - attn_qsa would gather past pos.
-    for (uint k = s_pre + t; k < K; k += 256u) I32(selb).v[k] = -1;
+    // leave stale block ids in the rest of the row - attn_qsa would gather past pos. The pad starts
+    // at min(s_pre, K) and runs to the row stride kstride: emission clamps writes at K but advances
+    // its rank past K (threshold ties), so [K, s_pre) is as unwritten as [s_pre, K) - and [K,
+    // kstride) must be -1 too (per-layer budgets share one stride-Kmax buffer; I1).
+    for (uint k = min(s_pre, K) + t; k < p.kstride; k += 256u) I32(selb).v[k] = -1;
 }

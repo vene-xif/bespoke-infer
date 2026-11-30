@@ -2,11 +2,14 @@
 // L-017b: merge the nch split partials of attn_qsa (fixed, depth-independent split count - the attn3
 // partials indexed by the tick's dense nch do not exist on the QSA path). Math identical to
 // attn_merge.comp (zero-logit sink, exp-weighted max fold, optional inverse Hadamard, sigmoid gate),
-// with the chunk count taken from the push instead of the tick.
+// with the chunk count taken from the push instead of the tick. On the union path (uhead != 0) the
+// fold covers nu union-gather chunks PLUS wch window chunks (wch = ceil((QW + 31) / 512), the
+// engine's window dispatch grid - the same WCH term as qsa_union_cap; a stale "+3" here silently
+// drops the newest window chunks). No QW constant is needed - only the chunk count arrives.
 #include "common.glsl"
 float ldg(uint64_t base, uint64_t i) { return GF32(base + i * 4u).v[0]; }
 layout(local_size_x = 128) in;
-layout(push_constant, scalar) uniform P { uint64_t part, dst, tick, gate, uhead; uint nch, which, rot; } p;
+layout(push_constant, scalar) uniform P { uint64_t part, dst, tick, gate, uhead; uint nch, which, rot, wch; } p;
 shared float H[128];
 shared float cm[1024];   // split maxes
 shared float ce[1024];   // exp(cm[c] - M)
@@ -17,7 +20,7 @@ void main() {
     uint64_t b = (uint64_t(r) * 8u + g) * p.nch;
     uint nc = p.nch;
     if (p.uhead != 0u) {
-        nc = GU32(p.uhead).v[1] + 3u;
+        nc = GU32(p.uhead).v[1] + p.wch;
         if (nc > p.nch) nc = p.nch;
     }
     float M = 0.0, L, A = 0.0;   // M starts at the sink logit 0
