@@ -527,7 +527,7 @@ fn topk_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
 /// mmv_moe down shape) on real blk.0 weights: ids, rw and every down output float bit-for-bit, plus the
 /// worklist (headers, ascending experts, 4-pair item splits, pair-list coverage, the §2 sorted mirror in
 /// ids[64..64+np]) and the rdone reset. The dedup arm runs the production config: PAIR_N dot body and
-/// epilogue, UNR = 1, WAVES 8, DIRECT fixed grid (gx_dn, 64, 1).
+/// epilogue, UNR = 1, WAVES = DEDUP_WAVES_DN (2, WG = 64 * DEDUP_WAVES_DN = 128), DIRECT fixed grid (gx_dn, 64, 1).
 /// n = 4 (32 pairs) and n = 8 (64 pairs); requires an NVFP4 ffn_down_exps (fmt 11).
 fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice) -> Result<usize> {
     let mut fails = 0usize;
@@ -644,7 +644,7 @@ fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice)
             .u(1).u(eb as u32).u(0).u(0).f(1.0).u(top_k as u32).p(tabs.addr);
         rec.dispatch(g, &pp, &push, (rows_dn.div_ceil(gpu::mmv6_rpw(11, k_dn)) as u32, 1, np as u32));
         // dedup down: mmv6_moe_dedup on the engine's production config - PAIR_N dot body + epilogue,
-        // UNR = 1, WAVES 8, DIRECT fixed grid (gx_dn, 64, 1): the surplus item workgroups retire on the
+        // UNR = 1, WAVES = DEDUP_WAVES_DN, DIRECT fixed grid (gx_dn, 64, 1): the surplus item workgroups retire on the
         // in-shader `it >= items[0]` guard (32-pair n=4 routings leave 40+ idle y-slots per pass)
         let dspec = [11u32, (k_dn / 32) as u32, 1, crate::engine::DEDUP_WAVES_DN, 64 * crate::engine::DEDUP_WAVES_DN, gpu::mmv6_rpw(11, k_dn) as u32, 0, maxr, crate::engine::DEDUP_UNR];
         let pp = g.pipe("mmv6_moe_dedup", &dspec)?;

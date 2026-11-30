@@ -158,7 +158,7 @@ pub(crate) fn dedup_maxr() -> u32 {
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(DEDUP_MAXR)
 }
-pub(crate) const DEDUP_WAVES_DN: u32 = 8; // NVFP4 down: RPW 16 x WAVES 8 = 128 rows/WG (2304 rows -> 18 WGs)
+pub(crate) const DEDUP_WAVES_DN: u32 = 2; // NVFP4 down: RPW 16 x WAVES 2 = 32 rows/WG (2304 rows -> 72 WGs; cold-DRAM n=8: 361 -> 401 GB/s = 79.1 % of 507, -1.202 ms/verify, 0 bit-diffs)
 pub(crate) const DEDUP_WAVES_GU: u32 = 8; // IQ3_XXS gate_up SITU=1: RPW/2 rows x WAVES 8
 pub(crate) const DEDUP_UNR: u32 = 1;      // compiler-unrolled superblock loop (the tuned mmv6 3408 flavor)
 /// Direct fixed grid.y for the dedup dispatches: items <= pairs <= 64 (host contract), and the shader's
@@ -1938,7 +1938,11 @@ impl K<'_> {
             // v3: RN = 8 (TM=128 x TN=128, the gemm2 tile); spec: [fmt, moe, tx, rn, tk, ks, wskip, raw, ko, xq]
             self.mmq_pipe("gemm_mmq", &[t.fmt, 0, 16, 8, 32, ks as u32, wskip(), 0, ko, xq as u32])?
         } else {
-            self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32, 0, 0, 8, wskip(), gemm2_f16(), gemm2_swizzle(false)])?
+            // Wave 9 lever 3: RM = 4 (TM = 64) for the 64-row F32 controls (ctrl_down [64 x 4608]): the RM8
+            // tile wasted the upper 64 rows of every 128-row tile. Bit-exact (RM only remaps row -> thread;
+            // K/split-K/ksum order unchanged). gx = rows.div_ceil(128) == rows.div_ceil(64) == 1 for rows <= 64.
+            let rm = if t.rows() <= 64 { 4 } else { 8 };
+            self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32, 0, 0, rm, wskip(), gemm2_f16(), gemm2_swizzle(false)])?
         };
         let push = Push::new()
             .p(t.addr)
@@ -2228,6 +2232,9 @@ impl K<'_> {
     /// the in-shader `it >= items[0]` guard retires the surplus WGs - and to UNR = 1 + WAVES 8 (cold-bench
     /// parity-or-better vs the old indirect UNR=0/W2 arm in every arm, 1.01x at n=8; bit-identical). The
     /// `dedup_items_dn` header words are still written by router_dedup (selftest checks them; legacy).
+    /// Wave 9 (2026-11-30): WAVES reverted 8 -> 2 (`DEDUP_WAVES_DN`) - cold-DRAM 1 GiB pools put W2 at
+    /// 401 GB/s (79.1 % of 507) vs 342 for W8 at n=8: 72 row tiles per item instead of 18, -1.202
+    /// ms/verify, bit-identical; neutral at n=4. UNR = 1 and the direct grid stay.
     pub fn mmv6_dedup_down(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, y: u64) -> Result<()> {
         let b = &self.c.bufs;
         let rpw = gpu::mmv6_rpw(t.fmt, t.k());
@@ -2663,7 +2670,9 @@ impl Engine {
             w[OUTS_OFF + k] = r as u32;
         }
         // chunks of >= 512 keys for full attention (fewer partials to merge, enough workgroups; attn3 takes up to 1024 keys
-        // per chunk, which holds for batches below the prefill threshold at any context), >= 256 for the sliding window.
+        // per chunk, which holds for batches below the prefill threshold at any context), >= 128 for the sliding window
+        // (Wave 9 lever 2: n-independent ck keeps spec-verify rows bit-identical to solo; nch 4 -> 8 only widens
+        // attn_merge, KMAX/LDS sizing unchanged at 256).
         // Speculative verify (spec == 2) uses the exact row count: W=2/4/5/6 verify batches are m=3/5/6/7
         // rows, not rounded up to 8. Other buckets keep the replay nb = next_power_of_two(n) so tick.nchf
         // ALWAYS equals attn_pf's gz.
