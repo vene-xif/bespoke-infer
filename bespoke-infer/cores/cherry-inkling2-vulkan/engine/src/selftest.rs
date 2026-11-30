@@ -2846,7 +2846,9 @@ fn qsa_sel_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     tick.write(0, &tickw);
     let mut rec = Rec::new(g, false)?;
     rec.begin(g, false)?;
-    let p = g.pipe("qsa_sel", &[0u32])?;
+    // EXQW = 0: this L-021c case scores/selects the raw 513-block row (window exclusion would cap
+    // the 2052-pos row at kme >> 2 = 256 candidates and take the dense path)
+    let p = g.pipe("qsa_sel", &[0u32, 0u32])?;
     let push = Push::new().p(score.addr).p(sel.addr).p(tick.addr)
         .u(nblk).u(k).u(1u32).u(1u32);   // score, sel, tick, nblk, K, slot, ncap
     rec.dispatch(g, &p, &push, (1, 1, 1));

@@ -1,12 +1,17 @@
 #version 460
 // QSA top-K block selection (plan L-017, L-017b roofline): deterministic 2-pass 8+8-bit histogram
-// select over the score row's blocks [0, nblk_g) - the same selection ALGORITHM as strata-inkling2's
-// k_qsa_select_topk and L-017 (pass 1 finds the 8-bit bin holding the K-th largest, pass 2 the 8-bit
-// sub-bin within it, then emit strictly above the 16-bit threshold and fill at the threshold, capped
-// at K). Scores are non-negative (relu sums / the fixed 1e6), so IEEE bits of a non-negative float
-// are order-isomorphic to the value. sel[(row * 8 + slot) * K + k] = block id or -1.
-// When nblk_g <= K every block is selected (dense: attn_qsa reads every block, and the window path
-// covers the whole context).
+// select over the score row's candidate blocks [0, ncand) - the same selection ALGORITHM as
+// strata-inkling2's k_qsa_select_topk and L-017 (pass 1 finds the 8-bit bin holding the K-th largest,
+// pass 2 the 8-bit sub-bin within it, then emit strictly above the 16-bit threshold and fill at the
+// threshold, capped at K). Scores are non-negative (relu sums / the fixed 1e6), so IEEE bits of a
+// non-negative float are order-isomorphic to the value. sel[(row * 8 + slot) * K + k] = block id or -1.
+// ncand = min(nblk_g, kme >> 2) under EXQW (CHERRY_QSA_EXCLUDE_QW, default ON; qsa_score.comp): the
+// attn_qsa recent window [kme, pos] is exact and unconditional, so window blocks never compete for
+// the K slots. With EXQW == 0, ncand == nblk_g (legacy full-row selection).
+// When ncand <= K every candidate block is selected and the rest is -1 pad: attn_qsa's sel walk
+// skips the -1 tail, so the union of sel blocks and the window is EXACTLY dense attention up to
+// QW + 4*K tokens (ncand == 0 - contexts past 1024 only - pads all K entries and the window alone
+// covers the context).
 // L-021b roofline: the score row is walked vec4 (float4 per lane per iteration - 4x fewer dependent
 // iterations than the scalar row walk), and pass-1/2 histograms split into 4 LDS slices (one per
 // wave) to cut bank conflicts, merged after each pass. L-024d D-DET: the two emission passes write
@@ -25,6 +30,9 @@ layout(push_constant, scalar) uniform P {
     uint slot;   // full-attention slot (this visit); sel is per (row, slot)
     uint ncap;
 } p;
+// window exclusion (qsa_score.comp header): the engine specializes this to CHERRY_QSA_EXCLUDE_QW
+layout(constant_id = 1) const uint EXQW = 1u;
+#define QW 1024u   // SP_WRECENT, identical to attn_qsa.comp
 
 shared uint hist[4][256];       // per-wave slices (conflict-shrunk), merged for the bin scans
 shared uint s_hi;      // pass-1 winning bin and the count strictly above it
@@ -44,10 +52,14 @@ void main() {
     // clamped to the score capacity (p.nblk): blocks past it are unscorable (see qsa_score) - only
     // reachable at bench depths past the cache
     const uint nblk_g = min((pos + 1u) >> 2, p.nblk);
+    // EXQW: exact kme copy of attn_qsa.comp's window boundary; only blocks below it compete for the
+    // K slots (ncand == nblk_g when EXQW == 0). Stale scores in [ncand, nblk_g) are never read.
+    const uint kme = EXQW != 0u && pos + 1u > QW ? (pos + 1u - QW) & ~31u : 0u;
+    const uint ncand = min(kme >> 2u, nblk_g);
     const uint K = p.k;
     const uint64_t selb = p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(K) * 4ul;
-    if (nblk_g <= K) {
-        for (uint k = t; k < K; k += 256u) I32(selb).v[k] = k < nblk_g ? int(k) : -1;
+    if (ncand <= K) {
+        for (uint k = t; k < K; k += 256u) I32(selb).v[k] = k < ncand ? int(k) : -1;
         return;
     }
     const uint64_t scb = p.score + uint64_t(r) * uint64_t(p.nblk) * 4ul;
@@ -56,10 +68,10 @@ void main() {
     for (uint i = t & 63u; i < 256u; i += 64u) hist[wave][i] = 0u;   // every wave zeroes its full slice
     barrier();
     // pass 1: coarse histogram of the high byte, vec4 over the row
-    for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
+    for (uint b4 = t; 4u * b4 < ncand; b4 += 256u) {
         vec4 v = vec4(0.0);
         uint b = 4u * b4;
-        bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
+        bool bx = b < ncand, by = b + 1u < ncand, bz = b + 2u < ncand, bw = b + 3u < ncand;
         if (bw) v = V4(scb).v[b4];
         else {
             if (bx) v.x = F32(scb).v[b];
@@ -89,10 +101,10 @@ void main() {
     for (uint i = t & 63u; i < 256u; i += 64u) hist[wave][i] = 0u;
     barrier();
     // pass 2: fine histogram inside the winning coarse bin
-    for (uint b4 = t; 4u * b4 < nblk_g; b4 += 256u) {
+    for (uint b4 = t; 4u * b4 < ncand; b4 += 256u) {
         vec4 v = vec4(0.0);
         uint b = 4u * b4;
-        bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
+        bool bx = b < ncand, by = b + 1u < ncand, bz = b + 2u < ncand, bw = b + 3u < ncand;
         if (bw) v = V4(scb).v[b4];
         else {
             if (bx) v.x = F32(scb).v[b];
@@ -123,13 +135,13 @@ void main() {
     // deterministic rank; ssw is parity-double-buffered so a laggard can never read the next
     // iteration's totals. Both passes continue the same s_pre / par state (D-DET tie order).
     uint par = 0u;
-    const uint iters = (nblk_g + 1023u) >> 10;
+    const uint iters = (ncand + 1023u) >> 10;
     for (uint u = 0u; u < iters; ++u) {
         const uint b4 = t + (u << 8), b = 4u * b4;
         uint m = 0u;
-        if (4u * b4 < nblk_g) {
+        if (4u * b4 < ncand) {
             vec4 v = vec4(0.0);
-            bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
+            bool bx = b < ncand, by = b + 1u < ncand, bz = b + 2u < ncand, bw = b + 3u < ncand;
             if (bw) v = V4(scb).v[b4];
             else {
                 if (bx) v.x = F32(scb).v[b];
@@ -164,9 +176,9 @@ void main() {
     for (uint u = 0u; u < iters; ++u) {
         const uint b4 = t + (u << 8), b = 4u * b4;
         uint m = 0u;
-        if (4u * b4 < nblk_g) {
+        if (4u * b4 < ncand) {
             vec4 v = vec4(0.0);
-            bool bx = b < nblk_g, by = b + 1u < nblk_g, bz = b + 2u < nblk_g, bw = b + 3u < nblk_g;
+            bool bx = b < ncand, by = b + 1u < ncand, bz = b + 2u < ncand, bw = b + 3u < ncand;
             if (bw) v = V4(scb).v[b4];
             else {
                 if (bx) v.x = F32(scb).v[b];

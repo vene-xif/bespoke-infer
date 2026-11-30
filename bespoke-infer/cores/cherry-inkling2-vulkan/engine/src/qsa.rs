@@ -8,15 +8,19 @@
 //!
 //! QSAT v2 layout (little-endian): 64 B header
 //! `magic=0x51534154 ver=2 n_full=8 n_embd=2304 h_idx=4 d_idx=128 blk_sz=4 rope_theta=0.0 f32`
-//! + `i32 full_layers[8]`, then per indexer (no padding): wq f16[2304 x 512], wk f16[2304 x 128] -
-//! the projections stored IN-DIM-MAJOR (lane = output dim reads them coalesced; L-017 roofline).
-//! q_norm_w f32[128], k_norm_w f32[128], w_head f32[4] (already post-softplus). Total 23,601,344 B.
+//! + `i32 full_layers[8]`, then per indexer (no padding): wq f16[512 x 2304] ROW-major (one
+//! contiguous 2304-dim input row per output slot - qsa_q streams slot rows; @0), wk f16[2304 x 128]
+//! IN-DIM-major (one contiguous 128-dim output row per input dim - qsa_k; @2359296). Only `wk` is
+//! in-dim-major. q_norm_w f32[128], k_norm_w f32[128], w_head f32[4] (already post-softplus).
+//! Total 23,601,344 B.
 //!
 //! Forward (reference math, see plan doc §1.2): block key = RMS-norm(wk . mean4(hidden)) at block
 //! completion, stored f16, NoPE; query = RMS-norm(wq . hidden) per head, f32; block score =
 //! sum_h w_head[h] * relu(q_h . k_blk) / sqrt(128). Sink/local blocks get a fixed 1e6, so a plain
 //! histogram top-K over blocks [0, n_blocks) selects sink + local + top-K remote (Strata semantics:
-//! the budget includes sink + local).
+//! the budget includes sink + local). Under exclude_qw() (CHERRY_QSA_EXCLUDE_QW, default ON) the
+//! candidate range is [0, min(n_blocks, kme >> 2)): attn_qsa attends the recent window [kme, pos]
+//! exactly and unconditionally, so window blocks never compete for the K slots.
 
 use crate::gpu::{Arena, Gpu, Place, Slice};
 use anyhow::{ensure, Result};
@@ -150,16 +154,28 @@ impl Qsa {
     }
 }
 
+/// CHERRY_QSA_EXCLUDE_QW (default ON): qsa_score/qsa_sel skip the blocks the attn_qsa recent window
+/// [kme, pos] attends unconditionally (QW = 1024), so every one of the K selection slots buys remote
+/// context instead of a block attn_qsa would drop anyway (`4*b >= kme`). `CHERRY_QSA_EXCLUDE_QW=0`
+/// restores the legacy select-over-every-block behaviour for a clean A/B.
+pub fn exclude_qw() -> bool {
+    std::env::var("CHERRY_QSA_EXCLUDE_QW").map_or(true, |v| v.trim() != "0")
+}
+
 /// CHERRY_QSA / --qsa parsing: the path; budget/local/sink in blocks (CHERRY_QSA_K/_LOCAL/_SINK,
-/// defaults 512 / 64 / 4 = 2048 / 256 / 16 tokens, the artifact's distilled geometry).
+/// defaults 512 / 64 / 4 = 2048 / 256 / 16 tokens, the artifact's distilled geometry). With
+/// CHERRY_QSA_EXCLUDE_QW on (default) `local` defaults to 0 instead of 64: the exact QW = 1024
+/// window already covers 4x more recent context than the distilled local tail, so forcing local
+/// blocks would only burn K budget on tokens the window attends exactly anyway.
 pub fn from_env() -> Result<Option<(std::path::PathBuf, QsaCfg)>> {
     let Ok(path) = std::env::var("CHERRY_QSA") else { return Ok(None) };
     if path.is_empty() {
         return Ok(None);
     }
+    let excl = exclude_qw();
     let cfg = QsaCfg {
         kblk: std::env::var("CHERRY_QSA_K").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512),
-        local: std::env::var("CHERRY_QSA_LOCAL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64),
+        local: std::env::var("CHERRY_QSA_LOCAL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if excl { 0 } else { 64 }),
         sink: std::env::var("CHERRY_QSA_SINK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4),
     };
     ensure!((64..=65536).contains(&cfg.kblk), "CHERRY_QSA_K {k} out of 64..65536 blocks", k = cfg.kblk);

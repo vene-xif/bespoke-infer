@@ -1543,6 +1543,15 @@ impl Card {
             // deep keys while serving --ctx).
             let want_qsa_ctx = target_ctx.map_or(QSA_MAX_CTX, |c| c.next_multiple_of(PAGE).min(QSA_MAX_CTX));
             let qsa_ctx = if ram_kv { want_qsa_ctx } else { fit_pre.min(want_qsa_ctx / PAGE) * PAGE };
+            if qsa_ctx < want_qsa_ctx {
+                // never silent: the indexer caches stop at qsa_ctx, so keys past it leave the QSA
+                // selection's reach - deep middle context degrades even though --ctx was accepted
+                eprintln!(
+                    "{}: WARNING: qsa indexer cache shrunk to {} tok < requested {} ({}): selection past {} tok is not covered - free VRAM or use --ram-kv for full --ctx QSA",
+                    g.name, qsa_ctx, want_qsa_ctx,
+                    if ram_kv { "unexpected ram-kv shrink" } else { "VRAM pool fit" }, qsa_ctx
+                );
+            }
             let q = crate::qsa::Qsa::new(&g, &mut scratch, &host, nres, qsa_ctx, *qcfg)?;
             eprintln!(
                 "{}: qsa: {} (8 indexers, {qsa_ctx} tok cache: {} MiB), budget {} blocks, local {}, sink {}",
@@ -3151,10 +3160,13 @@ impl Engine {
                     let push = Push::new().p(nrm[0]).p(qi).p(qs.w.addr).p(k.tick).u(ncap);
                     rec.dispatch(g, &pq, &push, (16, 2, 1));
                 }
-                let ps = g.pipe("qsa_score", &[i as u32])?;
+                // CHERRY_QSA_EXCLUDE_QW (default ON): score / select skip the blocks below the
+                // attn_qsa window boundary kme (qsa_score.comp / qsa_sel.comp EXQW spec constant)
+                let exq = crate::qsa::exclude_qw() as u32;
+                let ps = g.pipe("qsa_score", &[i as u32, exq])?;
                 let push = Push::new().p(qi).p(qs.kc.addr).p(qs.w.addr).p(sco).p(k.tick).u(qs.nblk).u(qs.cfg.sink).u(qs.cfg.local).u(ncap);
                 rec.dispatch(g, &ps, &push, (qs.nblk.div_ceil(256), k.n as u32, 1));
-                let pl = g.pipe("qsa_sel", &[i as u32])?;
+                let pl = g.pipe("qsa_sel", &[i as u32, exq])?;
                 let push = Push::new().p(sco).p(qs.sel.addr).p(k.tick).u(qs.nblk).u(qs.cfg.kblk).u(i as u32).u(ncap);
                 rec.dispatch(g, &pl, &push, (k.n as u32, 1, 1));
                 qsel = qs.sel.addr;
@@ -5250,7 +5262,9 @@ impl Engine {
     }
 
     /// L-017 probes: row `r` of this-visit scratch buffer `j` of the attn block (2304 f32; the last recorded
-    /// visit for that slot owns the buffer). j = 0 is the q_proj input, 1 the k_proj input.
+    /// visit for that slot owns the buffer). j = 0 is the q_proj input, 1 the k_proj input. CHERRY_QSA_DUMP
+    /// consumers replaying against the QSAW file must read wq ROW-major f16[512 x 2304] (only wk is
+    /// in-dim-major - see the qsa.rs layout note).
     pub fn nrm_row_read(&self, j: usize, r: usize) -> Vec<f32> {
         let b = &self.card.bufs;
         if b.nrm[j].ptr.is_null() {

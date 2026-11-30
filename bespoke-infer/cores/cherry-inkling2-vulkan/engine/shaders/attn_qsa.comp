@@ -80,7 +80,9 @@ void main() {
     // L-024c window-only mode: kstride == 0 and uhead != 0 means partial chunks nu .. nu+2.
     uint wbase = (p.kstride == 0u && p.uhead != 0u) ? GU32(p.uhead).v[1] : 0u;
     if (c + wbase >= p.nch) {
-        if (t < 6u) F32(p.part + (((uint64_t(r) * 8u + g) * p.nch + c) * 392u) * 4u).v[t] = t < 3u ? -1e30 : 0.0;
+        // past-end chunk: the zero-partial slot is c + wbase, exactly as in dst below - the
+        // un-offset index c used to clobber the partial of the previous union chunk
+        if (t < 6u) F32(p.part + (((uint64_t(r) * 8u + g) * p.nch + c + wbase) * 392u) * 4u).v[t] = t < 3u ? -1e30 : 0.0;
         return;
     }
     uint64_t dst = p.part + (((uint64_t(r) * 8u + g) * p.nch + c + wbase) * 392u) * 4u;
@@ -263,7 +265,7 @@ void main() {
                 VAD[j] = d;
                 VSC[j] = uint(bat_scale_f(vpl, cap, VQ, g, idx) - d);
             }
-        } else if (kvn_fmt(VQ) && key < base) {
+        } else if (kvn_fmt(VQ) && key < base && p.tail_cap != 0u) {
             // the tail ring only exists for tail_cap > 0 (KVarN slots: sealed < base; block recipes have
             // sealed == base, so the branch is unreachable there exactly as in attn3's stage_v)
             VAD[j] = tail_row(row_seq(p.tick, r), 1u, g, key);

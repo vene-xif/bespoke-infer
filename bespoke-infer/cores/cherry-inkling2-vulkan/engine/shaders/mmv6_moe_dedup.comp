@@ -235,7 +235,8 @@ void main() {
     if (CTLDS) {
         if (FMT <= 9u) {
             for (uint i = t; i < GRID_N; i += WG) WT[i] = U32(p.tabs).v[g_tlo + i];
-            if (t < 128u) WT[KS_OFF + t] = U32(p.tabs).v[T_KSIGNS + t];
+            // strided, not t < 128: WAVES = 1 runs WG = 64 threads - the guard left half the ksigns LDS stale
+            for (uint i = t; i < 128u; i += WG) WT[KS_OFF + i] = U32(p.tabs).v[T_KSIGNS + i];
         } else {
             for (uint i = t; i < 32u; i += WG) WT[i] = U32(p.tabs).v[T_IQ4NL + i];
             for (uint i = t; i < 256u; i += WG) WT[32u + i] = floatBitsToUint(ue4m3(i));

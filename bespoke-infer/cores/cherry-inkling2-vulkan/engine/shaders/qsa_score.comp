@@ -4,6 +4,10 @@
 // with nblk_g = min((pos+1)>>2, nblk): sink blocks (b < sink) and the last `local` blocks get the fixed
 // 1e6 (always kept; Strata semantics - the top-K selection then includes them); blocks at or past the
 // causal frontier are never scanned (ascending b, early return).
+// EXQW (CHERRY_QSA_EXCLUDE_QW, default ON): the attn_qsa recent window [kme, pos] is attended exactly
+// and unconditionally (attn_qsa.comp: QW = 1024, kme = (pos + 1 - QW) & ~31), so blocks >= kme >> 2 are
+// NOT scored: scoring them only wastes K selection slots that qsa_sel would hand to blocks attn_qsa
+// then drops (attn_qsa.comp skips every selected block with 4*b >= kme).
 // L-017b roofline rewrite: one wavefront scores FOUR blocks per iteration. The wave splits into 4
 // block-groups of 16 lanes; lane (bg, w) owns dims 8w..8w+7 of group bg's block: the dot loads that
 // 16 B slice as ONE vec4 (16 lanes x 16 B = a full 256 B block row; four adjacent block rows = 1 KiB
@@ -27,6 +31,9 @@ layout(push_constant, scalar) uniform P {
     uint ncap;
 } p;
 layout(constant_id = 0) const uint QLAYER = 0u;
+// window exclusion (see header): 1 = score only the remote blocks below the attn_qsa window
+layout(constant_id = 1) const uint EXQW = 1u;
+#define QW 1024u   // SP_WRECENT, identical to attn_qsa.comp
 
 const uint LSTRIDE = 2950160u;
 const uint QN_OFF = 2949120u;   // q_norm_w f32[128]
@@ -93,15 +100,19 @@ void main() {
     // clamped to the cache/score capacity (p.nblk): blocks past it are unscorable; attn_qsa never reads
     // them (they are absent from sel) - only reachable at bench depths past the cache
     const uint nblk_g = min((pos + 1u) >> 2, p.nblk);
+    // EXQW: exact kme copy of attn_qsa.comp's window boundary; only blocks below it are scored
+    // (ncand == nblk_g when EXQW == 0 - the legacy full-row behaviour)
+    const uint kme = EXQW != 0u && pos + 1u > QW ? (pos + 1u - QW) & ~31u : 0u;
+    const uint ncand = min(kme >> 2u, nblk_g);
     const uint bg = (t >> 4) & 3u, lane16 = t & 15u;
     const uint64_t kcb = p.kc + uint64_t(res * 8u + QLAYER) * uint64_t(p.nblk) * 256ul;
     // wave (t>>6) covers blocks base + 4i + bg, i < 16: 64 blocks per workgroup, 1 KiB per iteration
     const uint base = gl_WorkGroupID.x * 256u + (t >> 6u) * 64u;
     for (uint i = 0u; i < 16u; ++i) {
         const uint b0 = base + 4u * i;
-        if (b0 >= nblk_g) return;   // ascending in b: everything past the frontier is unwritten
+        if (b0 >= ncand) return;   // ascending in b: everything past the frontier is unwritten
         const uint b = b0 + bg;
-        const bool act = b < nblk_g;
+        const bool act = b < ncand;
         float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
         if (act) {
             uvec4 k = QU4(kcb + uint64_t(b) * 256ul + uint64_t(lane16) * 16ul).v[0];
@@ -124,7 +135,7 @@ void main() {
         }
         if (act && lane16 == 0u) {
             float sc;
-            if (b < p.sink || b + p.local >= nblk_g) {
+            if (b < p.sink || b + p.local >= ncand) {
                 sc = 1e6f;
             } else {
                 sc = (wh0 * max(d0, 0.0f) + wh1 * max(d1, 0.0f) + wh2 * max(d2, 0.0f) + wh3 * max(d3, 0.0f)) * INV_SQRT128;
