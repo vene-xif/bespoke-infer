@@ -2594,3 +2594,30 @@ DRAM 2.17x at 32 pairs / 2.23x at 64 pairs on FMT=11 with MAXR=4, WAVES=2, UNR=0
 Verdict: bit-exact wiring behind a default-on toggle on the verified NVFP4-down gate only; speed
 (`bench-depth` n=4/8 A/B) and `spec-check` are the coordinator's oracle, verdict PENDING. No
 deploy.
+
+## L-035 · kvq.comp f16/bf16 batch stores vectorized to uvec4 (promoted)
+
+2026-11-30 (UTC). `engine/shaders/kvq.comp`: the fmt 0/7 (bf16 / f16) store loop writes the 32 packed
+halves as 4 `uvec4` stores instead of 16 scalar u32 stores (`global_store_dwordx4`); host-reported
+microbench 114 -> 517 GB/s (4.5x), -13.72 ms @ 4k, 0 bit-diffs (kernel-kb
+`records/2026-11-30_kvq-vec-f16-store_attempt01.md`). Alignment is structural, not data-dependent:
+fmt 0/7 cells are 256 B (`kv_cell`), the batch plane stride a multiple of 2048 B, `bkv` arena-aligned
+to 256 B, so every thread's `blk * 64` window is 16-B aligned and the `U4` reference satisfies
+`buffer_reference_align = 16`. Row addressing (tick rows for any n, kv head, blk, KVarN-f16 batch
+cells) and the q8_0 / nibble / scale paths are untouched; the SWA ring wrap lives in the ring writers,
+not in this shader. `/tmp/kvq_base.comp` == repo pre-edit (verified identical), `/tmp/kvq_vec.comp`
+diffed to exactly this loop. Selftest coverage: the `kvq` byte-exact loop already runs fmt 0 and 7
+against the CPU cell model.
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3 -Ishaders` + `spirv-val` (kvq, plus router_dedup after a comment-only fix) | compile + validate green (module-level validation; spec constants only fold branches) |
+| `cargo build --release` | clean, 0 warnings |
+
+No GPU run, no deploy (zero-GPU task). Adversarial audit of the L-033/L-034 additions
+(router_dedup, mmv6_moe_dedup*, mix_a_conv, mix_b, situ_q8, conv_precombine, kvq + engine/selftest
+wiring) found no bounds, aliasing, barrier or spec-constant defect; only the router_dedup Phase 1
+comment ("both wave64s compute the same winners") was wrong about wave 1 (it sees experts 64..127
+only; its winners are never published) - comment fixed, SPIR-V-relevant code unchanged.

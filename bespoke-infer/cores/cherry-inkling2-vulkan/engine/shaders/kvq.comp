@@ -19,15 +19,24 @@ void main() {
     if (fmt == 0u || fmt == 7u) {
         // bf16 / f16: pack the 32 dims as 16 half pairs, no scales. fmt 7 must be bit-identical to the
         // f16 tail cell for the same row (spec=2 verify vs plain decode, 0.00e0 drift).
-        U32 dst = U32(data + blk * 64u);
-        for (uint wd = 0u; wd < 16u; ++wd) {
-            uint lo, hi;
-            if (fmt == 0u) {
-                lo = bf16_pack(src.v[wd * 2u]); hi = bf16_pack(src.v[wd * 2u + 1u]);
-            } else {
-                lo = f16_pack(src.v[wd * 2u]); hi = f16_pack(src.v[wd * 2u + 1u]);
+        // L-035: four uvec4 stores instead of 16 u32 stores (114 -> 517 GB/s, -13.72 ms @ 4k, 0 bit-diffs);
+        // legal because fmt 0/7 cells are 256 B (kv_cell) and the plane stride a multiple of 2048 B, so
+        // every blk's 64-B window starts 16-B aligned.
+        U4 dst = U4(data + blk * 64u);
+        for (uint g = 0u; g < 4u; ++g) {
+            uvec4 q;
+            for (uint j = 0u; j < 4u; ++j) {
+                uint wd = 4u * g + j;
+                uint lo, hi;
+                if (fmt == 0u) {
+                    lo = bf16_pack(src.v[wd * 2u]); hi = bf16_pack(src.v[wd * 2u + 1u]);
+                } else {
+                    lo = f16_pack(src.v[wd * 2u]); hi = f16_pack(src.v[wd * 2u + 1u]);
+                }
+                uint w = lo | (hi << 16);
+                if (j == 0u) q.x = w; else if (j == 1u) q.y = w; else if (j == 2u) q.z = w; else q.w = w;
             }
-            dst.v[wd] = lo | (hi << 16);
+            dst.v[g] = q;
         }
         return;
     }
