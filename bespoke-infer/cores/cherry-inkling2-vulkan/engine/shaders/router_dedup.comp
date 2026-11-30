@@ -2,8 +2,9 @@
 // P5 §5.2: router.comp's routing math, bit-identical, plus the route table for mmv6_moe_dedup built by the
 // last row workgroup. No extra dispatch, no per-visit fill, no invocation ever waits on another workgroup.
 //
-// Phase 1 (every row WG, 128 lanes): router.comp verbatim -- p = sigmoid(logit), selection by p + bias (top k),
-//   weights = p_sel / (sum p_sel + eps) * wscale, writing ids[row*k + rank] and rw[row*k + rank].
+// Phase 1 (every row WG, 128 lanes): p = sigmoid(logit), selection by p + bias (top k), weights =
+//   p_sel / (sum p_sel + eps) * wscale, writing ids[row*k + rank] and rw[row*k + rank]. The generalized
+//   wave64 max/ballot/min-index selector replaces the old O(ne^2) LDS rank scan.
 // Phase 2: count-then-exit relay (router_fused.comp:74-121). An invocation-scoped device fence orders this WG's
 //   ids/rw stores; the workgroup barrier makes them visible-within-agent to the elected leader; the
 //   Device/AcquireRelease RMW makes them available to the one leader that observes the final count.
@@ -15,14 +16,23 @@
 //   list[off+p]       = original pair index; experts ascending, original pair order within an expert;
 //                       an expert with cnt > maxr becomes ceil(cnt/maxr) items ([4,2] for cnt 6, maxr 4).
 //   rdone             = reset to 0 with Release before exit.
+//   ids[64 + off+p]   = the same sorted pair stream written to `list`, in the scratch range moe_pair_order
+//                       uses (moe_pair_order.comp): the host feeds it to the DIRECT ungrouped mmv6 gate_up /
+//                       down dispatches as their SORTED table (ids has NMAX * top_k >= 8192 entries; only
+//                       [0, n*k) <= [0, 64) is routed data here, so ids[64..128) is free). Same permutation
+//                       as moe_pair_order (ascending expert, stable pair order) -> the separate dispatch is
+//                       skipped when this tail is active (engine CHERRY_MOE_DEDUP_SORT).
 // Cross-workgroup reads of ids and all table writes go through the coherent types (glc), per common.glsl: the
 // scalar/vector L1 is not invalidated by the leader's acquire on gfx8, so plain loads can read stale lines.
-// Subgroup intrinsics (subgroupElect) run in workgroup-uniform control flow only [L18].
+// Subgroup intrinsics run in workgroup-uniform control flow only [L18].
 //
 // Dispatch exactly tick_n(tick) workgroups in x; a WG that early-exits (r >= n) does not count in (same
 // requirement as router_fused's grid_x). maxr is a push constant so one pipeline serves MAXR 2/4/8.
-// Requires ne == 128 (router.comp's lane count) and 1 <= maxr, pairs <= 64.
+// Requires wave64, ne == 128 (router.comp's lane count) and 1 <= maxr, pairs <= 64.
 #pragma use_vulkan_memory_model
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_memory_scope_semantics : require
 #include "common.glsl"
 
@@ -35,12 +45,13 @@ layout(push_constant, scalar) uniform P {
     uint gx_gu, gx_dn, maxr;                 // row tiles for gate_up / down, max pairs per item
 } p;
 
-shared float sel[128];
 shared uint top_id[16];   // expert of each selected rank
 shared float top_pr[16];  // its probability
 shared uint cnt[128];     // pairs per expert
 shared uint offs[129];    // first pair_list slot of each expert
 shared uint ibase[129];   // first item index of each expert
+shared uint emask[2][128]; // low/high pair-index bitsets per expert, for stable O(pairs) scatter
+shared uint wave_pairs[2], wave_items[2];
 shared uint s_won;
 
 void main() {
@@ -49,18 +60,36 @@ void main() {
     uint n = tick_n(p.tick);
     if (r >= n) return;
 
-    // ---- Phase 1: router.comp verbatim -------------------------------------------------------
-    float pv = sigmoid(F32(p.logits).v[r * p.ne + t]);
-    float sv = pv + F32(p.bias).v[t];
-    sel[t] = isnan(sv) ? -3.0e38 : sv;
-    barrier();
-    // rank by (value, index): every expert has a distinct rank; the k winners write themselves at their rank
-    uint rk = 0u;
-    float me = sel[t];
-    for (uint o = 0u; o < p.ne; ++o) { float so = sel[o]; rk += (so > me || (so == me && o < t)) ? 1u : 0u; }
-    if (rk < p.k) {
-        top_id[rk] = t;
-        top_pr[rk] = pv;
+    // ---- Phase 1: router.comp's exact wave64 max8 selector ------------------------------
+    // Wave 0 reproduces router.comp's wave64 exactly (lane t owns experts t and t + 64 - all 128).
+    // Wave 1 runs the identical loop but sees only experts 64..127 (id1 = t + 64 is out of range):
+    // its winners are never published (only t == 0 of wave 0 writes top_id / top_pr), so it is pure
+    // retirable waste, kept so the rank loop stays workgroup-uniform control flow for the subgroup ops.
+    uint id0 = t, id1 = t + 64u;
+    bool valid0 = id0 < p.ne, valid1 = id1 < p.ne;
+    float pv0 = valid0 ? sigmoid(F32(p.logits).v[r * p.ne + id0]) : 0.0;
+    float pv1 = valid1 ? sigmoid(F32(p.logits).v[r * p.ne + id1]) : 0.0;
+    float v0 = valid0 ? pv0 + F32(p.bias).v[id0] : -1.0 / 0.0;
+    float v1 = valid1 ? pv1 + F32(p.bias).v[id1] : -1.0 / 0.0;
+    v0 = isnan(v0) ? -3.0e38 : v0;
+    v1 = isnan(v1) ? -3.0e38 : v1;
+    bool chosen0 = false, chosen1 = false;
+    for (uint rank = 0u; rank < p.k; ++rank) {
+        bool cand0 = valid0 && !chosen0, cand1 = valid1 && !chosen1;
+        float bv = cand0 ? v0 : -1.0 / 0.0;
+        uint bi = cand0 ? id0 : 64u;
+        float bp = cand0 ? pv0 : 0.0;
+        if (cand1 && (!cand0 || v1 > bv || (v1 == bv && id1 < bi))) { bv = v1; bi = id1; bp = pv1; }
+        float mx = subgroupMax(bv);
+        uint mi = subgroupMin((cand0 || cand1) && bv == mx ? bi : 0xFFFFFFFFu);
+        uvec4 winners = subgroupBallot((cand0 || cand1) && bv == mx && bi == mi);
+        // k > ne guard: an empty ballot must not reach findLSB(0); lane 0's bp is 0 in that round.
+        uint lane = winners.x != 0u ? findLSB(winners.x) : (winners.y != 0u ? 32u + findLSB(winners.y) : 0u);
+        uint wi = mi;
+        float wp = subgroupShuffle(bp, lane);
+        if (t == 0u) { top_id[rank] = wi; top_pr[rank] = wp; }
+        if (valid0 && id0 == wi) chosen0 = true;
+        if (valid1 && id1 == wi) chosen1 = true;
     }
     barrier();
     if (t < p.k) {
@@ -83,26 +112,34 @@ void main() {
 
     // ---- Phase 3: the closing WG builds the dedup worklist -----------------------------------
     uint np = n * p.k;
-    for (uint i = t; i < p.ne; i += 128u) cnt[i] = 0u;
+    for (uint e = t; e < p.ne; e += 128u) { cnt[e] = 0u; emask[0][e] = 0u; emask[1][e] = 0u; }
     barrier();
-    // Explicit scope: with use_vulkan_memory_model, an unscoped atomicAdd on shared memory compiles to
-    // ScopeQueueFamily (5), not the Workgroup scope its storage class allows. A non-zero storage class also
-    // forces one of Release/Acquire/AcquireRelease; there is no ordering to gain, but the barrier below
-    // publishes the counts anyway and ds_add costs the same.
-    for (uint i = t; i < np; i += 128u)
-        atomicAdd(cnt[GU32(p.ids).v[i]], 1u, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    // One histogram atomic and one bitset atomic per pair. The bitset makes the later scatter stable
+    for (uint i = t; i < np; i += 128u) {
+        uint e = GU32(p.ids).v[i];
+        atomicAdd(cnt[e], 1u, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        atomicAdd(emask[i >> 5][e], 1u << (i & 31u), gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    }
+    barrier();
+    // Parallel exclusive scans: one wave64 covers experts 0..63, the other 64..127. Invalid tail lanes
+    // contribute zero. Each wave's leader publishes its totals for the second wave's base offsets.
+    uint c = t < p.ne ? cnt[t] : 0u;
+    uint nit = t < p.ne ? (c + p.maxr - 1u) / p.maxr : 0u;
+    uint po = subgroupExclusiveAdd(c);
+    uint io = subgroupExclusiveAdd(nit);
+    uint wave_np = subgroupAdd(c);
+    uint wave_ni = subgroupAdd(nit);
+    if (subgroupElect()) {
+        wave_pairs[gl_SubgroupID] = wave_np;
+        wave_items[gl_SubgroupID] = wave_ni;
+    }
+    barrier();
+    uint wp = gl_SubgroupID == 0u ? 0u : wave_pairs[0];
+    uint wi = gl_SubgroupID == 0u ? 0u : wave_items[0];
+    if (t < p.ne) { offs[t] = wp + po; ibase[t] = wi + io; }
     barrier();
     if (t == 0u) {
-        // Item and pair_list bases per expert, plus the two dispatch headers. 128 experts: a serial scan is
-        // a few hundred cycles, once per dispatch.
-        uint o = 0u, b = 0u;
-        for (uint e = 0u; e < p.ne; ++e) {
-            offs[e] = o;
-            ibase[e] = b;
-            uint c = cnt[e];
-            o += c;
-            b += (c + p.maxr - 1u) / p.maxr;
-        }
+        uint b = wave_items[0] + wave_items[1];
         GU32 its = GU32(p.items);
         its.v[0] = b; its.v[1] = p.gx_gu; its.v[2] = b; its.v[3] = 1u;
         GU32 dn = GU32(p.items_dn);
@@ -110,20 +147,25 @@ void main() {
     }
     barrier();
     for (uint e = t; e < p.ne; e += 128u) {
-        uint c = cnt[e], o = offs[e], it = ibase[e];
-        for (uint s = 0u; s < c; s += p.maxr) {
+        uint ec = cnt[e], o = offs[e], it = ibase[e];
+        for (uint s = 0u; s < ec; s += p.maxr) {
             GU32(p.items).v[4u + 3u * it] = e;
             GU32(p.items).v[5u + 3u * it] = o + s;
-            GU32(p.items).v[6u + 3u * it] = min(p.maxr, c - s);
+            GU32(p.items).v[6u + 3u * it] = min(p.maxr, ec - s);
             ++it;
         }
     }
-    // Ascending original pair index within each expert (reproducible; pair results are independent).
+    // Stable ascending original pair index within each expert, using the parallel histogram's bitset.
+    // The same permutation is mirrored into ids[64 + slot]: the sorted-table scratch of moe_pair_order
+    // (ascending expert, stable within expert), consumed by the DIRECT ungrouped mmv6 dispatches when
+    // SORTED = 1. ids[0..np) is the only routed-data range here, so ids[64..64+np) cannot alias it.
     for (uint i = t; i < np; i += 128u) {
         uint e = GU32(p.ids).v[i];
-        uint rank = 0u;
-        for (uint q = 0u; q < i; ++q) rank += (GU32(p.ids).v[q] == e) ? 1u : 0u;
+        uint64_t mask = uint64_t(emask[0][e]) | (uint64_t(emask[1][e]) << 32);
+        uint64_t earlier = mask & ((1ul << i) - 1ul);
+        uint rank = uint(bitCount(uint(earlier))) + uint(bitCount(uint(earlier >> 32))); // np <= 64
         GU32(p.list).v[offs[e] + rank] = i;
+        GU32(p.ids).v[64u + offs[e] + rank] = i;
     }
     memoryBarrier();
     barrier();

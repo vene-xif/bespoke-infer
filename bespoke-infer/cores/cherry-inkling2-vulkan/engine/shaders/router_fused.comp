@@ -1,11 +1,15 @@
 #version 460
 // L-027 Card B: one dispatch = the tuned F32 router GEMV (mmv body, VR=0) + router.comp's top-k tail.
-// All workgroups write rlog, fence it, and atomically count in; the single closing workgroup scans rlog
-// and writes ids/rw. No invocation ever waits on another workgroup (no grid sync / no polling).
+// All workgroups write rlog, fence it, and atomically count in; the single closing workgroup runs
+// router.comp's max/ballot max8 tail (no O(ne^2) rank scan) and writes ids/rw. No invocation ever
+// waits on another workgroup (no grid sync / no polling).
 // The Vulkan memory model is required for the release/acquire edge carried by rdone's atomic RMW:
 // #pragma must precede the include; GL_KHR_memory_scope_semantics must precede it too (GLSL ordering).
 #pragma use_vulkan_memory_model
 #extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require   // subgroupMax / subgroupMin (portable SPIR-V)
+#extension GL_KHR_shader_subgroup_shuffle : require     // subgroupShuffle (portable SPIR-V)
 #include "dq.glsl"
 
 layout(local_size_x = 64) in;
@@ -31,7 +35,6 @@ layout(push_constant, scalar) uniform P {
 } p;
 
 shared uint s_won;
-shared float sel[128];
 shared uint top_id[16];
 shared float top_pr[16];
 
@@ -83,31 +86,42 @@ void main() {
     }
     barrier();
 
-    // ---- Phase 3: the closing workgroup executes router.comp's body, per batch row ------------
+    // ---- Phase 3: the closing workgroup executes router.comp's max/ballot max8 tail, per row ---
+    // One wave64 owns all m_exp experts (two registers per lane); top_k max/ballot/shuffle rounds
+    // replace the O(m_exp^2) rank scan. Ties break by expert index; the per-row loop is uniform
+    // control flow (nb, m_exp, top_k are uniform), so every barrier stays WG-uniform.
     if (s_won == 1u) {
+        uint id0 = t, id1 = t + 64u;
+        bool valid0 = id0 < p.m_exp, valid1 = id1 < p.m_exp;
         for (uint b = 0u; b < nb; ++b) {
-            // two 64-lane rounds cover the 128 experts (router.comp's 128 lanes; e = t + 64*round)
-            for (uint round = 0u; round < 2u; ++round) {
-                uint e = t + 64u * round;
-                float pv = sigmoid(GF32(p.rlog).v[b * p.m_exp + e]);
-                float sv = pv + F32(p.bias).v[e];
-                sel[e] = isnan(sv) ? -3.0e38 : sv;
-                barrier();
+            float pv0 = valid0 ? sigmoid(GF32(p.rlog).v[b * p.m_exp + id0]) : 0.0;
+            float pv1 = valid1 ? sigmoid(GF32(p.rlog).v[b * p.m_exp + id1]) : 0.0;
+            float v0 = valid0 ? pv0 + F32(p.bias).v[id0] : -1.0 / 0.0;
+            float v1 = valid1 ? pv1 + F32(p.bias).v[id1] : -1.0 / 0.0;
+            v0 = isnan(v0) ? -3.0e38 : v0;
+            v1 = isnan(v1) ? -3.0e38 : v1;
+            bool chosen0 = false, chosen1 = false;
+            for (uint rank = 0u; rank < p.top_k; ++rank) {
+                bool cand0 = valid0 && !chosen0, cand1 = valid1 && !chosen1;
+                float bv = cand0 ? v0 : -1.0 / 0.0;
+                uint bi = cand0 ? id0 : 64u;
+                float bp = cand0 ? pv0 : 0.0;
+                if (cand1 && (!cand0 || v1 > bv || (v1 == bv && id1 < bi))) { bv = v1; bi = id1; bp = pv1; }
+                float mx = subgroupMax(bv);
+                uint mi = subgroupMin((cand0 || cand1) && bv == mx ? bi : 0xFFFFFFFFu);
+                uvec4 winners = subgroupBallot((cand0 || cand1) && bv == mx && bi == mi);
+                // router.comp's k > ne guard: once every candidate is chosen (or top_k exceeds m_exp
+                // outright) a round's ballot is empty and findLSB(0) is undefined; the empty case
+                // parks on lane 0, whose bp is 0.0 then, so the sentinel round records id = 0xFFFFFFFF
+                // (mi) with weight 0 instead of invoking UB. (The /tmp prototype lacked this clause.)
+                uint lane = winners.x != 0u ? findLSB(winners.x) : (winners.y != 0u ? 32u + findLSB(winners.y) : 0u);
+                uint wi = mi;
+                float wp = subgroupShuffle(bp, lane);
+                if (t == 0u) { top_id[rank] = wi; top_pr[rank] = wp; }
+                if (valid0 && id0 == wi) chosen0 = true;
+                if (valid1 && id1 == wi) chosen1 = true;
             }
-            for (uint round = 0u; round < 2u; ++round) {
-                uint e = t + 64u * round;
-                float me = sel[e];
-                uint rk = 0u;
-                for (uint o = 0u; o < p.m_exp; ++o) {
-                    float so = sel[o];
-                    rk += (so > me || (so == me && o < e)) ? 1u : 0u;
-                }
-                if (rk < p.top_k) {
-                    top_id[rk] = e;
-                    top_pr[rk] = sigmoid(GF32(p.rlog).v[b * p.m_exp + e]);
-                }
-                barrier();
-            }
+            barrier();
             if (t < p.top_k) {
                 float s = 0.0;
                 for (uint i = 0u; i < p.top_k; ++i) s += top_pr[i];

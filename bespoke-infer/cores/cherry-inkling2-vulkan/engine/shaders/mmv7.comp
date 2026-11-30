@@ -2,7 +2,8 @@
 // Batched mat-vec for decode (2 <= rows <= NB): mmv6's layout (8 lanes per output row, a lane per 32-weight group),
 // but each lane dequantizes its group once into registers and dots it with every input row. The activations of all
 // rows are staged one 256-wide chunk (8 groups) at a time in shared memory, padded so the 8 lanes of a row hit
-// different banks. Formats: F32, BF16, Q8_0, Q5_K, Q6_K. y[b0 + b][row] = alpha * dot(W[row], x[b0 + b]) (+ y if acc).
+// different banks. Formats: F32, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL. IQ4_NL stages its 16-entry codebook in
+// shared memory once per workgroup. y[b0 + b][row] = alpha * dot(W[row], x[b0 + b]) (+ y if acc).
 #include "dq.glsl"
 layout(local_size_x_id = 4) in;
 layout(constant_id = 0) const uint FMT = 2u;
@@ -12,9 +13,9 @@ layout(constant_id = 3) const uint WAVES = 4u;
 layout(constant_id = 4) const uint WGS = 256u;  // = 64 * WAVES
 layout(constant_id = 5) const uint MOE = 0u;    // 1: workgroup y = moe_route item (expert, list offset, rows <= NB)
 const uint DQ16_GRID_ = FMT == 6u ? 512u : FMT == 7u ? 1024u : FMT == 8u ? 2048u : FMT == 9u ? 256u : 288u;
-shared uint WT[FMT >= 6u ? DQ16_GRID_ + 128u : 1u];
+shared uint WT[FMT >= 6u ? DQ16_GRID_ + 128u : 1u];  // FMT 6..9: grid+ksigns; FMT 10: IQ4_NL values in WT[0..15]; FMT 11: fp4+scales
 #include "dq16.glsl"
-shared vec2 XC[NB * 136u];                      // [b][group 0..7][17 vec2: 16 values + pad]
+shared vec2 XC[NB * 136u * (FMT == 10u ? 2u : 1u)];   // FMT 10: double-buffered x staging (17 KiB, 3 WGs/CU)
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16b { uint16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U4 { uvec4 v[]; };
 
@@ -35,7 +36,17 @@ vec4 cvs(uint q) { return vec4(float(bitfieldExtract(int(q), 0, 8)), float(bitfi
 
 // weights 4i..4i+3 of 32-weight group g of the row at `row`
 void group_w(uint64_t row, uint g, out vec4 w[8]) {
-    if (FMT >= 6u) {   // expert formats: two 16-weight halves (tables in shared memory)
+    if (FMT == 10u) {   // IQ4_NL: 18-byte block, qs[16] (low/high nibble), 16-entry codebook staged in WT once per WG
+        uint64_t blk = row + uint64_t(g) * 18u;
+        float d = h16(blk);
+        for (uint i = 0u; i < 4u; ++i) {
+            uint q = u32h(blk + 2u + 4u * i);
+            w[i] = vec4(d * uintBitsToFloat(WT[q & 15u]), d * uintBitsToFloat(WT[(q >> 8) & 15u]),
+                        d * uintBitsToFloat(WT[(q >> 16) & 15u]), d * uintBitsToFloat(WT[(q >> 24) & 15u]));
+            w[4u + i] = vec4(d * uintBitsToFloat(WT[(q >> 4) & 15u]), d * uintBitsToFloat(WT[(q >> 12) & 15u]),
+                             d * uintBitsToFloat(WT[(q >> 20) & 15u]), d * uintBitsToFloat(WT[(q >> 28) & 15u]));
+        }
+    } else if (FMT >= 6u) {   // expert formats: two 16-weight halves (tables in shared memory)
         float h[16];
         dq16(row, g, 0u, h);
         for (uint i = 0u; i < 4u; ++i) w[i] = vec4(h[4u * i], h[4u * i + 1u], h[4u * i + 2u], h[4u * i + 3u]);
@@ -131,30 +142,35 @@ void main() {
         wrow0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * WAVES * 8u;
     }
     if (wrow0 >= p.M) return;   // uniform per workgroup
-    if (FMT >= 6u) {
+    if (FMT == 10u) {
+        // IQ4_NL: only the 16-entry T_IQ4NL codebook is needed; stage it once per workgroup.
+        for (uint i = t; i < 16u; i += WGS) WT[i] = U32(p.tabs).v[T_IQ4NL + i];
+    } else if (FMT >= 6u) {
         dq16_tables(p.tabs, t, WGS);   // visible after the first chunk barrier
     }
+    if (FMT == 10u) barrier();   // WT grid visible; double-buffered X needs no write-drain barrier
     uint row = wrow0 + wave * 8u + (lane >> 3), ib = lane & 7u;
     bool live = row < p.M;
     uint64_t wr = wbase + uint64_t(row) * p.row_bytes;
     float acc[NB];
     for (uint b = 0u; b < NB; ++b) acc[b] = 0.0;
     for (uint c = 0u; c < (G + 7u) / 8u; ++c) {
-        barrier();
+        uint xb = FMT == 10u ? (c & 1u) * (NB * 136u) : 0u;
+        if (FMT != 10u) barrier();
         for (uint idx = t; idx < NB * 64u; idx += WGS) {
             uint b = idx >> 6, j = idx & 63u;
             bool inb = b < nb && c * 256u + 4u * j < p.K;
             vec4 v = inb ? V4(p.x + (uint64_t(xrow[min(b, NB - 1u)]) * p.ldx + c * 256u) * 4u).v[j] : vec4(0.0);
-            uint o = b * 136u + (j >> 3) * 17u + 2u * (j & 7u);
+            uint o = xb + b * 136u + (j >> 3) * 17u + 2u * (j & 7u);
             XC[o] = v.xy;
             XC[o + 1u] = v.zw;
         }
-        barrier();
+        barrier();   // x writes visible; the other buffer is only overwritten two iterations from now
         if (live && c * 8u + ib < G) {
             vec4 w[8];
             group_w(wr, c * 8u + ib, w);
             for (uint b = 0u; b < NB; ++b) {
-                uint o = b * 136u + ib * 17u;
+                uint o = xb + b * 136u + ib * 17u;
                 float s = 0.0;
                 for (uint i = 0u; i < 8u; ++i) s += dot(w[i], vec4(XC[o + 2u * i], XC[o + 2u * i + 1u]));
                 acc[b] += s;

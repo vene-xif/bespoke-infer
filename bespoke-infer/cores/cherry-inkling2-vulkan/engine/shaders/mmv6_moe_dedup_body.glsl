@@ -3,7 +3,7 @@
     uint ib = g & 7u;
     uint xo = g * 8u;
     float rp[8];                 // sized for the largest specialization, see acc[] in the caller
-    for (uint pi = 0u; pi < MAXR; ++pi) rp[pi] = 0.0;
+    for (uint pi = 0u; pi < PAIR_N; ++pi) rp[pi] = 0.0;
 
     if (FMT == 0u) {           // F32: 32 floats (8 vec4) per 32-weight group
         uint64_t blk = row + uint64_t(g) * 128u;
@@ -206,4 +206,4 @@
             rp[pi] = d * (0.5 + float(aux >> 28)) * 0.5 * s;
         }
     }
-    for (uint pi = 0u; pi < MAXR; ++pi) acc[pi] += rp[pi];
+    for (uint pi = 0u; pi < PAIR_N; ++pi) acc[pi] += rp[pi];

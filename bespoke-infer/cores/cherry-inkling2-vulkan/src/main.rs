@@ -240,7 +240,7 @@ enum Cmd {
         /// keep only the first N tokens (0 = all)
         #[arg(long, default_value_t = 0)]
         max_tokens: usize,
-        /// tokens per independent segment (KV / conv state resets; passes are capped at 1024 rows)
+        /// tokens per independent segment (KV / conv state resets; passes are capped at 2048 rows)
         #[arg(long, default_value_t = 2048)]
         chunk: usize,
     },

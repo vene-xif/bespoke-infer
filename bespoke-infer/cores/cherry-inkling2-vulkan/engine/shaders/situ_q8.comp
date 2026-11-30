@@ -1,0 +1,62 @@
+#version 460
+// Prefill wave 8: fused MoE prefill SiTU + Q8_1. Byte-compatible with situ.comp followed by x_quant.comp:
+// one 4-lane group owns 32 activations, computes SiTU in registers, then performs the same
+// max/sum xor reductions, round/clamp and 40-byte block layout as x_quant.comp. Dispatched as ONE
+// wave64 workgroup (grid (1, n * top_k, 1)) over gate_up pairs, replacing the situ -> barrier ->
+// x_quant pair of the gemm_gate_up -> situ -> gemm_down prefill chain (kernel-kb 2026-11-30:
+// -30.4 ms @ 4k chunk 2048, -5.9 ms @ 4k chunk 1024, 0 bit-diffs on the xq blocks).
+#extension GL_EXT_control_flow_attributes : enable
+#include "common.glsl"
+#include "situ.glsl"
+
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t gu, xq, tick;
+    uint F, k;
+    float beta, lb;
+} p;
+
+uint pack4(int a, int b, int c, int d) {
+    return (uint(a) & 255u) | ((uint(b) & 255u) << 8u) | ((uint(c) & 255u) << 16u) | ((uint(d) & 255u) << 24u);
+}
+
+void main() {
+    uint pair = gl_WorkGroupID.y;
+    if (pair >= tick_n(p.tick) * p.k) return;
+    uint t = gl_LocalInvocationID.x;
+    uint i = t * 8u;
+    if (i >= p.F) return;
+
+    uint64_t gb = p.gu + (uint64_t(pair) * 2u * p.F + i) * 4ul;
+    uint64_t ub = gb + uint64_t(p.F) * 4ul;
+    vec4 ga = V4(gb).v[0], gb4 = V4(gb + 16ul).v[0];
+    vec4 ua = V4(ub).v[0], ub4 = V4(ub + 16ul).v[0];
+    float v[8] = {
+        situ_act(ga.x, ua.x, p.beta, p.lb), situ_act(ga.y, ua.y, p.beta, p.lb),
+        situ_act(ga.z, ua.z, p.beta, p.lb), situ_act(ga.w, ua.w, p.beta, p.lb),
+        situ_act(gb4.x, ub4.x, p.beta, p.lb), situ_act(gb4.y, ub4.y, p.beta, p.lb),
+        situ_act(gb4.z, ub4.z, p.beta, p.lb), situ_act(gb4.w, ub4.w, p.beta, p.lb)
+    };
+    float mx = 0.0, sum = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        mx = max(mx, abs(v[j]));
+        sum += v[j];
+    }
+    // lanes 4j..4j+3 own one 32-value block: xor 1 and 2 reduce within that group (all subgroup sizes >= 4)
+    mx = max(mx, subgroupShuffleXor(mx, 1u));
+    mx = max(mx, subgroupShuffleXor(mx, 2u));
+    sum += subgroupShuffleXor(sum, 1u);
+    sum += subgroupShuffleXor(sum, 2u);
+    float dx = mx / 127.0, inv = dx > 0.0 ? 1.0 / dx : 0.0;
+    int q[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) q[j] = clamp(int(round(v[j] * inv)), -127, 127);
+    // one workgroup covers 64 blocks of 32 lanes: F <= 2048 (the host asserts the gate_up width)
+    uint blk = t >> 2u, part = t & 3u;
+    uint64_t dst = p.xq + (uint64_t(pair) * (p.F / 32u) + blk) * 40ul;
+    U32(dst + uint64_t(2u * part) * 4ul).v[0] = pack4(q[0], q[1], q[2], q[3]);
+    U32(dst + uint64_t(2u * part + 1u) * 4ul).v[0] = pack4(q[4], q[5], q[6], q[7]);
+    if (part == 0u) {
+        F32(dst + 32ul).v[0] = dx;
+        F32(dst + 36ul).v[0] = sum;
+    }
+}

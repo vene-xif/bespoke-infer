@@ -670,9 +670,11 @@ pub fn mmv6_rpw(fmt: u32, k: usize) -> usize {
     }
 }
 
-/// Formats mmv7 (batched decode) decodes
+/// Formats mmv7 (batched decode) decodes: F32 / BF16 / Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_NL (fmt 10, decode
+/// wave 8: the 18-byte block + a 16-entry codebook staged in WT[0..15]; nibble order matches
+/// dequantize_row_iq4_nl). NVFP4 (11) and the IQ2/IQ3 set stay out - no group_w branch / untested.
 pub fn mmv7_fmt(fmt: u32) -> bool {
-    matches!(fmt, 0..=5)
+    matches!(fmt, 0..=5) || fmt == 10
 }
 
 /// mmv7 specialization: [fmt, max rows, groups, waves, workgroup size]
@@ -711,7 +713,8 @@ pub fn mmv6_spec_full(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bo
 }
 
 /// mmv6 specialization with an explicit codebook-in-LDS choice (autotune explores both for the IQ formats).
-/// `sorted`: ids[64 + z] holds moe_pair_order's stable permutation (only for MoE pipelines with <= 64 pairs).
+/// `sorted`: ids[64 + z] holds the stable pair permutation - moe_pair_order's (L-025) or router_dedup's
+/// Phase 3 mirror (spec §2), identical tables (only for MoE pipelines with <= 64 pairs).
 /// The pre-wave-1 defaults: UNR = 0 (rolled loop), XLDS = 2 (x padded in LDS), no SiTU.
 pub fn mmv6_spec_tl(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bool>, sorted: bool) -> Vec<u32> {
     mmv6_spec_full(fmt, moe, k, waves, tlds, 0, 2, sorted, false)

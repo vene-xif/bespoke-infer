@@ -1,0 +1,197 @@
+#version 460
+// mmv7_q5_q6_dot4.comp -- K-quant weights (Q5_K / Q6_K) x repo-x_quant Q8_1 activations,
+// batched mat-vec via v_dot4_i32_i8 (dotPacked4x8EXT), gfx1030. Same SG/RPW/XLD design as
+// mmv7_q8_dot4.comp (one lane per 32-weight group, LDS-staged Q8_1 blocks, xor-mask reduction).
+//
+// FMT=4 Q5_K (176 B / 256 weights): per 32-value group c = g&7, j = c>>1, hi = c&1:
+//   sc/mn from bytes blk+4..+15 (scale_min_k4 layout), d1 = f16(blk)*sc, m1 = f16(blk+2)*mn.
+//   q byte = low nibble at blk+48+32*j+l0 shifted by 4*hi, OR high bit at blk+16+l0 bit c (<<4).
+//   q in 0..31 (fits signed i8), so 8 dot4 over the 32 bytes give the integer dot with XQ.
+//   y += fma(float(dot), d1*dx, 0) - m1*xsum; xsum is the f32 sum of the 32 x values (x_quant +36).
+// FMT=5 Q6_K (210 B / 256 weights): per 32-value group n = (g>>2)&1, quarter = g&3:
+//   two 16-value halves, scales sc0/sc1 = signed i8 at blk+192+8*n+2*quarter(+1) times f16(blk+208).
+//   q byte = low nibble (blk+64*n+32*(quarter&1)+16*h+4*k4, shift 4*(quarter>=2)) |
+//            high 2 bits (blk+128+32*n+16*h+4*k4, shift 2*quarter) << 4, then -32 without borrow.
+//   4 dot4 per half, one fma with (d*sc)*dx per half (same dx as gemm_mmq XQ=1 HALF_SCALE path).
+//
+// Q8_1 X block (40 B, EXACT bytes from the repo engine's x_quant.comp): 32 signed int8 at +0..+31,
+// f32 dx = max|x|/127 at +32, f32 sum(x) at +36. XLD=1 stages these in LDS (3 uvec4 per block),
+// XLD=0 reads them straight from global (zero barriers, zero LDS).
+//
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+// Spec constants: 0 NB, 1 G=K/32, 2 RPW, 3 WGS=SG*WAVES, 4 SG, 5 WAVES, 6 XLD, 7 DBG, 8 FMT.
+// Push: standard mmv7 128-B prefix; p.tick carries the Q8_1 X base address; p.x is unused.
+#include "dq.glsl"
+layout(local_size_x_id = 3) in;
+layout(constant_id = 0) const uint NB = 4u;
+layout(constant_id = 1) const uint G = 72u;
+layout(constant_id = 2) const uint RPW = 4u;
+layout(constant_id = 3) const uint WGS = 256u;
+layout(constant_id = 4) const uint SG = 64u;
+layout(constant_id = 5) const uint WAVES = 4u;
+layout(constant_id = 6) const uint XLD = 1u;
+layout(constant_id = 7) const uint DBG = 0u;
+layout(constant_id = 8) const uint FMT = 4u;
+
+const uint LPRW = SG / RPW;                     // lanes per row = 32-weight groups per chunk
+shared uvec4 XL[NB * LPRW * 3u];                // [b][blk][0..1]=i8 words, [2].x=dx bits, [2].y=sum bits
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, y, tick, ids, scale;
+    uint row_bytes, K, M, n, ldx, ldy, xdiv, expert_bytes, b0, acc;
+    float alpha;
+    uint nmul;
+    uint64_t tabs, list, items;
+} p;
+
+uint u8(uint64_t a) { return uint(U8(a).v[0]); }
+
+void load_xq(uint b, uint g, uint ib, uint64_t xb, uint xstride,
+             out uvec4 xa, out uvec4 xb4, out uint dxbits, out uint sumbits) {
+    if (XLD == 1u) {
+        uint s = (b * LPRW + ib) * 3u;
+        xa = XL[s]; xb4 = XL[s + 1u];
+        dxbits = XL[s + 2u].x;
+        sumbits = XL[s + 2u].y;
+    } else {
+        uint64_t xr = xb + uint64_t(p.b0 + b) * xstride + uint64_t(g) * 40u;
+        xa = uvec4(U32(xr).v[0], U32(xr + 4u).v[0], U32(xr + 8u).v[0], U32(xr + 12u).v[0]);
+        xb4 = uvec4(U32(xr + 16u).v[0], U32(xr + 20u).v[0], U32(xr + 24u).v[0], U32(xr + 28u).v[0]);
+        dxbits = floatBitsToUint(F32(xr + 32u).v[0]);
+        sumbits = floatBitsToUint(F32(xr + 36u).v[0]);
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t % SG, wave = t / SG;
+    if (p.b0 >= p.n) return;                    // uniform per workgroup
+
+    uint rr = lane / LPRW;                      // row within the wave
+    uint ib = lane % LPRW;                      // 32-weight group within the chunk
+    uint row = (gl_WorkGroupID.x * WAVES + wave) * RPW + rr;
+    bool live = row < p.M;
+    uint64_t wr = p.w + uint64_t(row) * p.row_bytes;
+    uint64_t xb = p.tick;
+    uint xstride = G * 40u;
+    uint nb = min(NB, p.n - p.b0);
+
+    float acc[NB];
+    [[unroll]] for (uint b = 0u; b < NB; ++b) acc[b] = 0.0;
+
+    for (uint c = 0u; c < (G + LPRW - 1u) / LPRW; ++c) {
+        if (XLD == 1u) {
+            // Stage NB * LPRW Q8_1 blocks (3 uvec4 each) with fully coalesced 16-B reads.
+            uint slots = NB * LPRW * 3u;
+            for (uint idx = t; idx < slots; idx += WGS) {
+                uint b = idx / (LPRW * 3u);
+                uint rem = idx % (LPRW * 3u);
+                uint blk = rem / 3u;
+                uint part = rem % 3u;
+                uint64_t src = xb + uint64_t(p.b0 + b) * xstride +
+                               uint64_t(c * LPRW + blk) * 40u + uint64_t(part * 4u) * 4u;
+                uvec4 v = uvec4(0u);
+                if (part < 2u) {
+                    v = uvec4(GU32(src).v[0], GU32(src + 4u).v[0],
+                              GU32(src + 8u).v[0], GU32(src + 12u).v[0]);
+                } else {
+                    v.x = floatBitsToUint(F32(src).v[0]);       // dx
+                    v.y = floatBitsToUint(F32(src + 4u).v[0]);  // sum(x), Q5_K min term
+                }
+                XL[idx] = v;
+            }
+            barrier();                          // XQ staging visible to every lane
+        }
+
+        uint g = c * LPRW + ib;
+        if (live && g < G) {                    // dead rows must not read past the weight buffer
+            uint wp[8];
+            float ws[2];                        // one scale per 16-value half (Q6_K), Q5_K uses ws[0]
+            float wmn = 0.0;                    // Q5_K: -dmin*mn
+            if (FMT == 4u) {
+                uint sc, mn;
+                uint cc = g & 7u, j = cc >> 1u, hi = cc & 1u;
+                uint64_t blk = wr + uint64_t(g >> 3) * 176u;
+                if (cc < 4u) {
+                    sc = u8(blk + 4u + cc) & 63u;
+                    mn = u8(blk + 8u + cc) & 63u;
+                } else {
+                    uint a4 = u8(blk + 8u + cc);
+                    sc = (a4 & 15u) | ((u8(blk + cc) >> 6) << 4);
+                    mn = (a4 >> 4) | ((u8(blk + 4u + cc) >> 6) << 4);
+                }
+                ws[0] = f16_at(blk) * float(sc);
+                wmn = f16_at(blk + 2u) * float(mn);
+                [[unroll]] for (uint k4 = 0u; k4 < 8u; ++k4) {
+                    uint l0 = 4u * (k4 & 3u) + 16u * (k4 >> 2u);
+                    uint ql = U32(blk + 48u + 32u * j + l0).v[0];
+                    uint qh = U32(blk + 16u + l0).v[0];
+                    wp[k4] = ((ql >> (4u * hi)) & 0x0F0F0F0Fu) | (((qh >> cc) & 0x01010101u) << 4u);
+                }
+            } else {                            // FMT == 5: Q6_K
+                uint n = (g >> 2) & 1u, quarter = g & 3u;
+                uint64_t blk = wr + uint64_t(g >> 3) * 210u;
+                float d = f16_at(blk + 208u);
+                uint64_t sca = blk + 192u + 8u * n + 2u * quarter;
+                ws[0] = d * float(int(u8(sca) << 24) >> 24);
+                ws[1] = d * float(int(u8(sca + 1u) << 24) >> 24);
+                uint shl = quarter >= 2u ? 4u : 0u, hish = 2u * quarter;
+                uint64_t ql0 = blk + 64u * n + 32u * (quarter & 1u);
+                uint64_t qh0 = blk + 128u + 32u * n;
+                [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                    [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) {
+                        uint lo = (b32h(ql0 + 16u * h + 4u * k4) >> shl) & 0x0F0F0F0Fu;
+                        uint hi = (b32h(qh0 + 16u * h + 4u * k4) >> hish) & 0x03030303u;
+                        uint q = lo | (hi << 4u);
+                        // q - 32 per packed byte without borrow (gemm_mmq Q6_K stage)
+                        uint is_neg = (q & 0x20202020u) ^ 0x20202020u;
+                        wp[4u * h + k4] = (q & 0x1F1F1F1Fu) | ((is_neg << 2u) | (is_neg << 1u) | is_neg);
+                    }
+                }
+            }
+            [[unroll]] for (uint b = 0u; b < NB; ++b) {
+                uvec4 xa, xb4;
+                uint dx, xsum;
+                load_xq(b, g, ib, xb, xstride, xa, xb4, dx, xsum);
+                float xd = uintBitsToFloat(dx);
+                if (FMT == 4u) {
+                    // Q5_K: one sc/mn per 32 values -> 8 dots and one fma + min term.
+                    int dsum = 0;
+                    [[unroll]] for (uint k4 = 0u; k4 < 8u; ++k4) {
+                        uvec4 xh = k4 < 4u ? xa : xb4;
+                        uint xk = k4 & 3u;
+                        uint xw = xk == 0u ? xh.x : xk == 1u ? xh.y : xk == 2u ? xh.z : xh.w;
+                        dsum += dotPacked4x8EXT(int(wp[k4]), int(xw));
+                    }
+                    acc[b] = fma(float(dsum), ws[0] * xd, acc[b]) - wmn * uintBitsToFloat(xsum);
+                } else {
+                    // Q6_K: two 16-value halves, each with its own signed i8 sub-scale.
+                    [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                        uvec4 xh = h == 0u ? xa : xb4;
+                        int dsum = 0;
+                        [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) {
+                            uint xw = k4 == 0u ? xh.x : k4 == 1u ? xh.y : k4 == 2u ? xh.z : xh.w;
+                            dsum += dotPacked4x8EXT(int(wp[4u * h + k4]), int(xw));
+                        }
+                        acc[b] = fma(float(dsum), ws[h] * xd, acc[b]);
+                    }
+                }
+            }
+        }
+        if (XLD == 1u) barrier();                // no lane may overwrite before all readers are done
+    }
+
+    [[unroll]] for (uint b = 0u; b < NB; ++b) {
+        float a = acc[b];
+        if (DBG == 1u) a = float(row * 100u + ib);
+        // Reduce ONLY the LPRW lanes that own this row (subgroupAdd would sum all 4 rows).
+        for (uint mask = LPRW >> 1u; mask > 0u; mask >>= 1u) a += subgroupShuffleXor(a, mask);
+        if (ib == 0u && live && b < nb) {
+            uint64_t ya = p.y + (uint64_t(p.b0 + b) * p.ldy + row) * 4u;
+            float r = p.acc == 2u ? p.alpha * tanh_s(a / p.alpha) : p.alpha * a;
+            if (p.acc == 1u) r += F32(ya).v[0];
+            F32(ya).v[0] = r;
+        }
+    }
+}

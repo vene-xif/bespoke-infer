@@ -148,3 +148,23 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 - `records/2026-11-28_l025-dspark-attn-lds_attempt01.md` (new, adopted AV removal / rejected F16S: LDS 49 -> 36 KiB bit-exact, 24 KiB f16 cell neutral)
 - `index.md` (+3 lines), `deadends.md` (+3 lines: WGS floor, pair order, f16 score matrix)
 - code trail (not KB files): `cores/cherry-inkling2-vulkan/engine/shaders/dspark_attn.comp`, `mmv6.comp`, new `moe_pair_order.comp`, `engine/src/{engine,gpu,kv,tune,dspark,selftest}.rs`, `src/serve.rs`, `engine/LOG.md` (L-025 entry); deployed via `deploy/install.sh`
+
+## 2026-11-30 decode auxiliary router promotion + GEMV prototype (cherry, gfx1030)
+
+- `records/2026-11-30_router-max8-promotion_attempt01.md` (new, adopted: generalized exact wave64 selector, 142,784 bit-exact cases)
+- `records/2026-11-30_router-gemv-max8-fusion_attempt01.md` (new, inconclusive: n=1 fused GEMV+max8 wins hot/cold; K-split no robust win)
+- `index.md` (+2 lines)
+- `cores/cherry-inkling2-vulkan/engine/shaders/router.comp` (promoted; no `.rs` or service changes)
+- external wiring spec: `/home/vene/.gemini/antigravity-cli/brain/62ea1b39-9a60-45f1-93f4-e6fa902315a4/scratch/decode_aux_wiring.md`
+- /tmp prototypes/logs: `/tmp/router_promote_test.c`, `/tmp/router_promote_diff.log`, `/tmp/router_gemv_opt_test.c`, `/tmp/router_gemv_opt_fused.comp`, `/tmp/router_gemv_opt_report.md`, `/tmp/router_gemv_opt_bench_final.log`, `/tmp/router_gemv_opt_p22_recheck.log`
+- read-only bottleneck audit: `/tmp/decode_aux_bottleneck_audit.md`
+- exhaustive prefill-n logs: `/tmp/router_promote_prefill_all_n.log`, `/tmp/router_promote_prefill_2048.log`
+
+## 2026-11-30 attn_pf vec4 partial stores (cherry, gfx1030)
+
+- `records/2026-11-30_attn-pf-vec4-partial-store_attempt01.md` (new, adopted: bit-identical partials, -8.9 % 4k / -5.2 % 16k isolated)
+- `index.md` (+1 line)
+- `cores/cherry-inkling2-vulkan/engine/shaders/attn_pf.comp` (epilogue only; no `.rs`, no service change)
+- /tmp harness + logs: `/tmp/attn_pf_opt_test.c`, `/tmp/apf_promote/{parity,classify,verify2,mini}.sh`, `/tmp/apf_promote/*.log`
+- read-only 4k prefill aux audit + harness: `/tmp/prefill_aux_audit.md`, `/tmp/prefill_aux_bench.c`
+- mix_b Opt 1 (exact 9x256 output tiling): `cores/cherry-inkling2-vulkan/engine/shaders/mix_b.comp`, `cores/cherry-inkling2-vulkan/engine/src/engine.rs`, `cores/cherry-inkling2-vulkan/engine/src/selftest.rs`, `cores/cherry-inkling2-vulkan/engine/LOG.md`, this record + index line

@@ -1,0 +1,32 @@
+#version 460
+// Prefill wave 8: pre-combine the top-k routed FFN expert rows once, preserving conv.comp xin()'s
+// ascending-e sum (bit-identical), so the post-FFN conv runs with flags = 1 instead of the
+// flags = 3 combine that re-sums the k expert rows per channel and per mode. Promoted from
+// /tmp/prefill_conv_situ.c (kernel-kb 2026-11-30: -16.1 ms @ 4k chunk 1024, neutral at 2048,
+// 0 bit-diffs on y and the conv state). Four adjacent channels per wave64 lane; D is a multiple
+// of four in the Inkling-2 FFN.
+#extension GL_EXT_control_flow_attributes : enable
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t dn, rw, xc, tick;
+    uint D, k;
+} p;
+
+void main() {
+    uint r = gl_WorkGroupID.y;
+    if (r >= tick_n(p.tick)) return;
+    uint c = gl_GlobalInvocationID.x * 4u;
+    if (c >= p.D) return;
+    float w[8];
+    [[unroll]] for (uint e = 0u; e < 8u; ++e) w[e] = e < p.k ? GF32(p.rw).v[r * p.k + e] : 0.0;
+    vec4 s = vec4(0.0);
+    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+        if (e < p.k) {
+            uint64_t a = p.dn + (uint64_t(r) * p.k + e) * p.D * 4ul + uint64_t(c) * 4ul;
+            s += V4(a).v[0] * w[e];
+        }
+    }
+    V4(p.xc + uint64_t(r) * p.D * 4ul + uint64_t(c) * 4ul).v[0] = s;
+}

@@ -126,7 +126,20 @@ fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crat
 /// Bump when the candidate set changes, so cached choices are re-tuned.
 /// 20: decode wave 1 - mmv6 flags (XLDS / UNR) and WAVES = 16 in the candidate set; `situ` keys for the fused
 /// gate_up epilogue get their own tuned choice.
-const CANDIDATES_VERSION: u32 = 20;
+/// 21: mmv7 covers IQ4_NL (fmt 10) -> the 8-row DFlash-2 draft GEMVs and the verify-row drafter inject GEMVs
+/// get batched-decode candidates for the first time (v20 had only mmv/mmv3 there).
+/// 22: single-row mmv (choice 0) is dropped from the candidate set exactly where mmv7 is a candidate
+/// (dense, nb > 1, mmv7_fmt, K % 256 == 0): tune_one's 8 back-to-back dispatches keep the tensor warm in the
+/// 128 MB Infinity Cache, which flatters mmv in-tuner although it loses 1.4-3.1x to mmv7 on cold DRAM at the
+/// verify shapes. mmv3 and every mmv7 candidate are kept untouched (unlike the rejected L-004 mmv3/mmvs filter).
+/// 23: v22's choice-0 exclusion applied to EVERY mmv7-eligible shape, starving the tiny-M matrices on 1-4 WGs
+/// out of 80 CUs. The first AUX_PROF=1 verify profile: ctrl_down (f0, m=64, K=4608) picked 4001 -> 1.97 ms @ n=4
+/// / 3.38 ms @ n=8, router (f0, m=128, K=2304) picked 4002 -> 1.04 / 1.60 ms, sink (f1, m=24, K=2304) picked
+/// 4016 -> 30x, 0.026 -> 0.770 ms @ n=8; mmv7 stays the winner at m >= 512 (k/v/q/o). Fix: keep the hot-IC mmv
+/// exclusion only where mmv7 has enough rows to fill the GPU (mmv7_ok && rows >= 512), so m < 512 keeps choice 0;
+/// and drop mmv7 from the candidate set entirely below 64 rows (m = 24/32 cannot beat mmv/mmv3 there and must
+/// not pick a 1-WG mmv7 by tuner noise).
+const CANDIDATES_VERSION: u32 = 23;
 
 /// Tune key; `situ` = the fused MoE gate_up SiTU choice (mmv6 SITU = 1 only, so it tunes separately:
 /// a non-SITU best choice need not be best with the fused epilogue).
@@ -189,7 +202,23 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
     // because tune_one's 8 back-to-back dispatches run the tensor warm in the 128 MB Infinity Cache and flatter the
     // LDS-staging kernels. It measured 0.2-0.3 ms/step SLOWER in the engine than the open candidate set (the k / v
     // projection asymmetry that motivated it is not a kernel-choice effect: both shapes share one tune key).
-    let mut cands: Vec<Choice> = if situ { Vec::new() } else { vec![0] };
+    // mmv7 (batched dense) is ON by default on cherry (L-011): the full G3 batched-decode campaign (fresh processes,
+    // all shapes) is deterministic and bit-clean here, and the tuner only ever keeps it when it times faster.
+    // `CHERRY_MMV7=0` (or the old `AUX_MMV7=0`) opts out; on aux1 the kernel was nondeterministic in-engine
+    // (run-to-run different logits on 2+ row batches although bitwise stable alone; cause open - aux LOG L-021).
+    // v21: IQ4_NL (fmt 10) joins - the shader's group_w branch is nibble-verified against ggml
+    // dequantize_row_iq4_nl; the 8-row DFlash-2 draft GEMVs are the first nb > 1 fmt-10 shapes.
+    // v23: mmv7 is a candidate only at rows >= 64: below that the whole shape fits a handful of workgroups,
+    // the kernel starves on 1-4 WGs out of 80 CUs and tuner noise can pick it (sink m=24: 30x in-engine).
+    let mmv7_ok = !situ && !moe && nb > 1 && t.rows() >= 64 && gpu::mmv7_fmt(t.fmt) && t.k() % 256 == 0
+        && [std::env::var("CHERRY_MMV7"), std::env::var("AUX_MMV7")].iter().flatten().all(|v| v != "0");
+    // v22 (narrowed by v23): where mmv7 is a candidate AND the shape has enough rows for mmv7 to fill the GPU
+    // (rows >= 512: k / v / q / o / head), single-row mmv (choice 0) is disqualified: its in-tuner win is a
+    // warm-cache artifact, see CANDIDATES_VERSION. Below 512 rows (sink m=24, ctrl_down m=64, router m=128)
+    // choice 0 stays, or the tiny-M matrices land on starved 1-4 WG mmv7. mmv3 stays everywhere (it beat mmv7
+    // on some warm benches and is batched; the L-004 failure came from dropping LDS-staging kernels wholesale).
+    let mmv_hot_ic = mmv7_ok && t.rows() >= 512;
+    let mut cands: Vec<Choice> = if situ || mmv_hot_ic { Vec::new() } else { vec![0] };
     if !situ {
         for r in [4u32, 8, 16] {
             if r as usize * ((t.row_bytes + 7) / 4) <= 8192 {
@@ -216,13 +245,7 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
             }
         }
     }
-    // mmv7 (batched dense) is ON by default on cherry (L-011): the full G3 batched-decode campaign (fresh processes,
-    // all shapes) is deterministic and bit-clean here, and the tuner only ever keeps it when it times faster.
-    // `CHERRY_MMV7=0` (or the old `AUX_MMV7=0`) opts out; on aux1 the kernel was nondeterministic in-engine
-    // (run-to-run different logits on 2+ row batches although bitwise stable alone; cause open - aux LOG L-021).
-    if !situ && nb > 1 && !moe && gpu::mmv7_fmt(t.fmt) && t.k() % 256 == 0
-        && [std::env::var("CHERRY_MMV7"), std::env::var("AUX_MMV7")].iter().flatten().all(|v| v != "0")
-    {
+    if mmv7_ok {
         for wv in [1u32, 2, 4, 8, 16] {
             cands.push(4000 + wv);
         }

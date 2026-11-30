@@ -38,8 +38,10 @@ struct Active {
     embs: Vec<Arc<Vec<f32>>>,
 }
 
-/// L-022: a 1024-row `attn_pf` chunk crosses the 10 s compute-ring timeout between 48k and 56k keys;
-/// keep it below 32768 (32k prefill stays ~44 s) and use 512 rows past it (clean through 131k).
+/// L-022 / NMAX 2048: an `attn_pf` chunk crosses the 10 s compute-ring timeout on a rows x keys
+/// budget - with 2048-row chunks the unsplit full-attention scan now splits from 24576 keys
+/// (ATTN_PF_SPLIT_FROM), half the old 1024-row threshold; the deep rule still keeps the frontier
+/// below 32768 (32k prefill stays ~44 s) and uses 512 rows past it (clean through 131k).
 const DEEP_PF_FROM: usize = 32768;
 const DEEP_PF_CHUNK: usize = 512;
  /// chunks of one prompt per run_many call when nobody is decoding
@@ -268,7 +270,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
     };
     // prefill buckets, then decode buckets (a single GPU: one microbatch per call is all warmup needs)
     let trace = std::env::var("AUX_TRACE").is_ok();
-    for &n in &[1024usize, 512, 256, 128, 64, 32, 16] {
+    for &n in &[2048usize, 1024, 512, 256, 128, 64, 32, 16] {
         if trace {
             eprintln!("[warmup] prefill {n}");
         }

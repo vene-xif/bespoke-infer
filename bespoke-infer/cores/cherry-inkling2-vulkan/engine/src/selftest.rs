@@ -525,7 +525,9 @@ fn topk_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
 
 /// P5 §5.3: router_dedup + mmv6_moe_dedup against the production pair (router.comp + mmv6, the ungrouped
 /// mmv_moe down shape) on real blk.0 weights: ids, rw and every down output float bit-for-bit, plus the
-/// worklist (headers, ascending experts, 4-pair item splits, pair-list coverage) and the rdone reset.
+/// worklist (headers, ascending experts, 4-pair item splits, pair-list coverage, the §2 sorted mirror in
+/// ids[64..64+np]) and the rdone reset. The dedup arm runs the production config: PAIR_N dot body and
+/// epilogue, UNR = 1, WAVES 8, DIRECT fixed grid (gx_dn, 64, 1).
 /// n = 4 (32 pairs) and n = 8 (64 pairs); requires an NVFP4 ffn_down_exps (fmt 11).
 fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice) -> Result<usize> {
     let mut fails = 0usize;
@@ -560,10 +562,12 @@ fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice)
     let w_dn = arena.alloc(g, eb * nexp)?;
     w_dn.write(0, &all_dn[..eb * nexp]);
     let guinfo = model.gguf.info("blk.0.ffn_gate_up_exps.weight")?.clone();
-    // row tiles of the two indirect grids (the engine computes the same values at the router_dedup site):
-    // SITU = 1 gate_up: RPW/2 rows per wave x WAVES 4; SITU = 0 down: RPW x WAVES 2
-    let gx_gu = (guinfo.dims[1] / 2).div_ceil(gpu::mmv6_rpw(fmt_of(guinfo.ty)?, guinfo.dims[0]) / 2 * 4) as u32;
-    let gx_dn = rows_dn.div_ceil(gpu::mmv6_rpw(fmt, k_dn) * 2) as u32;
+    // row tiles of the two grids (the engine computes the same values at the router_dedup site and in
+    // mmv6_dedup_down / mmv6_dedup_gate_up; the header words are legacy since the direct-grid promotion,
+    // still written by router_dedup and checked below):
+    // SITU = 1 gate_up: RPW/2 rows per wave x WAVES; SITU = 0 down: RPW x WAVES
+    let gx_gu = (guinfo.dims[1] / 2).div_ceil(gpu::mmv6_rpw(fmt_of(guinfo.ty)?, guinfo.dims[0]) / 2 * crate::engine::DEDUP_WAVES_GU as usize) as u32;
+    let gx_dn = rows_dn.div_ceil(gpu::mmv6_rpw(fmt, k_dn) * crate::engine::DEDUP_WAVES_DN as usize) as u32;
     let scale = arena.alloc(g, 512)?;
     scale.write(0, &(0..128).map(|i| 1.0 + i as f32 * 0.01).collect::<Vec<f32>>());
     let items = arena.alloc(g, 2048)?;
@@ -572,7 +576,12 @@ fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice)
     let rdone = arena.alloc(g, 64)?;
     rdone.write(0, &[0u32; 1]); // boot-zeroed once, like Bufs::dedup_rdone; the shader resets it on exit
     let mut seed = 617u64;
-    for n in [4usize, 8] {
+    // (n, MAXR) arms: the engine's single source of truth is flat 4 for every n (reverted
+    // 2026-11-30: MAXR 8 at n=8 regressed in-engine, +0.53 ms/verify VGPR pressure; CHERRY_MOE_
+    // DEDUP_MAXR=8 still selects it). Bit-diff both spec values: (8, 4) is now a production shape
+    // and exercises the router_dedup item split (experts with 5..8 pairs -> two items; n <= maxr
+    // never splits, so with the old n>4 -> 8 rule this path was never covered).
+    for (n, maxr) in [(4usize, crate::engine::DEDUP_MAXR), (8, crate::engine::DEDUP_MAXR), (8, crate::engine::DEDUP_MAXR_WIDE)] {
         let top_k = 8usize;
         let np = n * top_k;
         let x = arena.alloc(g, n * k_r * 4)?;
@@ -587,7 +596,9 @@ fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice)
         tw[2] = n as u32;
         tick.write(0, &tw);
         let rlog = arena.alloc(g, n * n_exp * 4)?;
-        let (ids_ref, ids_got) = (arena.alloc(g, np * 4)?, arena.alloc(g, np * 4)?);
+        // ids_got carries the router_dedup Phase 3 mirror of the sorted pair stream into ids[64..64+np]
+        // (§2, consumed by the sorted-direct mmv6 dispatches) -> it must cover that scratch range
+        let (ids_ref, ids_got) = (arena.alloc(g, np * 4)?, arena.alloc(g, (64 + np) * 4)?);
         let (rw_ref, rw_got) = (arena.alloc(g, np * 4)?, arena.alloc(g, np * 4)?);
         let act = arena.alloc(g, np * k_dn * 4)?;
         let mut av = vec![0f32; np * k_dn];
@@ -619,7 +630,7 @@ fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice)
             .p(rlog.addr).p(bias.addr).p(ids_got.addr).p(rw_got.addr).p(tick.addr)
             .u(n_exp as u32).u(top_k as u32).f(model.hp.wscale).f(1e-20)
             .p(items.addr).p(items_dn.addr).p(list.addr).p(rdone.addr)
-            .u(gx_gu).u(gx_dn).u(4u32);
+            .u(gx_gu).u(gx_dn).u(maxr);
         ensure!(push.0.len() == 100, "moe_dedup: router_dedup push layout");
         let pp = g.pipe("router_dedup", &[])?;
         rec.dispatch(g, &pp, &push, (n as u32, 1, 1));
@@ -632,8 +643,10 @@ fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice)
             .u(rb_dn as u32).u(k_dn as u32).u(rows_dn as u32).u(np as u32).u(k_dn as u32).u(rows_dn as u32)
             .u(1).u(eb as u32).u(0).u(0).f(1.0).u(top_k as u32).p(tabs.addr);
         rec.dispatch(g, &pp, &push, (rows_dn.div_ceil(gpu::mmv6_rpw(11, k_dn)) as u32, 1, np as u32));
-        // dedup down: mmv6_moe_dedup, indirect (gx_dn, n_items, 1) from items_dn words 1..3
-        let dspec = [11u32, (k_dn / 32) as u32, 1, 2, 128, gpu::mmv6_rpw(11, k_dn) as u32, 0, 4, 0];
+        // dedup down: mmv6_moe_dedup on the engine's production config - PAIR_N dot body + epilogue,
+        // UNR = 1, WAVES 8, DIRECT fixed grid (gx_dn, 64, 1): the surplus item workgroups retire on the
+        // in-shader `it >= items[0]` guard (32-pair n=4 routings leave 40+ idle y-slots per pass)
+        let dspec = [11u32, (k_dn / 32) as u32, 1, crate::engine::DEDUP_WAVES_DN, 64 * crate::engine::DEDUP_WAVES_DN, gpu::mmv6_rpw(11, k_dn) as u32, 0, maxr, crate::engine::DEDUP_UNR];
         let pp = g.pipe("mmv6_moe_dedup", &dspec)?;
         let push = Push::new()
             .p(w_dn.addr).p(act.addr).p(dn_got.addr).p(tick.addr).p(ids_got.addr).p(scale.addr)
@@ -642,14 +655,15 @@ fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice)
             .f(model.hp.situ_beta).f(model.hp.situ_lb)
             .p(items.addr).p(list.addr);
         ensure!(push.0.len() == 128, "moe_dedup: mmv6_moe_dedup push layout");
-        rec.dispatch_indirect(g, &pp, &push, &items_dn.sub(4, 12));
+        rec.dispatch(g, &pp, &push, (gx_dn, crate::engine::DEDUP_GRID_ITEMS, 1));
         submit(rec)?;
         let ids0: Vec<u32> = ids_ref.read(0, np);
         let ids1: Vec<u32> = ids_got.read(0, np);
         let bad_ids = ids0.iter().zip(&ids1).filter(|(a, b)| a != b).count();
         let bad_rw = bits(&rw_ref.read::<f32>(0, np), &rw_got.read::<f32>(0, np));
         let bad_dn = bits(&dn_ref.read::<f32>(0, np * rows_dn), &dn_got.read::<f32>(0, np * rows_dn));
-        // host model of phase 3: experts ascending, items of <= 4 pairs (split at MAXR), pair list ascending
+        // host model of phase 3: experts ascending, items of <= maxr pairs (split at MAXR: flat
+        // maxr 4 at n=8 spans two items for cnt 5..8), pair list ascending
         let mut cnt = [0u32; 128];
         for &e in &ids0 {
             cnt[e as usize] += 1;
@@ -665,9 +679,9 @@ fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice)
             let mut s = 0u32;
             while s < c {
                 let take = c - s;
-                want.extend([e, off + s, take.min(4)]);
+                want.extend([e, off + s, take.min(maxr)]);
                 ni += 1;
-                s += take.min(4);
+                s += take.min(maxr);
             }
             off += c;
         }
@@ -676,15 +690,18 @@ fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice)
         let got_items: Vec<u32> = items.read(0, 4 + 3 * ni as usize);
         let got_dn: Vec<u32> = items_dn.read(0, 4);
         let got_list: Vec<u32> = list.read(0, np);
+        // §2 mirror: the same permutation in ids[64..64+np] feeds the sorted-direct mmv6 dispatches
+        let got_sorted: Vec<u32> = ids_got.read(64, np);
         let table_bad = (got_items != want) as usize
             + (got_dn != vec![ni, gx_dn, ni, 1]) as usize
             + (got_list != want_list) as usize
+            + (got_sorted != want_list) as usize
             + (rdone.read::<u32>(0, 1)[0] != 0) as usize;
         let nonzero = dn_ref.read::<f32>(0, np * rows_dn).iter().filter(|v| v.is_finite() && **v != 0.0).count();
         let ok = bad_ids == 0 && bad_rw == 0 && bad_dn == 0 && table_bad == 0 && nonzero >= np * rows_dn / 2;
         fails += !ok as usize;
         eprintln!(
-            "moe_dedup n={n} pairs {np} fmt11 {k_dn}x{rows_dn}: ids {bad_ids} rw {bad_rw} down {bad_dn}/{} bit-different, items {ni} table+rdone {table_bad} {}",
+            "moe_dedup n={n} maxr{maxr} pairs {np} fmt11 {k_dn}x{rows_dn}: ids {bad_ids} rw {bad_rw} down {bad_dn}/{} bit-different, items {ni} table+rdone {table_bad} {}",
             np * rows_dn,
             if ok { "ok" } else { "FAIL" }
         );
@@ -1548,11 +1565,14 @@ fn conv_kv_fused_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     Ok(fails)
 }
 
-/// Decode P0: the fused conv + depth-mix phase 1 (`mix_a_conv`, grid 1 x 9) vs the `conv` (mode 2) +
-/// `mix_a` pair, BITWISE on the residual (`y`), the conv state, the L-006 history and all n * 9 * 60
-/// partials. Both engine shapes x both fused batches: post-attn (flags 1, plain input + residual, the
-/// FFN mix: nq 1) and post-FFN (flags 3, routed-expert combine, the attention-input mix: nq 3) at n = 1
-/// (decode) and n = 4 (single-run verify: one sequence of 4 rows, as the engine's `runs1` gate).
+/// Decode P0 + design #1: the fused conv + depth-mix phase 1 (row-parallel `mix_a_conv`, grid
+/// n x 9; the n >= 2 state commit runs in the phase-2 `mix_b`) vs the `conv` (mode 2) + `mix_a` +
+/// `mix_b` trio, BITWISE on the residual (`y`), the conv state, the L-006 history, all n * 9 * 60
+/// partials AND the mix output `dst` (nq x n x D, ostride n * D; both arms run phase 2 so the moved
+/// commit is compared). Both engine shapes x batch: post-attn (flags 1, plain input + residual, the
+/// FFN mix: nq 1) and post-FFN (flags 3, routed-expert combine, the attention-input mix: nq 3) at
+/// n = 1 (decode: inline commit, mix_b commit gate closed), n = 2 (commit reads old tap 2), n = 4
+/// and n = 8 (hist cap) - one sequence of n rows, the engine's `runs1` gate shape.
 /// filter: mix_a_conv.
 fn mix_a_conv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     use crate::engine::{D, CONV_C};
@@ -1565,8 +1585,12 @@ fn mix_a_conv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     for &(n, nq, flags, comb, coff) in &[
         (1usize, 1usize, 1u32, false, 2048usize), // post-attn, decode row
         (1, 3, 3, true, 2048 + D),                // post-FFN combine, verify width 0
+        (2, 1, 1, false, 2048),                   // post-attn, run of 2: commit past-tap path
+        (2, 3, 3, true, 2048 + D),                // post-FFN combine, run of 2
         (4, 1, 1, false, 2048),                   // post-attn, single run of 4
         (4, 3, 3, true, 2048 + D),                // post-FFN combine, single run of 4
+        (8, 1, 1, false, 2048),                   // post-attn, run of 8 (hist cap)
+        (8, 3, 3, true, 2048 + D),                // post-FFN combine, run of 8
     ] {
         let norm = 1.0f32 / 5f32.sqrt();
         let xs: Vec<f32> = (0..n * D).map(|_| lcg(&mut seed) * 2.0).collect();
@@ -1597,16 +1621,18 @@ fn mix_a_conv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         tick.write(0, &tickw);
         // the conv's x / dn / rw mirror conv_mode: the unused slots carry the x address
         let (cx, cdn, crw, kk) = if comb { (dn.addr, dn.addr, rw.addr, KE as u32) } else { (x.addr, x.addr, x.addr, 0u32) };
-        // one run = the conv + mix_a pair (fused = false) or the single mix_a_conv dispatch (true), fresh outputs
-        let mut run = |fused: bool| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+        // one run = conv + mix_a + mix_b (fused = false) or mix_a_conv + mix_b-with-commit (true), fresh outputs
+        let mut run = |fused: bool| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
             let ys = arena.alloc(g, n * D * 4)?;
             let stt = arena.alloc(g, 3 * TOTC * 4)?;
             let hi = arena.alloc(g, 11 * TOTC * 4)?;
             let pt = arena.alloc(g, n * slices * 60 * 4)?;
+            let dt = arena.alloc(g, nq * n * D * 4)?;
             ys.write(0, &y0);
             stt.write(0, &state0); // the arena does not zero: seed both runs with the SAME state / residual
             hi.write(0, &vec![0f32; 11 * TOTC]);
             pt.write(0, &vec![0f32; n * slices * 60]);
+            dt.write(0, &vec![0f32; nq * n * D]);
             // the mix state list: the blocks, then the conv output y (== cy, the fused state slot)
             let st: Vec<u64> = blk.iter().map(|s| s.addr).chain([ys.addr]).collect();
             let mut rec = Rec::new(g, false)?;
@@ -1621,8 +1647,10 @@ fn mix_a_conv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
                     .f(norm).u(flags).u(kk)
                     .p(hi.addr);
                 assert_eq!(push.0.len(), 176, "mix_a_conv push layout");
-                let p = g.pipe("mix_a_conv", &[])?;
-                rec.dispatch(g, &p, &push, (1, slices as u32, 1));
+                // NS / NQ specialization constants, as K::mix_a_conv passes them
+                let p = g.pipe("mix_a_conv", &[NS as u32, nq as u32])?;
+                // row-parallel verify grid: (n, slices); n == 1 keeps the inline-commit path
+                rec.dispatch(g, &p, &push, (n as u32, slices as u32, 1));
             } else {
                 let pc = g.pipe("conv", &[])?;
                 let push = Push::new()
@@ -1639,17 +1667,33 @@ fn mix_a_conv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
                 let pm = g.pipe("mix_a", &[])?;
                 rec.dispatch(g, &pm, &pa, (n as u32, slices as u32, 1));
             }
+            // phase 2 both arms: the fused arm commits the conv state (n >= 2), the reference arm
+            // carries the zero commit block (conv mode 2 committed already); eps = 0 (norm weights unused)
+            let pb = g.pipe("mix_b", &[])?;
+            let pushb = Push::new()
+                .p(st[0]).p(st[1]).p(st[2]).p(st[3]).p(st[4]).p(st[0]) // pad to 6 as K::mixes does
+                .p(q.addr).p(dt.addr).p(tick.addr).p(pt.addr)
+                .p(q.addr).p(q.addr).p(q.addr)
+                .u(NS as u32).u(nq as u32).u(D as u32).u((n * D) as u32).f(0.0);
+            let pushb = if fused {
+                pushb.p(cx).p(cdn).p(crw).p(stt.addr).u(coff as u32).u((3 * TOTC) as u32).u(D as u32).u(flags).u(kk)
+            } else {
+                pushb.p(0).p(0).p(0).p(0).u(0).u(0).u(0).u(0).u(0)
+            };
+            assert_eq!(pushb.0.len(), 180, "mix_b push layout");
+            // exact 256-channel output tiling: grid.y = D / 256 = slices, same partition as phase 1
+            rec.dispatch(g, &pb, &pushb, (n as u32, slices as u32, 1));
             rec.end(g)?;
             let f = g.fence()?;
             gpu::submit(g, g.cq, rec.cb, f)?;
             gpu::wait(g, f, 0)?;
             unsafe { g.device.destroy_fence(f, None) };
-            Ok((ys.read(0, n * D), stt.read(0, 3 * TOTC), hi.read(0, 11 * TOTC), pt.read(0, n * slices * 60)))
+            Ok((ys.read(0, n * D), stt.read(0, 3 * TOTC), hi.read(0, 11 * TOTC), pt.read(0, n * slices * 60), dt.read(0, nq * n * D)))
         };
-        let (ya, sa, ha, pa) = run(false)?;
-        let (yb, sb, hb, pb) = run(true)?;
+        let (ya, sa, ha, pa, da) = run(false)?;
+        let (yb, sb, hb, pb, db) = run(true)?;
         let mut bad = 0usize;
-        for (name, a, b) in [("y", &ya, &yb), ("state", &sa, &sb), ("hist", &ha, &hb), ("part", &pa, &pb)] {
+        for (name, a, b) in [("y", &ya, &yb), ("state", &sa, &sb), ("hist", &ha, &hb), ("part", &pa, &pb), ("dst", &da, &db)] {
             let d = a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
             bad += d;
             eprintln!("mix_a_conv n {n} flags {flags} {name}: {d} bit diffs");
@@ -1722,6 +1766,7 @@ fn mix32_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         } else {
             let pa = g.pipe("mix_a", &[])?;
             let pb = g.pipe("mix_b", &[])?;
+            // wave64 phases 1 + 2 share the exact grid (nrows, D / 256); partials are 9 x 60
             let grid = (nrows as u32, D.div_ceil(256) as u32, 1u32);
             rec.dispatch(g, &pa, &pusha, grid);
             rec.dispatch(g, &pb, &pushb, grid);

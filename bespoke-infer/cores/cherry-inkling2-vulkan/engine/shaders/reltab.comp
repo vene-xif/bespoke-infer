@@ -1,39 +1,32 @@
 #version 460
-// Relative bias table per row and head: tab[d] = <R[h], relb[:, d]> - sink[h] for d < extent, tab[extent] = -sink[h].
-// Workgroup (row, block of 256 offsets d): each thread reads relb[d] (16 floats) once and serves all 24 heads.
+// Same table and summation order as reltab.comp, parallel over (head, offset).
+// 256 threads = 8 heads x 32 offsets; grid.z selects the 8-head group.
 #include "common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant, scalar) uniform P {
-    uint64_t r, sink, relb, tab, tick;
-    uint extent;
-    uint emu;      // 1: round to f16 like llama.cpp's F16 flash-attention mask
-} p;
-shared vec4 rv[24][4];
-shared float sk[24];
+layout(push_constant, scalar) uniform P { uint64_t r, sink, relb, tab, tick; uint extent; uint emu; } p;
+shared vec4 rv[8][4];
+shared vec4 bv[32][4];
 void main() {
-    uint row = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
     if (row >= tick_n(p.tick)) return;
-    uint t = gl_LocalInvocationID.x;
-    if (t < 96u) rv[t >> 2][t & 3u] = V4(p.r + uint64_t(row) * 384u * 4u).v[t];
-    if (t < 24u) sk[t] = F32(p.sink).v[row * 24u + t];
+    uint h = gl_WorkGroupID.z * 8u + (t >> 5u);
+    uint j = t & 31u;
+    uint d = gl_WorkGroupID.y * 32u + j;
+    if (j < 4u) rv[t >> 5u][j] = V4(p.r + uint64_t(row) * 384u * 4u).v[h * 4u + j];
+    if (d <= p.extent)
+        for (uint i = 0u; i < 4u; ++i) bv[j][i] = d < p.extent ? V4(p.relb + uint64_t(d) * 64u).v[i] : vec4(0.0);
     barrier();
-    uint d = gl_WorkGroupID.y * 256u + t;
     if (d > p.extent) return;
-    vec4 b[4];
-    for (uint i = 0u; i < 4u; ++i) b[i] = d < p.extent ? V4(p.relb + uint64_t(d) * 64u).v[i] : vec4(0.0);
-    for (uint h = 0u; h < 24u; ++h) {
-        float acc = 0.0;
-        if (d < p.extent) {
-            // same summation order as the per-element loop (i = 0..15)
-            for (uint i = 0u; i < 4u; ++i) {
-                acc += rv[h][i].x * b[i].x;
-                acc += rv[h][i].y * b[i].y;
-                acc += rv[h][i].z * b[i].z;
-                acc += rv[h][i].w * b[i].w;
-            }
+    float acc = 0.0;
+    if (d < p.extent) {
+        for (uint i = 0u; i < 4u; ++i) {
+            acc += rv[t >> 5u][i].x * bv[j][i].x;
+            acc += rv[t >> 5u][i].y * bv[j][i].y;
+            acc += rv[t >> 5u][i].z * bv[j][i].z;
+            acc += rv[t >> 5u][i].w * bv[j][i].w;
         }
-        float v = acc - sk[h];
-        if (p.emu != 0u) v = unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x;
-        stf(p.tab, (uint64_t(row) * 24u + h) * (p.extent + 1u) + d, v);
     }
+    float v = acc - F32(p.sink).v[row * 24u + h];
+    if (p.emu != 0u) v = unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x;
+    stf(p.tab, (uint64_t(row) * 24u + h) * (p.extent + 1u) + d, v);
 }

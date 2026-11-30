@@ -1,34 +1,51 @@
 #version 460
-// MoE routing per row: p = sigmoid(logit), selection by p + bias (top k), weights = p_sel / (sum p_sel + eps) * wscale.
+// Exact top-k without the O(ne^2) rank scan. One wave64 owns up to 128 experts (two per lane).
+// Up to 16 max/ballot/shuffle rounds replace the LDS rank comparisons. Ties break by expert index.
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require   // subgroupMax / subgroupMin (portable SPIR-V)
+#extension GL_KHR_shader_subgroup_shuffle : require     // subgroupShuffle (portable SPIR-V)
 #include "common.glsl"
-layout(local_size_x = 128) in;
+layout(local_size_x = 64) in;
 layout(push_constant, scalar) uniform P { uint64_t logits, bias, ids, w, tick; uint ne, k; float wscale, eps; } p;
-shared float sel[128];
-shared uint top_id[16];   // expert of each selected rank
-shared float top_pr[16];  // its probability
+shared uint top_id[16];
+shared float top_pr[16];
 void main() {
-    uint r = gl_WorkGroupID.x;
+    uint r = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
     if (r >= tick_n(p.tick)) return;
-    uint e = gl_LocalInvocationID.x;
-    float pv = sigmoid(F32(p.logits).v[r * p.ne + e]);
-    float sv = pv + F32(p.bias).v[e];
-    sel[e] = isnan(sv) ? -3.0e38 : sv;
-    barrier();
-    // rank by (value, index): every expert has a distinct rank; the k winners write themselves at their rank
-    // (engine LOG L-003: replaces thread 0's serial 128-step gather while 127 threads idled)
-    uint rk = 0u;
-    float me = sel[e];
-    for (uint o = 0u; o < p.ne; ++o) { float so = sel[o]; rk += (so > me || (so == me && o < e)) ? 1u : 0u; }
-    if (rk < p.k) {
-        top_id[rk] = e;
-        top_pr[rk] = pv;
+    uint id0 = t, id1 = t + 64u;
+    bool valid0 = id0 < p.ne, valid1 = id1 < p.ne;
+    float pv0 = valid0 ? sigmoid(F32(p.logits).v[r * p.ne + id0]) : 0.0;
+    float pv1 = valid1 ? sigmoid(F32(p.logits).v[r * p.ne + id1]) : 0.0;
+    float v0 = valid0 ? pv0 + F32(p.bias).v[id0] : -1.0 / 0.0;
+    float v1 = valid1 ? pv1 + F32(p.bias).v[id1] : -1.0 / 0.0;
+    v0 = isnan(v0) ? -3.0e38 : v0;
+    v1 = isnan(v1) ? -3.0e38 : v1;
+    bool chosen0 = false, chosen1 = false;
+    for (uint rank = 0u; rank < p.k; ++rank) {
+        bool cand0 = valid0 && !chosen0, cand1 = valid1 && !chosen1;
+        float bv = cand0 ? v0 : -1.0 / 0.0;
+        uint bi = cand0 ? id0 : 64u;
+        float bp = cand0 ? pv0 : 0.0;
+        if (cand1 && (!cand0 || v1 > bv || (v1 == bv && id1 < bi))) { bv = v1; bi = id1; bp = pv1; }
+        float mx = subgroupMax(bv);
+        uint mi = subgroupMin((cand0 || cand1) && bv == mx ? bi : 0xFFFFFFFFu);
+        uvec4 winners = subgroupBallot((cand0 || cand1) && bv == mx && bi == mi);
+        // k > ne guard: once every candidate is chosen (or k exceeds ne outright) a round's ballot is
+        // empty and findLSB(0) is undefined; the empty case parks on lane 0, whose bp is 0.0 then, so
+        // the sentinel round records id = 0xFFFFFFFF (mi) with weight 0 instead of invoking UB.
+        uint lane = winners.x != 0u ? findLSB(winners.x) : (winners.y != 0u ? 32u + findLSB(winners.y) : 0u);
+        uint wi = mi;
+        float wp = subgroupShuffle(bp, lane);
+        if (t == 0u) { top_id[rank] = wi; top_pr[rank] = wp; }
+        if (valid0 && id0 == wi) chosen0 = true;
+        if (valid1 && id1 == wi) chosen1 = true;
     }
     barrier();
-    if (e < p.k) {
+    if (t < p.k) {
         float s = 0.0;
         for (uint i = 0u; i < p.k; ++i) s += top_pr[i];
         float inv = 1.0 / (s + p.eps);
-        U32(p.ids).v[r * p.k + e] = top_id[e];
-        F32(p.w).v[r * p.k + e] = top_pr[e] * inv * p.wscale;
+        U32(p.ids).v[r * p.k + t] = top_id[t];
+        F32(p.w).v[r * p.k + t] = top_pr[t] * inv * p.wscale;
     }
 }

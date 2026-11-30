@@ -1,29 +1,53 @@
 #version 460
-// Depth mix (block attention residuals), phase 2. States = blocks + cur, each RMS-normed (eps 1e-6, no gain); for each
-// of nq queries: softmax over states of <state, query> / sqrt(D), output = sum p * normed state. eps > 0: each output
-// is RMS-normed with eps and gain nw[qi] (the following input norm), its square norm taken from the Gram matrix:
-// |o|^2 = sum p_s p_s' rms_s rms_s' G[s][s']. Up to 6 states and 4 queries (3 with the norm). Grid: rows x slices of
-// 256; every workgroup sums the phase-1 partials itself.
+// mix_b.comp math, one wave64 per 256-channel output tile, vec4 loads/stores: a 64-lane workgroup
+// covers 256 consecutive channels, so grid.y = D / 256 = 9 tiles partition [0, D) EXACTLY (Opt 1:
+// the old sl*64 tiling made consecutive tiles overlap and read/wrote every channel of [256, D) four
+// times — same values, 4x the wavefronts and 4x the coefficient recompute).
+// Partial reduction and coefficient order are unchanged.
+// Decode P0 addendum: when the mix carries a deferred convolution (cstate != 0) and the batch has
+// n >= 2 rows, the post-batch conv-state commit runs HERE (grid.x row 0; with the exact tiling every
+// r == 0 tile commits its own 256 channels, so the 9 tiles cover [0, D) exactly once).
+// The row-parallel phase-1 workgroups of mix_a_conv read conv_state but never write it; this
+// dispatch follows the phase-1 barrier, so the old taps can no longer be read while they are
+// rewritten. Bit-identical to conv.comp mode 2 / the mode-1 commit (same commit() math). For n == 1
+// the commit stays inline in mix_a_conv (cstate is passed but the n >= 2 gate skips it here).
 #include "common.glsl"
-layout(local_size_x = 256) in;
+layout(local_size_x = 64) in;
 layout(push_constant, scalar) uniform P {
-    uint64_t st[6];
-    uint64_t q;
-    uint64_t dst;     // outputs: out + qi * ostride floats
-    uint64_t tick;
-    uint64_t part;    // [rows][slices][60] from mix_a
-    uint64_t nw[3];
-    uint ns, nq, D, ostride;   // states, queries and outputs are [rows][D]
-    float eps;
+    uint64_t st[6]; uint64_t q, dst, tick, part; uint64_t nw[3];
+    uint ns, nq, D, ostride; float eps;
+    uint32_t pad;
+    uint64_t cx, cdn, crw, cstate; // conv commit block: cstate == 0 -> no commit
+    uint ccoff, csstride, cld, cflags, ck;
 } p;
 shared float tot[60];
-shared float coef[4][6];   // p_qs * rms_s
+shared float coef[4][6];
 shared float osc[4];
+float xin(uint row, uint c) {
+    if ((p.cflags & 2u) != 0u) {
+        float s = 0.0;
+        for (uint e = 0u; e < p.ck; ++e) s += GF32(p.crw).v[row * p.ck + e] * ldf(p.cdn, uint64_t((uint64_t(row) * p.ck + e) * p.cld + c));
+        return s;
+    }
+    return ldf(p.cx, uint64_t(row) * p.cld + c);
+}
+float past(uint seq, uint tap, uint c) {
+    uint totc = p.csstride / 3u;
+    return ldf(p.cstate, uint64_t(uint64_t(seq) * p.csstride + tap * totc + p.ccoff + c));
+}
+void commit(uint r0, uint seq, uint ns, uint c) {
+    float h[3];
+    for (uint k = 0u; k < 3u; ++k) {
+        int j = int(ns) - 3 + int(k);
+        h[k] = j >= 0 ? xin(r0 + uint(j), c) : past(seq, uint(int(k) + int(ns)), c);
+    }
+    uint totc = p.csstride / 3u;
+    for (uint k = 0u; k < 3u; ++k) stf(p.cstate, uint64_t(uint64_t(seq) * p.csstride + k * totc + p.ccoff + c), h[k]);
+}
 void main() {
-    uint r = gl_WorkGroupID.x, sl = gl_WorkGroupID.y;
+    uint r = gl_WorkGroupID.x, sl = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
     if (r >= tick_n(p.tick)) return;
-    uint t = gl_LocalInvocationID.x;
-    uint nsl = gl_NumWorkGroups.y;
+    uint nsl = 9u; // phase-1 partial layout [rows][9][60]; output tiles now match it 1:1
     if (t < 60u) {
         float s = 0.0;
         for (uint k = 0u; k < nsl; ++k) s += ldf(p.part, uint64_t((uint64_t(r) * nsl + k) * 60u + t));
@@ -31,13 +55,11 @@ void main() {
     }
     barrier();
     if (t < p.nq) {
-        uint qi = t;
-        float isd = 1.0 / sqrt(float(p.D));
+        uint qi = t; float isd = 1.0 / sqrt(float(p.D));
         float rr[6], sc[6], m = -1e30;
         for (uint s = 0u; s < p.ns; ++s) {
             rr[s] = 1.0 / sqrt(tot[s * 7u] / float(p.D) + 1e-6);
-            sc[s] = tot[36u + s * 4u + qi] * rr[s] * isd;
-            m = max(m, sc[s]);
+            sc[s] = tot[36u + s * 4u + qi] * rr[s] * isd; m = max(m, sc[s]);
         }
         float l = 0.0;
         for (uint s = 0u; s < p.ns; ++s) { sc[s] = exp(sc[s] - m); l += sc[s]; }
@@ -46,22 +68,30 @@ void main() {
         for (uint s = 0u; s < 6u; ++s) coef[qi][s] = c[s];
         if (p.eps > 0.0) {
             float o2 = 0.0;
-            for (uint s = 0u; s < p.ns; ++s)
-                for (uint s2 = 0u; s2 < p.ns; ++s2) o2 += c[s] * c[s2] * tot[min(s, s2) * 6u + max(s, s2)];
+            for (uint s = 0u; s < p.ns; ++s) for (uint s2 = 0u; s2 < p.ns; ++s2)
+                o2 += c[s] * c[s2] * tot[min(s, s2) * 6u + max(s, s2)];
             osc[qi] = 1.0 / sqrt(max(o2, 0.0) / float(p.D) + p.eps);
         }
     }
     barrier();
-    uint i = sl * 256u + t;
-    if (i >= p.D) return;
-    float v[6];
-    for (uint s = 0u; s < 6u; ++s) v[s] = s < p.ns ? ldf(p.st[s], uint64_t(uint64_t(r) * p.D + i)) : 0.0;
-    for (uint qi = 0u; qi < 4u; ++qi) {
-        if (qi < p.nq) {
-            float a = 0.0;
-            for (uint s = 0u; s < 6u; ++s) a += coef[qi][s] * v[s];
-            if (p.eps > 0.0) a = (a * osc[qi]) * F32(p.nw[min(qi, 2u)]).v[i];
-            stf(p.dst, uint64_t(qi * p.ostride + uint64_t(r) * p.D + i), a);
+    uint i = sl * 256u + t * 4u;
+    // Deferred-conv state commit (see the header): row 0's workgroups, every tile of the exact
+    // 9 x 256 partition; every channel of [0, D) exactly once. The loads (old taps when nseq < 3)
+    // all precede the stores within a thread.
+    if (p.cstate != 0u && r == 0u) {
+        uint nseq = row_nseq(p.tick, 0u);
+        if (nseq >= 2u) {
+            uint r0 = row_r0(p.tick, 0u), seq = row_seq(p.tick, 0u);
+            for (uint u = 0u; u < 4u; ++u) commit(r0, seq, nseq, i + u);
         }
+    }
+    if (i >= p.D) return;
+    vec4 v[6];
+    for (uint s = 0u; s < 6u; ++s) v[s] = s < p.ns ? V4(p.st[s] + uint64_t(uint64_t(r) * p.D + i) * 4u).v[0] : vec4(0.0);
+    for (uint qi = 0u; qi < 4u; ++qi) if (qi < p.nq) {
+        vec4 a = vec4(0.0);
+        for (uint s = 0u; s < 6u; ++s) a += coef[qi][s] * v[s];
+        if (p.eps > 0.0) a = (a * osc[qi]) * V4(p.nw[min(qi, 2u)] + uint64_t(i) * 4u).v[0];
+        V4(p.dst + uint64_t(qi * p.ostride + uint64_t(r) * p.D + i) * 4u).v[0] = a;
     }
 }

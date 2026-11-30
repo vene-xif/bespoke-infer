@@ -6,10 +6,17 @@
 // keeps its own activation rows and its own accumulator, so the per-pair FP operation sequence is exactly
 // mmv6.comp's: group_dot's internal order, the 4/2/1 subgroup Xor reductions, expert scale and SiTU.
 // No addition ever crosses pairs: dedup writes each original pair's row at its original index.
-// Pair loops are bounded by the workgroup-uniform `pair_count`, not by MAXR: inactive pair slots
-// execute zero dequant/dot work and zero subgroup reductions (no lane divergence inside a WG).
+// Pair loops AND the reduction / mate-shuffle / epilogue are bounded by the compile-time PAIR_N of the
+// workgroup-uniform `pair_count` branch, not by MAXR: inactive pair slots execute zero dequant/dot work
+// and zero subgroup reductions (no lane divergence inside a WG; pair_count is WG-uniform, the
+// `it >= items[0]` guard precedes every barrier). Promotion 2026-11-30 (dedup A/B cold bench,
+// 0 bit-diffs at WAVES 2/4/8, UNR=1, all formats, 32/64 dup routings): the host adopts UNR = 1,
+// WAVES = 8 and the DIRECT fixed grid below.
 //
-// Dispatch: indirect via items[1..3] = (row_tiles, n_items, 1); gl_WorkGroupID.y selects the item.
+// Dispatch (host, adopted): DIRECT fixed grid (row_tiles, 64, 1) -- items <= pairs <= 64, the guard
+// retires the surplus item workgroups; 0.0000-0.0034 ms/step faster than the indirect variant (7/8 arms).
+// Legacy: indirect via items[1..3] = (row_tiles, n_items, 1) (the header words are still written by
+// router_dedup and checked by selftest). gl_WorkGroupID.y selects the item.
 //   items[0]       = number of items (built by moe_route / router tail)
 //   items[4+3*it]  = expert id
 //   items[5+3*it]  = offset into pair_list
@@ -156,6 +163,59 @@ void group_dot_shared_8(uint64_t row, uint g) {
 #include "mmv6_moe_dedup_body.glsl"
 }
 #undef PAIR_N
+// Same idea for the post-dot work: loops are bounded by the compile-time PAIR_N, not MAXR,
+// so a 1- or 2-pair item pays only 1 or 2 reductions/mate shuffles/epilogue writes.
+// The shuffle calls remain in workgroup-uniform control flow (pair_count is WG-uniform).
+#define PAIR_N 1u
+void epilogue_shared_1(uint pair_count, uint off, float escale, uint upper, uint rr, uint ib, uint row) {
+#include "mmv6_moe_dedup_epilogue.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 2u
+void epilogue_shared_2(uint pair_count, uint off, float escale, uint upper, uint rr, uint ib, uint row) {
+#include "mmv6_moe_dedup_epilogue.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 3u
+void epilogue_shared_3(uint pair_count, uint off, float escale, uint upper, uint rr, uint ib, uint row) {
+#include "mmv6_moe_dedup_epilogue.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 4u
+void epilogue_shared_4(uint pair_count, uint off, float escale, uint upper, uint rr, uint ib, uint row) {
+#include "mmv6_moe_dedup_epilogue.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 5u
+void epilogue_shared_5(uint pair_count, uint off, float escale, uint upper, uint rr, uint ib, uint row) {
+#include "mmv6_moe_dedup_epilogue.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 6u
+void epilogue_shared_6(uint pair_count, uint off, float escale, uint upper, uint rr, uint ib, uint row) {
+#include "mmv6_moe_dedup_epilogue.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 7u
+void epilogue_shared_7(uint pair_count, uint off, float escale, uint upper, uint rr, uint ib, uint row) {
+#include "mmv6_moe_dedup_epilogue.glsl"
+}
+#undef PAIR_N
+#define PAIR_N 8u
+void epilogue_shared_8(uint pair_count, uint off, float escale, uint upper, uint rr, uint ib, uint row) {
+#include "mmv6_moe_dedup_epilogue.glsl"
+}
+#undef PAIR_N
+
+// GLSL's preprocessor has no token pasting; pass the literal and both function names.
+#define DOT_AND_EPILOGUE(N, DOT, EPI)                                                                        \
+    else if (pair_count == N && MAXR >= N) {                                                                  \
+        if (row < p.M) {                                                                                       \
+            if (UNR != 0u) for (uint g = ib; g < G; g += LPR) DOT(wr, g);                                     \
+            else [[dont_unroll]] for (uint g = ib; g < G; g += LPR) DOT(wr, g);                               \
+        }                                                                                                      \
+        EPI(pair_count, off, escale, upper, rr, ib, row);                                                      \
+    }
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -195,51 +255,21 @@ void main() {
         acc[q] = 0.0;
     }
 
-    if (row < p.M) {
-        uint64_t wr = wbase + uint64_t(PAIRED ? row + upper * p.M : row) * p.row_bytes;
-        // Same g = ib; g < G; g += LPR order as mmv6, with the same UNR toggle.
-        // Workgroup-uniform pair_count picks one compile-time-unrolled dot body: inactive slots
-        // execute ZERO dots while every active pair keeps mmv6's exact FP operation sequence.
-        if (UNR != 0u) {
-            if      (pair_count == 1u) for (uint g = ib; g < G; g += LPR) group_dot_shared_1(wr, g);
-            else if (pair_count == 2u) for (uint g = ib; g < G; g += LPR) group_dot_shared_2(wr, g);
-            else if (pair_count == 3u && MAXR >= 3u) for (uint g = ib; g < G; g += LPR) group_dot_shared_3(wr, g);
-            else if (pair_count == 4u && MAXR >= 4u) for (uint g = ib; g < G; g += LPR) group_dot_shared_4(wr, g);
-            else if (pair_count == 5u && MAXR >= 5u) for (uint g = ib; g < G; g += LPR) group_dot_shared_5(wr, g);
-            else if (pair_count == 6u && MAXR >= 6u) for (uint g = ib; g < G; g += LPR) group_dot_shared_6(wr, g);
-            else if (pair_count == 7u && MAXR >= 7u) for (uint g = ib; g < G; g += LPR) group_dot_shared_7(wr, g);
-            else if (pair_count == 8u && MAXR >= 8u) for (uint g = ib; g < G; g += LPR) group_dot_shared_8(wr, g);
-        } else {
-            if      (pair_count == 1u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_1(wr, g);
-            else if (pair_count == 2u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_2(wr, g);
-            else if (pair_count == 3u && MAXR >= 3u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_3(wr, g);
-            else if (pair_count == 4u && MAXR >= 4u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_4(wr, g);
-            else if (pair_count == 5u && MAXR >= 5u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_5(wr, g);
-            else if (pair_count == 6u && MAXR >= 6u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_6(wr, g);
-            else if (pair_count == 7u && MAXR >= 7u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_7(wr, g);
-            else if (pair_count == 8u && MAXR >= 8u) [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_8(wr, g);
+    // One workgroup-uniform branch selects both the compile-time dot body and the
+    // matching compile-time reduction/epilogue. Subgroup ops stay WG-uniform.
+    uint64_t wr = wbase + uint64_t(PAIRED ? row + upper * p.M : row) * p.row_bytes;
+    if (pair_count == 1u) {
+        if (row < p.M) {
+            if (UNR != 0u) for (uint g = ib; g < G; g += LPR) group_dot_shared_1(wr, g);
+            else [[dont_unroll]] for (uint g = ib; g < G; g += LPR) group_dot_shared_1(wr, g);
         }
+        epilogue_shared_1(pair_count, off, escale, upper, rr, ib, row);
     }
-    // Identical 4/2/1 reduction per pair; each Xor consumes the result of the previous one.
-    if (LPR >= 8u) for (uint q = 0u; q < MAXR; ++q) acc[q] += subgroupShuffleXor(acc[q], 4u);
-    if (LPR >= 4u) for (uint q = 0u; q < MAXR; ++q) acc[q] += subgroupShuffleXor(acc[q], 2u);
-    if (LPR >= 2u) for (uint q = 0u; q < MAXR; ++q) acc[q] += subgroupShuffleXor(acc[q], 1u);
-
-    for (uint q = 0u; q < MAXR; ++q) {
-        // Called for every q in uniform control flow (all lanes, including inactive pairs).
-        float mate = PAIRED ? subgroupShuffleXor(acc[q], 32u) : 0.0;
-        if (q >= pair_count || ib != 0u || row >= p.M) continue;
-        uint pi = GU32(p.list).v[off + q];
-        uint64_t ya = p.y + (uint64_t(pi) * p.ldy + row) * 4u;
-        if (PAIRED) {
-            // Same post-scale and situ_act expression as mmv6; both lane halves write the identical value.
-            float o = p.acc == 2u ? p.alpha * tanh_s(acc[q] * escale / p.alpha) : p.alpha * acc[q] * escale;
-            float om = p.acc == 2u ? p.alpha * tanh_s(mate * escale / p.alpha) : p.alpha * mate * escale;
-            F32(ya).v[0] = situ_act(upper == 0u ? o : om, upper == 0u ? om : o, p.beta, p.lb);
-        } else {
-            float o = p.acc == 2u ? p.alpha * tanh_s(acc[q] * escale / p.alpha) : p.alpha * acc[q] * escale;
-            if (p.acc == 1u) o += F32(ya).v[0];
-            F32(ya).v[0] = o;
-        }
-    }
+    DOT_AND_EPILOGUE(2u, group_dot_shared_2, epilogue_shared_2)
+    DOT_AND_EPILOGUE(3u, group_dot_shared_3, epilogue_shared_3)
+    DOT_AND_EPILOGUE(4u, group_dot_shared_4, epilogue_shared_4)
+    DOT_AND_EPILOGUE(5u, group_dot_shared_5, epilogue_shared_5)
+    DOT_AND_EPILOGUE(6u, group_dot_shared_6, epilogue_shared_6)
+    DOT_AND_EPILOGUE(7u, group_dot_shared_7, epilogue_shared_7)
+    DOT_AND_EPILOGUE(8u, group_dot_shared_8, epilogue_shared_8)
 }

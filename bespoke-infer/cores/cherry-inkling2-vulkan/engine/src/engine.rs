@@ -10,6 +10,9 @@ use ash::vk;
 use std::sync::Arc;
 
 pub const D: usize = 2304;
+// mix phase grids (and the mix_b conv-state commit partition) tile D by exact 256-channel slices;
+// D = 2304 = 9 * 256 (the mix_b commit would spill past D per channel row if a tail tile existed).
+const _: () = assert!(D % 256 == 0);
 
 
 
@@ -56,6 +59,24 @@ fn situ_fuse_on() -> bool {
     !*OFF
 }
 
+/// Prefill wave 8: fused MoE prefill SiTU + Q8_1 (`situ_q8.comp`, byte-identical to the `situ` +
+/// `x_quant` pair it replaces: one wave64 workgroup per (row, expert) pair turns the gate_up rows
+/// straight into gemm_mmq XQ = 1 blocks; -30.4 ms @ 4k chunk 2048 / -5.9 ms @ 4k chunk 1024, 0
+/// bit-diffs on the xq blocks, gfx1030). Default ON; `CHERRY_SITU_Q8=0` opts out for the A/B.
+/// Wired only on the prefill path whose down GEMM takes the XQ = 1 tile (gate at the dispatch).
+fn situ_q8_on() -> bool {
+    std::env::var("CHERRY_SITU_Q8").map_or(true, |v| v != "0")
+}
+
+/// Prefill wave 8: conv FFN pre-combine (`conv_precombine.comp`): the top-k routed down rows are
+/// summed into one scratch matrix ONCE, so the post-FFN conv runs flags = 1 instead of re-summing
+/// k rows per channel per mode (bit-identical: conv.comp xin()'s ascending-e accumulation, same
+/// weights; 0 bit-diffs on y and the conv state, gfx1030; -16.1 ms @ 4k chunk 1024, neutral at
+/// 2048 - hence the n <= 1024 gate). Default ON; `CHERRY_CONV_PRECOMBINE=0` opts out for the A/B.
+fn conv_precombine_on() -> bool {
+    std::env::var("CHERRY_CONV_PRECOMBINE").map_or(true, |v| v != "0")
+}
+
 /// Decode P2.1: ONE fused K+V short-conv dispatch (conv_kv_fused.comp), bit-identical to the two conv.comp
 /// calls it replaces. Default ON; `CHERRY_NO_CONV_FUSE=1` opts out so the same binary A/Bs the old pair.
 fn conv_kv_fuse() -> bool {
@@ -65,6 +86,8 @@ fn conv_kv_fuse() -> bool {
 /// Decode P0 (plan rank 1): fold the two post convolutions into the depth mix that consumes them
 /// (`mix_a_conv.comp`, bit-identical to the conv.comp + mix_a.comp pair it replaces: 0 bit-diffs on
 /// `b.x`, the conv state, the L-006 history and all partials on the RX 6900 XT at n = 1, 4).
+/// (row-par redesign 2026-11-30: n = 2..8 grid (n, 9), state commit in mix_b; mix_a_conv_check
+/// re-validated bitwise).
 /// Default ON; `CHERRY_NO_MIX_CONV=1` opts out so the same binary A/Bs the split dispatches.
 fn mix_conv_fuse() -> bool {
     std::env::var("CHERRY_NO_MIX_CONV").is_err()
@@ -74,23 +97,73 @@ fn mix_conv_fuse() -> bool {
 /// `router_dedup` replaces the router.comp tail and builds the unique-expert worklist that
 /// `mmv6_moe_dedup` consumes at gemm_down (each expert's weight bytes decoded once per item, every pair
 /// keeps its own rows and accumulator). Default ON; `CHERRY_NO_MOE_DEDUP=1` restores router.comp + mmv6.
-/// Routed only where measured (gfx1030 cold DRAM 2.17-2.23x): NVFP4 (fmt 11) down projection.
+/// Routed only where measured (gfx1030 cold DRAM 2.17-2.23x): NVFP4 (fmt 11) + IQ4_NL (fmt 10,
+/// coda layers 20-23, see `moe_dedup_iq4nl`) down projection.
 fn moe_dedup_on() -> bool {
     std::env::var("CHERRY_NO_MOE_DEDUP").is_err()
 }
 
-/// A/B opt-in for the gate_up arm of the dedup kernels (IQ3_XXS, fused SiTU; measured 1.00x parity):
-/// `CHERRY_MOE_DEDUP_GU=1` routes the ungrouped gate_up through `mmv6_moe_dedup` as well.
+/// P5 §5.3: opt-in bit-exact gate_up dedup (IQ3_XXS, fused SiTU):
+/// `CHERRY_MOE_DEDUP_GU=1` enables A/B (default OFF: with the 2026-11-30 epilogue/UNR=1/W8/direct-grid
+/// promotion the cold bench reaches 1.02-1.03x over the sorted-direct mmv6 3408 at gate_up n=4 and parity
+/// at n=8, but the sorted-direct path (§2) needs no indirect table and stays the production choice).
 fn moe_dedup_gu() -> bool {
     std::env::var("CHERRY_MOE_DEDUP_GU").is_ok_and(|v| v == "1")
 }
 
+/// §2 (audit spec 2026-11-30): expert-ID sorted dispatch for the DIRECT ungrouped gate_up / down mmv6
+/// dispatches while `router_dedup` is active. Its Phase 3 mirror-writes the exact `moe_pair_order`
+/// permutation into ids[64..64+pairs] (L-025 math: same destinations and dot products, only grid.z order
+/// -> bit-identical), so the sorted stream costs ZERO extra dispatches: the L-025 pass below is skipped
+/// and the mmv6 pipelines get their SORTED constant. Default ON with dedup; `CHERRY_MOE_DEDUP_SORT=0`
+/// restores the plain grid.z order (and re-enables moe_pair_order under CHERRY_MOE_SORTED=1) for a clean
+/// full-model verify A/B (adopt at >= 2%, delete otherwise - ground rule 4).
+fn moe_dedup_sort() -> bool {
+    std::env::var("CHERRY_MOE_DEDUP_SORT").is_ok_and(|v| v != "0")
+}
+
+/// IQ4_NL (fmt 10) `ffn_down_exps` on the `moe_down_dedup` gate (coda layers 20-23 of the mainline
+/// UD-IQ3_XXS quant): the shader has the full FMT = 10 branch + forced table staging, IQ4_NL is the
+/// same 648 B/row as NVFP4 (identical rpw 16 / WAVES 8 / gx 18 grid, no per-expert scale tensor ->
+/// b.ones, bit-identical escale), and the kernel-kb 2026-11-29 "parity" note covered fmt 9/11
+/// timings only - fmt 10 was bit-diffed, never timed. Default ON; `CHERRY_MOE_DEDUP_IQ4NL=0`
+/// restores the fmt-11-only gate + sorted-direct mmv_moe fallback for a clean A/B (adopt at >= 2%
+/// coda ms/step, delete otherwise - ground rule 4).
+fn moe_dedup_iq4nl() -> bool {
+    // map_or(true, ..): default ON when the env is UNSET (is_ok_and would read unset as false and
+    // silently gate IQ4_NL back to the mmv_moe fallback - the wave-3 prof bug, 32 blk.20..23 moe_down)
+    std::env::var("CHERRY_MOE_DEDUP_IQ4NL").map_or(true, |v| v != "0")
+}
+
 /// mmv6_moe_dedup specialization [FMT, G, TLDS, WAVES, WG, RPW, SITU, MAXR, UNR]: the GPU-verified config
-/// (kernel-kb 2026-11-30). MAXR pairs per worklist item; router_dedup splits larger experts into items and
-/// the host contract pins MAXR = 4 (n * top_k <= 64 pairs, grid <= 64 items).
-const DEDUP_MAXR: u32 = 4;
-const DEDUP_WAVES_DN: u32 = 2; // NVFP4 down: RPW 16 x WAVES 2 = 32 rows/WG (2304 rows -> 72 WGs)
-const DEDUP_WAVES_GU: u32 = 4; // IQ3_XXS gate_up SITU=1: RPW/2 rows x WAVES 4 (rolled UNR = 1)
+/// (kernel-kb 2026-11-30; promoted 2026-11-30 from the /tmp/mmv6_dedup_final A/B: PAIR_N-bounded dot body
+/// AND epilogue, UNR = 1, WAVES = 8, direct fixed grid - 0 bit-diffs, spill-free, 1.03x gate_up n=4 /
+/// 1.01x down n=8 over mmv6 3408 on the cold bench). MAXR pairs per worklist item; router_dedup splits
+/// larger experts into items, so the router push and both dedup specs MUST take the same value from
+/// `dedup_maxr` (n * top_k <= 64 pairs, grid <= 64 items: items <= pairs, since ceil(c/4) <= c).
+pub(crate) const DEDUP_MAXR: u32 = 4;
+/// The `CHERRY_MOE_DEDUP_MAXR=8` A/B value: kept for the override arm + the selftest MAXR=8 bit-diff.
+pub(crate) const DEDUP_MAXR_WIDE: u32 = 8;
+
+/// Flat 4 for every n (reverted 2026-11-30 after the GPU A/B): MAXR 8 at n=8 reached zero splits
+/// (cnt[e] <= 8 = one item/expert, -23.6% cold, /tmp/mmv6_dedup_opt_report) but REGRESSED in-engine:
+/// moe_down_dedup 3.822 -> 4.059 ms/step (+0.53 ms/verify, W=3 stream) - acc[8]/xrow[8] VGPR
+/// pressure under real routing. At MAXR 4, n=8 experts with 5..8 pairs split into two items
+/// (bit-exact, the pre-Wave-3 production config). `CHERRY_MOE_DEDUP_MAXR=8` keeps the wide value
+/// A/B-testable (adopt only at >= 2% in-engine, ground rule 4).
+#[inline]
+pub(crate) fn dedup_maxr() -> u32 {
+    std::env::var("CHERRY_MOE_DEDUP_MAXR")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(DEDUP_MAXR)
+}
+pub(crate) const DEDUP_WAVES_DN: u32 = 8; // NVFP4 down: RPW 16 x WAVES 8 = 128 rows/WG (2304 rows -> 18 WGs)
+pub(crate) const DEDUP_WAVES_GU: u32 = 8; // IQ3_XXS gate_up SITU=1: RPW/2 rows x WAVES 8
+pub(crate) const DEDUP_UNR: u32 = 1;      // compiler-unrolled superblock loop (the tuned mmv6 3408 flavor)
+/// Direct fixed grid.y for the dedup dispatches: items <= pairs <= 64 (host contract), and the shader's
+/// workgroup-uniform `it >= items[0]` guard retires every surplus item workgroup before its first barrier.
+pub(crate) const DEDUP_GRID_ITEMS: u32 = 64;
 
 /// Decode P2.3: depth mix on the wave32 pipelines (mix_a_32 / mix_b_32, requiredSubgroupSize = 32, D / 32 = 72
 /// partial slices instead of 9) for decode-sized batches (n <= 16). Default ON; `CHERRY_NO_MIX32=1` opts out so
@@ -148,6 +221,36 @@ pub fn mmq_on(fmt: u32) -> bool {
 /// inverted - the default ran XQ = 0 and the "NO_XQ" switch enabled XQ = 1.
 fn mmq_xq() -> bool {
     !std::env::var("CHERRY_MMQ_NO_XQ").is_ok_and(|v| v != "0")
+}
+
+/// mmv7_q8_dot4.comp (L-037): dense Q8_0 x Q8_1 batched mat-vec on v_dot4_i32_i8 - 8 packed-byte
+/// dots per 32-weight block, ONE fma per token, no LUT / dequant / int->float per weight; the token's
+/// Q8_1 blocks (x_quant layout) are staged in LDS (SG = 64, RPW = 4, XLD = 1: 3 KiB at NB = 4).
+/// Cold-DRAM verify pools, RX 6900 XT (kernel-kb 2026-11-30_mmv7-q8-dot4): 441-442 GB/s (87 % of
+/// 507) at NB = 4, 399-414 GB/s (79-82 %) at NB = 8; -0.95 ms/verify @ n = 4, -2.40 ms @ n = 8.
+/// Gated n = 1..=8 (2026-11-30): single-row decode
+/// takes the SAME Q8_1 path as verify (NB = 1 is legal: 768 B LDS, 48 staging slots), which is what
+/// makes widths 0/1/3/7 agree to 6 decimals - the pre-gate W=0 mismatch was exactly FP32-X n=1
+/// vs Q8_1-X n>=2. W=7 -3.2 ms/verify (49.5 -> 53.6 tok/s), W=3 70.2 -> 73.9 tok/s.
+/// PROMOTED 2026-11-30: default ON (quantized activations differ from mmv7's f32 dots at the Q8_1
+/// level, but decode == verify); `CHERRY_MMV7_Q8_DOT4 = 0` opts out for a clean A/B and keeps every
+/// tuned mmv / mmv3 / mmv4 / mmv6 / mmv7 choice untouched - after spec-check --widths 0,1,3,7
+/// (0 mismatches) + short.tokens KL gate (mean KL 0.000001, top-1 100 %).
+fn mmv7_q8_dot4() -> bool {
+    std::env::var("CHERRY_MMV7_Q8_DOT4").map_or(true, |v| v != "0")
+}
+
+/// mmv7_q5_q6_dot4.comp (L-037 extension): dense Q5_K / Q6_K x Q8_1 batched mat-vec on the same
+/// v_dot4_i32_i8 design (FMT spec constant; Q5_K: 8 dots + one fma + the -dmin*mn*xsum term per
+/// 32-value group; Q6_K: 4 dots + one fma per 16-value half, signed i8 sub-scales). Cold-DRAM
+/// pools, RX 6900 XT (kernel-kb 2026-11-30_mmv7-q5-q6-dot4): Q5_K head (201024 x 2304) 464.3 GB/s
+/// (91.6 % of 507) at NB = 8, 1105 -> 687 us, -0.418 ms/verify, and 480.5 (94.8 %) at NB = 4,
+/// 760 -> 664 us, -0.097; Q6_K q (3072 x 2304, 12 visits) 37.0 -> 19.6 us at NB = 8 (-0.209
+/// ms/verify), 24.1 -> 16.3 at NB = 4 (-0.093), with the q4_pf hoist sharing the x_quant.
+/// ON by default when `mmv7_q8_dot4()` is on; `CHERRY_MMV7_Q56_DOT4 = 0` opts out for a clean
+/// A/B (= 1 forces it on with the Q8_0 dot4 off).
+fn mmv7_q56_dot4() -> bool {
+    std::env::var("CHERRY_MMV7_Q56_DOT4").map_or_else(|_| mmv7_q8_dot4(), |v| v != "0")
 }
 
 /// gemm_mmq v5 (prefill wave 5): v4 numerics (16/16 bit-identical on the 6900 XT), coalesced
@@ -253,7 +356,7 @@ fn topk_on() -> bool {
     std::env::var("CHERRY_NO_TOPK").is_err()
 }
 /// rows per microbatch
-pub const NMAX: usize = 1024;
+pub const NMAX: usize = 2048;
 /// tokens per prefill expert work item (gemm2 tile width: 8 threads x TN / 8 tokens): gate_up is bound by the IQ
 /// decode (one per item: wider items), down by the FMAs (narrow items waste fewer on partly filled tiles)
 const MOE_TN_GU: u32 = 64;
@@ -262,14 +365,28 @@ const MOE_TN_DN: u32 = 64;
 /// across K steps) and down (256 rows)
 const MOE_GU: (u32, u32) = (16, 16);
 const MOE_DN: (u32, u32) = (32, 16);
-/// gate_up (tokens per item, threads along M, K step), overridable for experiments (AUX_GU=tn,tx,tk)
+/// NMAX 2048 wave: CHERRY_MOE_TN128 = 1 with CHERRY_MMQ = 1 (v5) raises the MoE prefill item cap to
+/// 128 tokens (RN = 8); gemm_moe then dispatches the v5 tile with RM = 4, so it stays 64 rows x 128
+/// tokens = 128 VGPRs / 8 subgroups per SIMD (v5 loses to v4+LUT on IQ3 only on the RM = 8 tile with
+/// 160 VGPRs - same argument as wave 7's A256). The gemm2 contract keeps TN = 64: its down tile
+/// (tx = 32, RN <= 8 -> TN <= 64) cannot cover 128 tokens. TN = 64 stays the default until the
+/// chunk-1024 / chunk-2048-TN64 / chunk-2048-TN128 A/B on the box.
+fn moe_tn128() -> bool {
+    mmq_active() && mmq_v5() && std::env::var("CHERRY_MOE_TN128").is_ok_and(|v| v == "1")
+}
+/// gate_up (tokens per item, threads along M, K step), overridable for experiments (AUX_GU=tn,tx,tk).
+/// CHERRY_MOE_TN128 = 1 (mmq v5) raises the default TN to 128 (see `moe_tn128`).
 /// down (tokens per item, threads along M, K step), overridable for experiments (AUX_DN=tn,tx,tk).
 /// gemm_mmq v3.1: with CHERRY_MMQ=1 the default is (64, 16, 32) - tx = 16 enables gemm_mmq for the
-/// NVFP4 down projection. The v3 (128, 16, 32) one-tile-per-run idea is kept available via
-/// `AUX_DN=128,16,32` for the static-jg A/B (RN = 8 vs two RN = 4 tiles); the gemm2 contract
-/// (CHERRY_MMQ unset) keeps (64, 32, 16).
+/// NVFP4 down projection, and CHERRY_MOE_TN128 = 1 raises it to (128, 16, 32). The v3 (128, 16, 32)
+/// one-tile-per-run idea is kept available via `AUX_DN=128,16,32` for the static-jg A/B (RN = 8 vs
+/// two RN = 4 tiles); the gemm2 contract (CHERRY_MMQ unset) keeps (64, 32, 16).
 fn moe_dn() -> (u32, u32, u32) {
-    let dflt = if mmq_active() { (64, 16, 32) } else { (MOE_TN_DN, MOE_DN.0, MOE_DN.1) };
+    let dflt = if mmq_active() {
+        if moe_tn128() { (128, 16, 32) } else { (64, 16, 32) }
+    } else {
+        (MOE_TN_DN, MOE_DN.0, MOE_DN.1)
+    };
     std::env::var("AUX_DN")
         .ok()
         .and_then(|v| {
@@ -283,13 +400,39 @@ fn gu_rm() -> u32 {
     if moe_gu().0 == 32 { std::env::var("AUX_GU_RM").ok().and_then(|v| v.parse().ok()).unwrap_or(8) } else { 8 }
 }
 fn moe_gu() -> (u32, u32, u32) {
+    let dflt = if moe_tn128() { (128, MOE_GU.0, MOE_GU.1) } else { (MOE_TN_GU, MOE_GU.0, MOE_GU.1) };
     std::env::var("AUX_GU")
         .ok()
         .and_then(|v| {
             let x: Vec<u32> = v.split(',').filter_map(|a| a.parse().ok()).collect();
             (x.len() == 3).then(|| (x[0], x[1], x[2]))
         })
-        .unwrap_or((MOE_TN_GU, MOE_GU.0, MOE_GU.1))
+        .unwrap_or(dflt)
+}
+/// rows per item tile of the prefill gate_up GEMM: 64 on the v5 RM = 4 tiles (wave 7 A256, TN128),
+/// else rm x tx (the v4+LUT / v5 RM = 8 tile or gemm2: 128 rows at tx = 16). The predicate mirrors
+/// gemm_moe's own tile gate; moe_route's gate_up row_tiles MUST divide 2 x ff by this height
+/// (gemm_moe reads its rows as `m0 = gx * TM`).
+fn moe_gu_rows(t: &crate::model::Tensor) -> usize {
+    let (tn, tx, _tk) = moe_gu();
+    let mmq = mmq_on(t.fmt) && (tn == 64 || tn == 128) && tx == 16;
+    if moe_gu_a256(t) || (mmq && mmq_v5() && tn == 128) {
+        64
+    } else {
+        gu_rm() as usize * tx as usize
+    }
+}
+/// rows per item tile of the prefill down GEMM: 64 on the v5 TN128 tile (RM = 4), else 8 x tx
+/// (128 rows on the mmq tile tx = 16, 256 on the gemm2 fallback tx = 32). Same contract as
+/// `moe_gu_rows`: moe_route's down row_tiles divide D by this height.
+fn moe_dn_rows(t: &crate::model::Tensor) -> usize {
+    let (tn, tx, _tk) = moe_dn();
+    let mmq = mmq_on(t.fmt) && (tn == 64 || tn == 128) && tx == 16;
+    if mmq && mmq_v5() && tn == 128 {
+        64
+    } else {
+        8 * tx as usize
+    }
 }
 /// logit rows per microbatch
 pub const NOUT: usize = 64;
@@ -297,8 +440,14 @@ pub const NOUT: usize = 64;
 pub const TOPK: usize = 32;
 /// stage-1 workgroups of topk.comp (each reduces a disjoint vocab slice to its exact top-32)
 pub const TOPK_WGS: u32 = 64;
-/// sequence ring capacity: the 1024 window plus slack for rollback
-pub const RING: usize = 1056;
+/// sequence ring capacity: the 1024 window plus slack for rollback, and it MUST stay > NMAX: a
+/// single prefill pass longer than RING wraps the ring inside the pass (two commits per slot in
+/// one unordered kv_commit dispatch) -> last-writer-wins slot contents -> run-to-run
+/// nondeterministic continuations (measured: chunk-2048 on the 6900 XT). 2080 = NMAX + 32 supplies
+/// that margin only: the no-barrier commit gate `n + 1024 <= RING` holds for n <= 1056 = RING - 1024,
+/// and fails already at n = 1057 - a legal NMAX = 2048 pass needs 3072 > 2080 - so those passes take
+/// the barrier branch (see the `kind == 0 || k.n + 1024 <= RING` commit gate).
+pub const RING: usize = 2080;
 pub const PAGE: usize = 256;
 /// page-table capacity per resident slot (L-017 Phase B: 2048 x 256 = 512k tokens addressable;
 /// the VRAM pool and the QSA caches stay sized independently, pages past them live in host RAM)
@@ -307,16 +456,25 @@ pub const MAXPAGES: usize = 2048;
 pub const QSA_MAX_CTX: usize = 262144;
 /// one microbatch in flight: a single GPU has no second device to ping-pong against
 pub const NMB: usize = 1;
-const PART_BYTES: usize = 64 << 20;
+/// NMAX 2048 wave: at 2048 rows the 64 MiB cap allows only nch_max = 2 attn chunks, putting a
+/// 2048-row x 17.4k-key attn_pf dispatch (35.6M row-key units) on the 10 s ring - 4.9x the 7.3M
+/// proven-clean budget (L-022: KVarN 512 x 13568 at 131k). 256 MiB -> nch_max = 10: the worst
+/// shallow dispatch is back to ~7.3M units, deep --chunk 2048 offline capped at 27.3M (past 32k,
+/// serve's DEEP_PF rule drops to 512-row chunks anyway). Any (ck, nch) change reorders the
+/// attn_merge partials like a chunk-size change does (L-022 acceptance band applies, not bit-equality).
+const PART_BYTES: usize = 256 << 20;
 /// L-024c: union entries per attn_qsa_u workgroup and the fixed partial stride.
 const QSA_UNION_UC: usize = 32;
 fn qsa_union_cap(kblk: u32) -> usize {
     (4 * kblk as usize + 64).div_ceil(QSA_UNION_UC) + 3
 }
-/// L-022: below 48k keys the unsplit block-format scan is safe and numerically identical to L-021;
-/// past it the 10 s compute-ring timeout starts (measured at ~56k with 1024-row chunks), so the
-/// full-attention key range switches to the (ck, nch) grid.z split.
-const ATTN_PF_SPLIT_FROM: usize = 49152;
+/// L-022: below the threshold the unsplit block-format scan is safe; past it the 10 s compute-ring
+/// timeout starts, so the full-attention key range switches to the (ck, nch) grid.z split. The
+/// per-dispatch budget is rows x keys: L-022 measured ~56k with 1024-row chunks, so NMAX 2048
+/// halves the key threshold - worst unsplit dispatch 2048 x 24575 = 50.3M row-key units, exactly
+/// the proven-safe 1024 x 49151 budget. (Irrelevant on cherry's all-KVarN recipe, which always
+/// splits; it guards balanced/k8v6 boxes.)
+const ATTN_PF_SPLIT_FROM: usize = 24576;
 /// L-020a4 capability: `attn_qsa` decodes KVarN pool tiles (with the bf16 tail fallback for
 /// [sealed, base)). A partial backport without the shader path must flip this to false - the boot
 /// guard then refuses `CHERRY_RAM_KV` + KVarN instead of letting `segment_cb`'s dense-refusal be
@@ -545,10 +703,12 @@ impl KvCfg {
                 cfg.tail = n;
             }
         }
-        // a KVarN pool needs the f16 tail; the default covers any pass length up to NMAX (1024) plus
-        // seal_lag (256) and up to 127 unsealed tile-remainder rows: 1024 + 256 + 127 = 1407 <= 1536 ring slots.
+        // a KVarN pool needs the f16 tail; the default covers any pass length up to NMAX (2048) plus
+        // seal_lag (256) and up to 127 unsealed tile-remainder rows: 2048 + 256 + 127 = 2431 <= 2560
+        // ring slots (tail 2304 -> tail_cap 2688; the invariant tail_cap - 128 >= 127 + NMAX + 256
+        // must hold or max_lag clamps seal-lag protection away - the L-020a3 drift bug class).
         if cfg.kvarn() && cfg.tail == 0 {
-            cfg.tail = 1280;
+            cfg.tail = 2304;
         }
         // CHERRY_KV_SEAL_LAG (L-020a3): hold the last N positions of the seal frontier back in exact
         // f16 tail-ring cells. Clamped against the cycling ring (tail_cap - 128 pinned tile-0 slots)
@@ -715,11 +875,12 @@ pub struct ConvIn {
 }
 
 /// Decode P0: a post convolution whose dispatch is deferred into the following depth mix (`K::mix_a_conv`):
-/// the fused mix phase 1 computes the conv for its channel slice, writes `y` (the residual `b.x`), commits
-/// the state / L-006 history exactly as `conv_mode`'s mode-2 dispatch did, and uses the output as the mix
-/// state read at `y`. The parameters mirror `Engine::conv`'s (`x` is the conv input, unused when `ci.comb`
-/// is set). Any other reader of `y` must flush the pending conv first (`Engine::flush_conv`, the plain
-/// conv.comp dispatch) - see the flush sites in `record_into`.
+/// the fused mix phase 1 computes the conv for its channel slice, writes `y` (the residual `b.x`), captures
+/// the L-006 history in phase 1 exactly as `conv_mode`'s mode-2 dispatch did and commits the state inline
+/// for n == 1, in the phase-2 `mix_b` (commit block below) for the n = 2..8 verify batch, and uses the
+/// output as the mix state read at `y`. The parameters mirror `Engine::conv`'s (`x` is the conv input,
+/// unused when `ci.comb` is set). Any other reader of `y` must flush the pending conv first
+/// (`Engine::flush_conv`, the plain conv.comp dispatch) - see the flush sites in `record_into`.
 #[derive(Clone, Copy)]
 pub struct PendingConv {
     pub v: Visit,
@@ -1499,7 +1660,8 @@ impl K<'_> {
 
     /// (pipeline, workgroups) for a tuned choice
     /// (pipeline, workgroup grid) for a tuned choice; `pairs` = expert pairs (MoE) or 1,
-    /// `sorted` = ids[64 + z] holds the stable pair permutation written by moe_pair_order.
+    /// `sorted` = ids[64 + z] holds the stable pair permutation, written by moe_pair_order (L-025) or by
+    /// router_dedup's Phase 3 in the same visit (§2, CHERRY_MOE_DEDUP_SORT - same permutation, no pass).
     fn mmv_pipe(&self, t: &Tensor, moe: bool, nb: u32, ch: crate::tune::Choice, pairs: u32, sorted: bool) -> Result<(Arc<gpu::Pipe>, (u32, u32, u32))> {
         let m = t.rows();
         let g2 = |wgs: usize| ((wgs.min(32768)) as u32, wgs.div_ceil(32768) as u32, if moe { pairs } else { 1 });
@@ -1538,10 +1700,80 @@ impl K<'_> {
     }
 
     pub fn mmv_l(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, acc: bool, label: &'static str) -> Result<()> {
+        self.mmv_l_q4(rec, t, x, y, acc, label, 0)
+    }
+
+    /// As `mmv_l`, with the `x` rows optionally pre-quantized into Q8_1 blocks by the caller (L-037):
+    /// `xq_pre` is the `q4_pf` region for this norm input (n rows x K/32 blocks of 40 bytes, x_quant
+    /// layout, K = D). 0 = not pre-quantized. An eligible visit then quantizes into b.xq itself - only
+    /// OUTSIDE a group: x_quant barriers on both sides, which inside the L1071 fan-out would serialize
+    /// it, so in-group dispatches without a hoisted region stay on the tuned path. Zero b.xq aliasing
+    /// either way: every write is an x_quant barrier-bracketed dispatch and every reader follows it.
+    pub fn mmv_l_q4(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, acc: bool, label: &'static str, xq_pre: u64) -> Result<()> {
         if (self.pf() || self.n >= 2 && pf_fam("dense")) && !acc && !self.emu && t.k() % 64 == 0 {
             return self.gemm(rec, t, x, y, label);
         }
+        // L-037: dense projections with enough rows to fill the dot4 grid (q 3072, o 2304,
+        // k / v / kdyn / vdyn >= 512) run the Q8_1 dot4 kernels at decode/verify batch sizes:
+        // Q8_0 -> mmv7_q8_dot4, Q5_K / Q6_K -> mmv7_q5_q6_dot4 (K % 256 for the 176 / 210 B
+        // block rows). n in 1..=8 keeps
+        // the chunk loop below at ONE dispatch (chunk 16 -> nb = next_pow2(n) <= 8, NB = 1 legal at
+        // n = 1: 768 B LDS, 48 staging slots, nb = min(1, n - b0) = 1), so the quantization
+        // happens exactly once per visit and single-row decode stays bit-identical to verify.
+        // Hoisted regions are D-wide: eligible with xq_pre only when
+        // t.k() = D (o's K = 3072 always takes the internal path).
+        let q4 = !acc && !self.emu && !self.pf() && !pf_fam("dense")
+            && t.rows() >= 512 && (1..=8).contains(&self.n)
+            && (t.fmt == 2 && mmv7_q8_dot4() && t.k() % 32 == 0
+                || matches!(t.fmt, 4 | 5) && mmv7_q56_dot4() && t.k() % 256 == 0)
+            && (xq_pre == 0 || t.k() == D);
+        let xq = if !q4 {
+            0
+        } else if xq_pre != 0 {
+            xq_pre // quantized before the group opened: in-group readers only, no writer
+        } else if !rec.grouped {
+            self.x_quant(rec, x, self.c.bufs.xq.addr, t.k(), t.k(), self.n as u32, 1, "x_quant")?;
+            self.c.bufs.xq.addr
+        } else {
+            0 // inside a group without a hoisted region: tuned path (q4_pf)
+        };
         rec.tag = Some(label);
+        if xq != 0 {
+            // spec (constant_id order): [NB, G = K/32, RPW, WGS = SG * WAVES, SG, WAVES, XLD, DBG
+            // (, FMT = t.fmt for the K-quant kernel)];
+            // grid = ceil(rows / (RPW * WAVES)), NB = next_pow2(n) covers the chunk (the kernel
+            // clamps stores to b < min(NB, n - b0); staging reads of the extra xq rows stay
+            // inside the xq buffer and are dropped).
+            let nb4 = self.n.next_power_of_two() as u32;
+            let g4 = (t.k() / 32) as u32;
+            let p4 = if t.fmt == 2 {
+                self.g().pipe("mmv7_q8_dot4", &[nb4, g4, 4, 256, 64, 4, 1, 0])?
+            } else {
+                self.g().pipe("mmv7_q5_q6_dot4", &[nb4, g4, 4, 256, 64, 4, 1, 0, t.fmt])?
+            };
+            let push = Push::new()
+                .p(t.addr)
+                .p(0u64) // x: unused - activations arrive as the Q8_1 blocks under tick
+                .p(y)
+                .p(xq) // tick: Q8_1 X base, n rows x G blocks of 40 bytes (x_quant layout)
+                .p(0u64) // ids / scale: unused
+                .p(0u64)
+                .u(t.row_bytes as u32)
+                .u(t.k() as u32)
+                .u(t.rows() as u32)
+                .u(self.n as u32)
+                .u(t.k() as u32) // ldx: unused
+                .u(t.rows() as u32) // ldy
+                .u(1)
+                .u(0)
+                .u(0) // b0: n <= 8 -> single chunk
+                .u(0) // acc: q4 implies !acc
+                .f(1.0)
+                .u(1);
+            rec.dispatch(self.g(), &p4, &push, (t.rows().div_ceil(16) as u32, 1, 1));
+            rec.tag = None;
+            return Ok(());
+        }
         let m = t.rows();
         let kdim = t.k();
         let v2 = !self.emu;
@@ -1617,6 +1849,39 @@ impl K<'_> {
     /// the xq scratch. Gating mirrors mmv_l's forwarding condition (t.k() = D is always % 64).
     pub fn x_quant_pf(&self, rec: &mut Rec, nrm: [u64; 3], _full: bool) -> Result<[u64; 3]> {
         if !(self.pf() || self.n >= 2 && pf_fam("dense")) || self.emu || !mmq_active() || !mmq_xq() {
+            return Ok([0u64; 3]);
+        }
+        let shared = nrm[1] == nrm[0] && nrm[2] == nrm[0];
+        let stride = self.n * (D / 32) * 40; // one region: n rows x K/32 blocks x 40 bytes
+        if (if shared { stride } else { 3 * stride }) > self.c.bufs.xq.bytes {
+            return Ok([0u64; 3]);
+        }
+        let base = self.c.bufs.xq.addr;
+        self.x_quant(rec, nrm[0], base, D, D, 0, 1, "x_quant")?;
+        if shared {
+            return Ok([base; 3]);
+        }
+        self.x_quant(rec, nrm[1], base + stride as u64, D, D, 0, 1, "x_quant")?;
+        self.x_quant(rec, nrm[2], base + 2 * stride as u64, D, D, 0, 1, "x_quant")?;
+        Ok([base, base + stride as u64, base + 2 * stride as u64])
+    }
+
+    /// L-037 (mmv7_q8_dot4 / mmv7_q5_q6_dot4): the SAME hoist as x_quant_pf, for the DECODE/verify
+    /// batch (n in 1..=8)
+    /// where the projections run as GEMVs. Quantize each distinct norm input of the L1071 group ONCE
+    /// before the group opens - q / rel / gate / sink share nrm[0], k / kdyn share nrm[1], v / vdyn
+    /// share nrm[2], and !full layers share ONE norm across all three - instead of once per dot4
+    /// visit (3 quantizations -> 1 shared, or 1 when the norms are shared). The SAME region serves
+    /// Q8_0, Q5_K and Q6_K dot4 visits of that norm input (identical x_quant layout).
+    /// Barrier-bracketed
+    /// dispatches OUTSIDE the group (x_quant semantics); inside, the dot4 GEMVs only read their
+    /// region. Returns the region per norm input; all-zero = not hoisted (toggle off, wrong batch,
+    /// regions would exceed the xq scratch) and eligible GEMVs stay on the tuned path. Mutually
+    /// exclusive with x_quant_pf (prefill forwards to gemm before any dot4 gate).
+    pub fn q4_pf(&self, rec: &mut Rec, nrm: [u64; 3]) -> Result<[u64; 3]> {
+        if !((mmv7_q8_dot4() || mmv7_q56_dot4()) && !self.pf() && !self.emu && !pf_fam("dense")
+            && (1..=8).contains(&self.n))
+        {
             return Ok([0u64; 3]);
         }
         let shared = nrm[1] == nrm[0] && nrm[2] == nrm[0];
@@ -1772,7 +2037,11 @@ impl K<'_> {
         Ok(())
     }
 
-    pub fn moe_route(&self, rec: &mut Rec, row_tiles: u32) -> Result<()> {
+    /// Split the routed pairs into per-expert items for the prefill GEMMs. `gu_row_tiles` /
+    /// `dn_row_tiles` are ceil(M / item-tile-height) - they MUST use the tile height gemm_moe
+    /// actually dispatches with (`moe_gu_rows` / `moe_dn_rows`: 64 rows on the v5 RM = 4 tiles,
+    /// 128 or 256 elsewhere).
+    pub fn moe_route(&self, rec: &mut Rec, gu_row_tiles: u32, dn_row_tiles: u32) -> Result<()> {
         let b = &self.c.bufs;
         let p = self.g().pipe("moe_route", &[])?;
         let push = Push::new()
@@ -1783,16 +2052,18 @@ impl K<'_> {
             .p(b.pitems2.addr)
             .u(self.hp.top_k as u32)
             .u(self.hp.n_exp as u32)
-            .u(row_tiles)
+            .u(gu_row_tiles)
             .u(moe_gu().0)
             .u(moe_dn().0)
-            .u(D.div_ceil(8 * moe_dn().1 as usize) as u32);
+            .u(dn_row_tiles);
         rec.dispatch(self.g(), &p, &push, (1, 1, 1));
         Ok(())
     }
 
     /// Prefill grouped GEMM over the routed pairs (after moe_route): x row = pair / xdiv, y row = pair.
-    pub fn gemm_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64) -> Result<()> {
+    /// `xq_pre` = 1 means the XQ = 1 blocks of `x` were already produced byte-identically this visit by
+    /// `situ_q8.comp` (prefill MoE down): skip the internal `x_quant` dispatch.
+    pub fn gemm_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, xq_pre: bool) -> Result<()> {
         let b = &self.c.bufs;
         // item tiles of 8 tx weight rows x tn tokens (moe_route's row tiles must match)
         let (tn, items, (tx, mut tk)) = if xdiv == 1 { (moe_dn().0, &b.pitems2, (moe_dn().1, moe_dn().2)) } else { (moe_gu().0, &b.pitems, (moe_gu().1, moe_gu().2)) };
@@ -1807,14 +2078,17 @@ impl K<'_> {
         let raw = raw && rm == 8;
         let mmq = mmq_on(t.fmt) && (tn == 64 || tn == 128) && tx == 16;   // i8 tiles: TM=128 x TN=64 (RN=4) / TN=128 (RN=8)
         let xq = mmq && mmq_xq();
+        assert!(!xq_pre || xq, "gemm_moe: xq_pre requires the mmq XQ = 1 tile (fmt {} xdiv {xdiv})", t.fmt);
         // v6: IQ3_XXS (fmt 9) stays on gemm_mmq v4+LUT - the 256-entry sign-mask LUT tile runs 128 VGPRs
         // vs v5's 160 and beats it by +14 % on the 6900 XT (964 ms vs 1134 ms); NVFP4 (fmt 11) takes the
         // v5 packed-FP4 LO/HI tables (TK = 32, RM = 8, RN = tn / 16). Wave 7 revisits IQ3 gate_up on the
         // A256 tile (RM = 4 -> TM = 64, RN = 4, TK = 64, RAW = 0): 80 VGPRs, bit-exact, +14.8 %.
         let a256 = xdiv != 1 && mmq && moe_gu_a256(t);
-        let v5 = mmq && mmq_v5() && (t.fmt != 9 || a256);
+        // TN128 revisits v5 on IQ3 gate_up too: the v5-only tile is RM = 8 (160 VGPRs), and the
+        // TN128 tile halves RM to 4 -> 64 x 128, 128 VGPRs / 8 subgroups per SIMD (wave 7 reasoning)
+        let v5 = mmq && mmq_v5() && (t.fmt != 9 || a256 || tn == 128);
         let mmq_raw = (t.fmt == 9 && std::env::var("AUX_NO_RAW").is_err()) as u32;
-        if xq {
+        if xq && !xq_pre {
             // x rows = pairs / xdiv: down reads act (n * top_k rows), gate_up the normalized input (n rows)
             let rows = (self.n * self.hp.top_k / xdiv as usize) as u32;
             self.x_quant(rec, x, b.xq.addr, t.k(), t.k(), rows, if xdiv == 1 { self.hp.top_k as u32 } else { 1 }, "x_quant")?;
@@ -1823,6 +2097,11 @@ impl K<'_> {
             if a256 {
                 // A256: RM = 4 -> TM = 64 (moe_route's 64-row gate_up tiles), RN = 4, TK = 64, RAW = 0
                 self.mmq_pipe("gemm_mmq_v5", &[9, 1, 16, 4, 64, 1, wskip(), 0, ko, xq as u32, 4])?
+            } else if tn == 128 {
+                // TN128 (NMAX 2048 wave): RM = 4 -> TM = 64, RN = 8 -> TN = 128; 128 VGPRs /
+                // 8 subgroups per SIMD; moe_route splits both lists into 128-token items over
+                // 64-row tiles (moe_gu_rows / moe_dn_rows)
+                self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, 4])?
             } else {
                 // v5 MoE: RM = 8 -> TM = 128 (moe_route's 128-row item tiles), RN = tn / 16; spec appends RM
                 self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, 8])?
@@ -1857,14 +2136,17 @@ impl K<'_> {
     }
 
     /// Expert mat-vec over (row, expert) pairs: x row = pair / xdiv.
-    pub fn mmv_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64) -> Result<()> {
+    /// `dedup_sorted`: router_dedup already wrote the sorted pair table into ids[64..] this visit (§2),
+    /// so the direct dispatch reads it instead of grid.z without any moe_pair_order pass. Bit-exact
+    /// (L-025: same destinations and dot products, only the grid.z -> pair mapping).
+    pub fn mmv_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, dedup_sorted: bool) -> Result<()> {
         let m = t.rows();
         let kdim = t.k();
         let pairs = (self.n * self.hp.top_k) as u32;
         let ch = if !self.emu { self.choice(t, true, 1)? } else { 0 };
         // L-025: pairs (8 at decode, 32 at verify) multiply the grid; only the NVFP4 down shape is underfilled.
         let ch = if ch >= 3000 { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
-        let (p, grid) = self.mmv_pipe(t, true, 1, ch, pairs, pairs <= 64 && moe_sorted())?;
+        let (p, grid) = self.mmv_pipe(t, true, 1, ch, pairs, pairs <= 64 && (moe_sorted() || dedup_sorted))?;
         let push = Push::new()
             .p(t.addr)
             .p(x)
@@ -1894,7 +2176,9 @@ impl K<'_> {
     /// Fused ungrouped MoE gate_up: mmv6's wave64 lane halves decode paired gate/up rows and finish SiTU into
     /// `y` (= b.act), removing the separate situ dispatch and the gu round trip. Returns false without dispatching
     /// when the tuned choice is not mmv6 (caller then runs mmv_moe + situ). Down / grouped / prefill paths never call this.
-    pub fn mmv_moe_situ(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, beta: f32, lb: f32) -> Result<bool> {
+    /// `dedup_sorted`: as in `mmv_moe` - the sorted ids[64..] table shipped by router_dedup (§2); the tuned
+    /// choice is untouched, `sorted` only adds the SORTED specialization constant.
+    pub fn mmv_moe_situ(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, beta: f32, lb: f32, dedup_sorted: bool) -> Result<bool> {
         if !self.g().wave64 || !crate::gpu::mmv6_fmt(t.fmt) {
             return Ok(false);
         }
@@ -1905,7 +2189,7 @@ impl K<'_> {
         if !(3000..4000).contains(&ch) {
             return Ok(false);
         }
-        let sorted = pairs <= 64 && moe_sorted();
+        let sorted = pairs <= 64 && (moe_sorted() || dedup_sorted);
         let (spec, grid) = crate::tune::mmv6_choice_situ(t, ch, pairs, sorted);
         let p = self.g().pipe("mmv6", &spec)?;
         let ff = (t.rows() / 2) as u32;
@@ -1940,11 +2224,15 @@ impl K<'_> {
     /// P5 §5.3 down projection over router_dedup's worklist: one workgroup per (row tile, unique-expert item),
     /// the expert's bytes decoded once per lane/group, every pair keeping its own accumulator and writing its
     /// row at its original index (bit-identical to the mmv6 dispatch of `mmv_moe`). Item records live in
-    /// `dedup_items`; the indirect grid (gx_dn, n_items, 1) is read from `dedup_items_dn` words 1..3.
+    /// `dedup_items`. Promoted 2026-11-30 to the DIRECT fixed grid (gx_dn, 64, 1) - items <= pairs <= 64,
+    /// the in-shader `it >= items[0]` guard retires the surplus WGs - and to UNR = 1 + WAVES 8 (cold-bench
+    /// parity-or-better vs the old indirect UNR=0/W2 arm in every arm, 1.01x at n=8; bit-identical). The
+    /// `dedup_items_dn` header words are still written by router_dedup (selftest checks them; legacy).
     pub fn mmv6_dedup_down(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, y: u64) -> Result<()> {
         let b = &self.c.bufs;
-        let rpw = gpu::mmv6_rpw(t.fmt, t.k()) as u32;
-        let spec = [t.fmt, (t.k() / 32) as u32, 1, DEDUP_WAVES_DN, 64 * DEDUP_WAVES_DN, rpw, 0, DEDUP_MAXR, 0];
+        let rpw = gpu::mmv6_rpw(t.fmt, t.k());
+        let gx = t.rows().div_ceil(rpw * DEDUP_WAVES_DN as usize) as u32;
+        let spec = [t.fmt, (t.k() / 32) as u32, 1, DEDUP_WAVES_DN, 64 * DEDUP_WAVES_DN, rpw as u32, 0, dedup_maxr(), DEDUP_UNR];
         let p = self.g().pipe("mmv6_moe_dedup", &spec)?;
         let push = Push::new()
             .p(t.addr)
@@ -1972,19 +2260,22 @@ impl K<'_> {
             .p(b.dedup_list.addr);
         assert_eq!(push.0.len(), 128, "mmv6_moe_dedup push layout");
         rec.tag = Some("moe_down_dedup");
-        rec.dispatch_indirect(self.g(), &p, &push, &b.dedup_items_dn.sub(4, 12));
+        rec.dispatch(self.g(), &p, &push, (gx, DEDUP_GRID_ITEMS, 1));
         rec.tag = None;
         Ok(())
     }
 
     /// P5 §5.3 gate_up with the fused SiTU epilogue over router_dedup's worklist (SITU = 1: a wave64 covers
-    /// RPW/2 gate/up row pairs; x row = pair / top_k, y = b.act rows of ff, like `mmv_moe_situ`). Indirect
-    /// grid (gx_gu, n_items, 1) from `dedup_items` words 1..3. Opt-in A/B (`CHERRY_MOE_DEDUP_GU=1`).
+    /// RPW/2 gate/up row pairs; x row = pair / top_k, y = b.act rows of ff, like `mmv_moe_situ`). Promoted
+    /// 2026-11-30 to the DIRECT fixed grid (gx_gu, 64, 1) + UNR = 1 + WAVES 8 (PAIR_N epilogue; cold bench
+    /// 1.02-1.03x vs the sorted-direct mmv6 3408 at gate_up n=4, parity at n=8; bit-identical). Still
+    /// opt-in A/B (`CHERRY_MOE_DEDUP_GU=1`): the sorted-direct path (§2) stays the production default.
     pub fn mmv6_dedup_gate_up(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, y: u64, beta: f32, lb: f32) -> Result<()> {
         let b = &self.c.bufs;
         let ff = t.rows() / 2;
-        let rpw = gpu::mmv6_rpw(t.fmt, t.k()) as u32;
-        let spec = [t.fmt, (t.k() / 32) as u32, 1, DEDUP_WAVES_GU, 64 * DEDUP_WAVES_GU, rpw, 1, DEDUP_MAXR, 1];
+        let rpw = gpu::mmv6_rpw(t.fmt, t.k());
+        let gx = ff.div_ceil(rpw / 2 * DEDUP_WAVES_GU as usize) as u32;
+        let spec = [t.fmt, (t.k() / 32) as u32, 1, DEDUP_WAVES_GU, 64 * DEDUP_WAVES_GU, rpw as u32, 1, dedup_maxr(), DEDUP_UNR];
         let p = self.g().pipe("mmv6_moe_dedup", &spec)?;
         let push = Push::new()
             .p(t.addr)
@@ -2012,7 +2303,7 @@ impl K<'_> {
             .p(b.dedup_list.addr);
         assert_eq!(push.0.len(), 128, "mmv6_moe_dedup push layout");
         rec.tag = Some("moe_gate_up_dedup");
-        rec.dispatch_indirect(self.g(), &p, &push, &b.dedup_items.sub(4, 12));
+        rec.dispatch(self.g(), &p, &push, (gx, DEDUP_GRID_ITEMS, 1));
         rec.tag = None;
         Ok(())
     }
@@ -2072,9 +2363,11 @@ impl K<'_> {
     /// Decode P0: dispatch `mix_a_conv.comp` - mix_a phase 1 with the preceding short convolution folded in
     /// (bit-identical to conv.comp mode 2 + mix_a). `push_a` is the item's mix_a phase-1 push (identical
     /// prefix, offsets 0..84); the conv block is appended at 88 on (exact 176-byte scalar layout, see the
-    /// shader). Grid (1, D / 256, 1): one channel-tile workgroup handles the whole single-sequence run
-    /// (n == 1, or the spec-2 verify batch with all rows in one run - the caller gates on it).
-    fn mix_a_conv(&self, rec: &mut Rec, push_a: &Push, pc: &PendingConv) -> Result<()> {
+    /// shader). Grid (n, D / 256, 1): workgroup (b, sl) owns batch row b of the single gated run
+    /// (n == 1, or the spec-2 verify batch with all rows in one run - the caller gates on it). For n == 1
+    /// the workgroup captures/commits the state inline; for n = 2..8 phase 1 is conv_state READ-ONLY and
+    /// the post-batch commit runs in the phase-2 `mix_b` of this item (see `mixes`).
+    fn mix_a_conv(&self, rec: &mut Rec, push_a: &Push, pc: &PendingConv, ns: usize, nq: usize) -> Result<()> {
         let (dn, rw, kk) = pc.ci.comb.unwrap_or((pc.x, pc.x, 0));
         let push = push_a
             .clone()
@@ -2093,8 +2386,10 @@ impl K<'_> {
             .u(kk)
             .p(self.conv_hist(pc.v));
         assert_eq!(push.0.len(), 176, "mix_a_conv push layout");
-        let p = self.g().pipe("mix_a_conv", &[])?;
-        rec.dispatch(self.g(), &p, &push, (1, D.div_ceil(256) as u32, 1));
+        // NS / NQ specialization constants: the shader only computes the active 21 Gram + NS*NQ query
+        // products (bit-identical partials); each fused phase-1 pipeline carries its own pair
+        let p = self.g().pipe("mix_a_conv", &[ns as u32, nq as u32])?;
+        rec.dispatch(self.g(), &p, &push, (self.n as u32, D.div_ceil(256) as u32, 1));
         Ok(())
     }
 
@@ -2104,7 +2399,9 @@ impl K<'_> {
     /// slot size (NMAX * 9 * 60 = 552_960 floats) and mixp is reused as-is. Prefill keeps the wave64 pair.
     /// A mix carrying a deferred conv (decode P0, see `PendingConv`) runs the wave64 pair for BOTH mixes of
     /// the call: mix_a_conv replaces its phase 1 and writes the [rows][9][60] partial layout, so phase 2 must
-    /// read wave64 partials (mix32 is an opt-in A/B toggle and never combines with the fusion).
+    /// read wave64 partials (mix32 is an opt-in A/B toggle and never combines with the fusion). The item with
+    /// `Some(conv)` carries the conv commit block in its phase-2 push (`mix_b` writes the post-batch
+    /// conv_state for n >= 2).
     pub fn mixes(&self, rec: &mut Rec, ms: &[Mix]) -> Result<()> {
         if skip("mix") {
             return Ok(());
@@ -2117,6 +2414,9 @@ impl K<'_> {
         } else {
             (self.g().pipe("mix_a", &[])?, self.g().pipe("mix_b", &[])?, (self.n as u32, slices, 1))
         };
+        // wave64 phase 2: one wave64 workgroup per 256-channel output tile (D / 256 = 9 tiles, exact
+        // partition; Opt 1 killed the old D / 64 = 36-tile grid that read/wrote [256, D) 4 times), so
+        // phase 1 and phase 2 run on the same grid in both the w32 and the wave64 branch
         let pushes: Vec<(Push, Option<&PendingConv>, Push)> = ms
             .iter()
             .enumerate()
@@ -2134,6 +2434,20 @@ impl K<'_> {
                     b = b.p(*x);
                 }
                 let b = b.p(m.q).p(m.dst).p(self.tick).p(part).p(nw[0]).p(nw[1]).p(nw[2]).u(m.states.len() as u32).u(m.nq as u32).u(D as u32).u(m.ostride as u32).f(eps);
+                // Design #1: a deferred conv commits its conv_state in this phase-2 dispatch (the row-parallel
+                // mix_a_conv workgroups read the state but never write it; the phase-1 barrier precedes the mix_b
+                // group). A mix without a deferred conv gets the zero block and commits nothing.
+                let b = match m.conv {
+                    Some(pc) => {
+                        let (dn, rw, kk) = pc.ci.comb.unwrap_or((pc.x, pc.x, 0));
+                        b.p(pc.x).p(dn).p(rw).p(self.conv_state(pc.v))
+                            .u(pc.coff as u32).u((3 * CONV_C) as u32).u(D as u32)
+                            .u(pc.ci.acc as u32 | (pc.ci.comb.is_some() as u32) << 1)
+                            .u(kk)
+                    }
+                    None => b.p(0).p(0).p(0).p(0).u(0).u(0).u(0).u(0).u(0),
+                };
+                assert_eq!(b.0.len(), 180, "mix_b push layout");
                 (a, m.conv.as_ref(), b)
             })
             .collect();
@@ -2141,9 +2455,9 @@ impl K<'_> {
             ensure!(m.states.len() <= 6 && m.nq <= 4 && (m.norm.is_none() || m.nq <= 3));
         }
         rec.group_begin_t("L842");
-        for (a, pc, _) in &pushes {
+        for (m, (a, pc, _)) in ms.iter().zip(&pushes) {
             match pc {
-                Some(pc) => self.mix_a_conv(rec, a, pc)?,
+                Some(pc) => self.mix_a_conv(rec, a, pc, m.states.len(), m.nq)?,
                 None => rec.dispatch(self.g(), &pa, a, grid),
             }
         }
@@ -2166,7 +2480,8 @@ pub struct Mix<'a> {
     pub ostride: usize,
     pub norm: Option<([u64; 3], f32)>,
     /// Decode P0: a convolution deferred into this mix (see `PendingConv`): phase 1 dispatches
-    /// `mix_a_conv` (grid 1 x slices) instead of `mix_a`; the state list must contain `pc.y`.
+    /// `mix_a_conv` (grid n x slices) instead of `mix_a`, and phase 2 (`mix_b`) carries the conv
+    /// commit block; the state list must contain `pc.y`.
     pub conv: Option<PendingConv>,
 }
 
@@ -2517,20 +2832,24 @@ impl Engine {
         // group the mmq GEMMs only read their region - readers only, no writers, zero in-group
         // barriers (split-K ksum barriers unchanged).
         let xqr = k.x_quant_pf(rec, nrm, full)?;
-        let proj = |k: &K, rec: &mut Rec, t: &Tensor, x: u64, xq: u64, y: u64, label: &'static str| -> Result<()> {
-            if xq != 0 { k.gemm_prexq(rec, t, x, xq, y, label) } else { k.mmv_l(rec, t, x, y, false, label) }
+        // L-037: the same hoist for the decode/verify batch (n in 1..=8): one x_quant per DISTINCT norm
+        // input before the group, consumed by the mmv7_q8_dot4 GEMVs (readers only in-group).
+        // x_quant_pf (prefill) and q4_pf (decode) are mutually exclusive by their pf() gates.
+        let xq4 = k.q4_pf(rec, nrm)?;
+        let proj = |k: &K, rec: &mut Rec, t: &Tensor, x: u64, xq: u64, x4: u64, y: u64, label: &'static str| -> Result<()> {
+            if xq != 0 { k.gemm_prexq(rec, t, x, xq, y, label) } else { k.mmv_l_q4(rec, t, x, y, false, label, x4) }
         };
         // projections (independent: one barrier after all)
         rec.group_begin_t("L1071");
-        proj(k, rec, lw.get("attn_q.weight"), nrm[0], xqr[0], b.q.addr, "q")?;
-        proj(k, rec, lw.get("attn_rel.weight"), nrm[0], xqr[0], b.r.addr, "rel")?;
-        proj(k, rec, lw.get("attn_gate.weight"), nrm[0], xqr[0], b.gte.addr, "gate")?;
-        proj(k, rec, lw.get("attn_sink_proj.weight"), nrm[0], xqr[0], b.sink.addr, "sink")?;
-        proj(k, rec, lw.get("attn_k.weight"), nrm[1], xqr[1], b.kpre.addr, "k")?;
-        proj(k, rec, lw.get("attn_v.weight"), nrm[2], xqr[2], b.vpre.addr, "v")?;
+        proj(k, rec, lw.get("attn_q.weight"), nrm[0], xqr[0], xq4[0], b.q.addr, "q")?;
+        proj(k, rec, lw.get("attn_rel.weight"), nrm[0], xqr[0], xq4[0], b.r.addr, "rel")?;
+        proj(k, rec, lw.get("attn_gate.weight"), nrm[0], xqr[0], xq4[0], b.gte.addr, "gate")?;
+        proj(k, rec, lw.get("attn_sink_proj.weight"), nrm[0], xqr[0], xq4[0], b.sink.addr, "sink")?;
+        proj(k, rec, lw.get("attn_k.weight"), nrm[1], xqr[1], xq4[1], b.kpre.addr, "k")?;
+        proj(k, rec, lw.get("attn_v.weight"), nrm[2], xqr[2], xq4[2], b.vpre.addr, "v")?;
         if full {
-            proj(k, rec, lw.get("attn_k_conv_proj.weight"), nrm[1], xqr[1], b.kdyn.addr, "kdyn")?;
-            proj(k, rec, lw.get("attn_v_conv_proj.weight"), nrm[2], xqr[2], b.vdyn.addr, "vdyn")?;
+            proj(k, rec, lw.get("attn_k_conv_proj.weight"), nrm[1], xqr[1], xq4[1], b.kdyn.addr, "kdyn")?;
+            proj(k, rec, lw.get("attn_v_conv_proj.weight"), nrm[2], xqr[2], xq4[2], b.vdyn.addr, "vdyn")?;
         }
         rec.group_end(g);
         }
@@ -2660,7 +2979,8 @@ impl Engine {
         let p = g.pipe("reltab", &[])?;
         let push = Push::new().p(b.r.addr).p(b.sink.addr).p(lw.get("attn_rel_bias.weight").addr).p(b.tab.addr).p(k.tick).u(hp.extent as u32).u(self.emu as u32);
         if !pf {
-            rec.dispatch(g, &p, &push, (k.n as u32, (hp.extent as u32 + 1).div_ceil(256), 1));
+            // parallel over (head, offset): 8 heads x 32 offsets per workgroup, grid.z picks the head group
+            rec.dispatch(g, &p, &push, (k.n as u32, (hp.extent as u32 + 1).div_ceil(32), 3));
         }
         let sp = c.kvf.spec(v.kind);
         let p = g.pipe("kvq", &sp)?;
@@ -3016,11 +3336,22 @@ impl Engine {
         // decode without mmv7): router_dedup replaces the router.comp tail and builds the worklist; the NVFP4
         // gemm_down dispatch consumes it via mmv6_moe_dedup. router_fused (arms bit 0) owns the router when on.
         let dedup = moe_dedup_on() && !self.emu && !prefill && !grouped && k.arms & 1 == 0 && (2..=8).contains(&k.n);
+        // Single source of truth: the router_dedup push below and the mmv6_dedup_down /
+        // mmv6_dedup_gate_up specs must carry the SAME MAXR (all read dedup_maxr(), flat unless
+        // CHERRY_MOE_DEDUP_MAXR pins it), or an item split at one granularity is consumed at
+        // another (lost or idle pairs).
+        let maxr = if dedup { dedup_maxr() } else { DEDUP_MAXR };
         if dedup {
             // shader_audit.md finding 2: the host contract router_dedup.compile assumes (ne = 128 lane count,
-            // top_id[16], pairs <= 64 items/list, MAXR = 4 splits)
-            assert!(hp.n_exp == 128 && hp.top_k <= 16 && k.n * hp.top_k <= 64 && DEDUP_MAXR == 4, "router_dedup host contract");
+            // top_id[16], pairs <= 64 items/list, maxr in {4, 8} splits)
+            assert!(hp.n_exp == 128 && hp.top_k <= 16 && k.n * hp.top_k <= 64 && (maxr == 4 || maxr == 8), "router_dedup host contract");
         }
+        // §2 (spec 2026-11-30): router_dedup's Phase 3 emits the exact moe_pair_order permutation into
+        // ids[64..64+pairs] for free, so the ungrouped DIRECT dispatches (mmv_moe / mmv_moe_situ) run SORTED
+        // with zero extra dispatches and the tuned choice untouched (mmv6 3408: flags 4 = UNR=1 + WAVES 8).
+        // Default ON with dedup; `CHERRY_MOE_DEDUP_SORT=0` keeps the old grid.z order (and the L-025 pass
+        // below, if CHERRY_MOE_SORTED=1) for a clean full-model verify A/B.
+        let dedup_sorted = dedup && moe_dedup_sort();
         if k.arms & 1 != 0 {
             // L-027: one dispatch = the exact mmv F32 router GEMV + the router.comp tail. rdone is
             // zeroed inside the CB so no stale relay count can elect a wrong workgroup.
@@ -3053,8 +3384,12 @@ impl Engine {
         if dedup {
             // P5 §5.3: router.comp's exact tail (bit-identical ids / rw) plus the dedup worklist, built by the
             // closing workgroup of the relay. Grid.x is exactly n (audit finding 1: extra y/z workgroups race
-            // the table build). The item words feed mmv6_moe_dedup's INDIRECT args, so a full compute +
-            // indirect-command barrier must stand between the two dispatches.
+            // the table build). Phase 3 additionally mirrors the sorted pair stream into ids[64..] (§2).
+            // The mmv6_moe_dedup dispatches are DIRECT fixed grids now, so the indirect-args race that made
+            // the full barrier below mandatory is gone; in-CB dispatch ordering already covers the shader ->
+            // shader GU32 reads of the table (exactly how router -> mmv6 ids reads work every pass). The
+            // barrier is kept pending the full-model A/B (zero measured risk either way; drop it with the
+            // last indirect consumer's legacy once the win is banked).
             let tgu = lw.get("ffn_gate_up_exps.weight");
             let tdn = lw.get("ffn_down_exps.weight");
             // SITU = 1: a wave covers RPW/2 gate/up rows (M = ff); SITU = 0: RPW down rows (M = D)
@@ -3077,7 +3412,7 @@ impl Engine {
                 .p(b.dedup_rdone.addr)
                 .u(gx_gu)
                 .u(gx_dn)
-                .u(DEDUP_MAXR);
+                .u(maxr);
             assert_eq!(push.0.len(), 100, "router_dedup push layout");
             rec.tag = Some("router_dedup");
             rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
@@ -3101,7 +3436,9 @@ impl Engine {
         // L-025: stream experts in stable ascending order for ungrouped mmv6 MoE (decode and spec=2 verify).
         // ids[64..64+pairs] is free scratch; mmv6's SORTED constant makes it read the permutation instead of
         // grid.z. No pair is dropped or duplicated and all destinations stay the same -> bit-identical output.
-        if !prefill && !grouped && !self.emu && (k.n * hp.top_k) <= 64 && moe_sorted() {
+        // Skipped when the dedup router is on with CHERRY_MOE_DEDUP_SORT (the default): router_dedup's own
+        // Phase 3 wrote the identical permutation this visit (§2), so the standalone pass is redundant.
+        if !prefill && !grouped && !self.emu && (k.n * hp.top_k) <= 64 && moe_sorted() && !dedup_sorted {
             let pairs = (k.n * hp.top_k) as u32;
             let po = g.pipe("moe_pair_order", &[])?;
             let push = Push::new().p(b.ids.addr).u(pairs);
@@ -3112,51 +3449,91 @@ impl Engine {
         // L-030: only the ungrouped mmv6 MoE gate_up path fuses SiTU; prefill (gemm_moe), grouped decode
         // (mmv7_moe) and the down projection keep their current dispatches. Opt out with CHERRY_NO_SITU_FUSE=1.
         let mut situ_fused = false;
-        // P5 §5.3 A/B: the dedup gate_up arm (IQ3_XXS fused SiTU; measured 1.00x, opt-in) writes b.act
-        // directly, exactly like mmv_moe_situ - no b.gu round trip, no situ dispatch.
+        // prefill wave 8: set when situ_q8.comp produced the down GEMM's XQ = 1 blocks this visit
+        let mut dn_xq = false;
+        // P5 §5.3 A/B: the dedup gate_up arm (IQ3_XXS fused SiTU; PAIR_N epilogue + UNR=1 + WAVES 8 +
+        // direct grid: 1.02-1.03x vs sorted-direct 3408 at gate_up n=4, parity at n=8 - full-model A/B
+        // still decides, opt-in) writes b.act directly, exactly like mmv_moe_situ - no b.gu round trip,
+        // no situ dispatch.
         if dedup && moe_dedup_gu() && lw.get("ffn_gate_up_exps.weight").fmt == 9 {
             k.mmv6_dedup_gate_up(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, b.act.addr, hp.situ_beta, hp.situ_lb)?;
             situ_fused = true;
         }
         if !situ_fused && !prefill && !grouped && !self.emu && situ_fuse_on() {
-            situ_fused = k.mmv_moe_situ(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.act.addr, hp.situ_beta, hp.situ_lb)?;
+            situ_fused = k.mmv_moe_situ(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.act.addr, hp.situ_beta, hp.situ_lb, dedup_sorted)?;
         }
         if !situ_fused {
         if prefill {
             let gu = lw.get("ffn_gate_up_exps.weight");
-            // wave 7 A256: the gate_up row tiles are 64 rows tall (RM = 4 x TX = 16), not 128
-            let gu_tiles = if moe_gu_a256(gu) {
-                (2 * hp.ff).div_ceil(64)
-            } else {
-                D.div_ceil(gu_rm() as usize * moe_gu().1 as usize)
-            };
-            k.moe_route(rec, gu_tiles as u32)?;
-            k.gemm_moe(rec, gu, lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
+            let dn = lw.get("ffn_down_exps.weight");
+            // row tiles = M / the item-tile height gemm_moe dispatches with: 64 rows on the v5
+            // RM = 4 tiles (wave 7 A256, TN128), 128 / 256 elsewhere (moe_gu_rows / moe_dn_rows)
+            let gu_tiles = (2 * hp.ff).div_ceil(moe_gu_rows(gu));
+            let dn_tiles = D.div_ceil(moe_dn_rows(dn));
+            k.moe_route(rec, gu_tiles as u32, dn_tiles as u32)?;
+            k.gemm_moe(rec, gu, lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr, false)?;
         } else if g_gu || g_dn {
             k.moe_route_dec(rec, (2 * hp.ff).div_ceil(32) as u32, MOE7_ROWS)?;
             if g_gu {
                 k.mmv7_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr, false)?;
             } else {
-                k.mmv_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
+                k.mmv_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr, dedup_sorted)?;
             }
         } else {
-            k.mmv_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr)?;
+            k.mmv_moe(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr, dedup_sorted)?;
         }
-        let p = g.pipe("situ", &[])?;
-        let push = Push::new().p(b.gu.addr).p(b.act.addr).p(k.tick).u(hp.ff as u32).u(hp.top_k as u32).f(hp.situ_beta).f(hp.situ_lb);
-        rec.dispatch(g, &p, &push, (hp.ff.div_ceil(256) as u32, (k.n * hp.top_k) as u32, 1));
+        // Prefill wave 8: situ_q8.comp (fused SiTU + Q8_1, byte-identical to situ -> barrier -> the
+        // x_quant gemm_moe(down) would run) replaces the pair on ONE dispatch. Gate: prefill, toggle
+        // ON, and gemm_moe's own down-tile predicate (mmq_on(fmt) && tn in {64,128} && tx == 16 &&
+        // mmq_xq()): a mismatch only forfeits the fusion (plain situ below, down quantizes on the fly
+        // or reads f32 act - the assert in gemm_moe guards the reverse), never correctness. Geometry
+        // gate: one wave64 workgroup covers 64 blocks of 32 lanes -> ff % 32 == 0 && ff <= 2048.
+        // Every other situ consumer is untouched: decode mmv6 / grouped mmv7 still run the situ
+        // dispatch below, the fused dedup / mmv6_situ epilogues write b.act directly (situ_fused),
+        // and emu never sets `prefill`. b.act itself stays byte-identical on every non-fused path.
+        if prefill && situ_q8_on() && hp.ff % 32 == 0 && hp.ff <= 2048 && {
+            let dn = lw.get("ffn_down_exps.weight");
+            let (tn, tx, _tk) = moe_dn();
+            mmq_on(dn.fmt) && (tn == 64 || tn == 128) && tx == 16 && mmq_xq()
+        } {
+            ensure!(
+                k.n * hp.top_k * (hp.ff / 32) * 40 <= b.xq.bytes,
+                "situ_q8: {} rows x ff {ff} exceed the xq buffer",
+                k.n * hp.top_k,
+                ff = hp.ff
+            );
+            let p = g.pipe("situ_q8", &[])?;
+            let push = Push::new().p(b.gu.addr).p(b.xq.addr).p(k.tick).u(hp.ff as u32).u(hp.top_k as u32).f(hp.situ_beta).f(hp.situ_lb);
+            assert_eq!(push.0.len(), 40, "situ_q8 push layout");
+            rec.tag = Some("situ_q8");
+            rec.dispatch(g, &p, &push, (1, (k.n * hp.top_k) as u32, 1));
+            rec.tag = None;
+            dn_xq = true;
+        } else {
+            let p = g.pipe("situ", &[])?;
+            let push = Push::new().p(b.gu.addr).p(b.act.addr).p(k.tick).u(hp.ff as u32).u(hp.top_k as u32).f(hp.situ_beta).f(hp.situ_lb);
+            rec.dispatch(g, &p, &push, (hp.ff.div_ceil(256) as u32, (k.n * hp.top_k) as u32, 1));
+        }
         }
         if prefill {
-            k.gemm_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr)?;
+            // dn_xq: the XQ = 1 blocks already carry SiTU(act) - skip gemm_moe's internal x_quant
+            k.gemm_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr, dn_xq)?;
         } else if g_dn {
             k.mmv7_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr, true)?;
-        } else if dedup && lw.get("ffn_down_exps.weight").fmt == 11 {
-            // P5 §5.3: NVFP4 down projection over the router_dedup worklist (bit-identical to the mmv6
-            // dispatch below; 2.17-2.23x cold-cache at 32/64 pairs on gfx1030). Other formats keep mmv_moe:
-            // the dedup kernel measured 1.00x parity there (kernel-kb 2026-11-29).
+        } else if dedup && {
+            let fmt_dn = lw.get("ffn_down_exps.weight").fmt;
+            matches!(fmt_dn, 10 | 11) && (fmt_dn != 10 || moe_dedup_iq4nl())
+        } {
+            // P5 §5.3: NVFP4 + IQ4_NL down projection over the router_dedup worklist (bit-identical to
+            // the mmv6 dispatch below; 2.17-2.23x cold-cache at 32/64 pairs on gfx1030, UNR=1 + W8 +
+            // direct grid since 2026-11-30). IQ4_NL (fmt 10, coda layers; CHERRY_MOE_DEDUP_IQ4NL=0
+            // opts out): same 648 B/row decode class and grid as NVFP4, no escale tensor -> b.ones,
+            // unmeasured gain (kernel-kb only ever diffed fmt 10 for bit-exactness). Other formats
+            // keep mmv_moe (sorted-direct under §2; the dedup kernel measured parity there for the
+            // timed fmts, kernel-kb 2026-11-29): the sorted stream keeps their IC win too.
             k.mmv6_dedup_down(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, b.dn.addr)?;
         } else {
-            k.mmv_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr)?;
+            k.mmv_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr, dedup_sorted)?;
         }
         }
         // combine the routed outputs inside the post-FFN convolution, which adds into the residual.
@@ -3209,28 +3586,34 @@ impl Engine {
         let name = |j: usize| ["q", "k", "v", "ffn"][j];
         // L-005: the three grouped attention pre-norms share one ctrl mode-2 dispatch; when all three inputs are the
         // same buffer (the SWA loop slots) its rmsnorm is computed once and broadcast to the three cg buffers.
-        let batch3 = batch_norm() && grouped && cs.len() == 3;
-        // P1 wave-rich controls: ctrl_down_ks8 + ctrl_post_w4 replace both stages when the three control
-        // weights are F32 with the geometry the shaders hardcode (ctrl_down [64 x 2D], gain / forget
-        // [D x 64]); the partial buffer is cgate ([n][8][64] f32, Ctl::new floors it for n <= 16).
-        let ks8 = batch3
-            && ctrl_ks8_on()
+        let nc = cs.len();
+        let batch3 = batch_norm() && grouped && nc == 3;
+        // P1 wave-rich controls: ctrl_down_ks8 + ctrl_post_w4 replace both stages when every control has the
+        // geometry the shaders hardcode (ctrl_down [64 x 2D] F32, gain / forget [D x 64] F32); the partial
+        // buffer is cgate ([n][8][64] f32, Ctl::new floors it for n <= 16). Control sets arrive as the three
+        // attention controls (grouped) or the single FFN control; decode wave 8 opens ks8 to nc == 1, so the
+        // 24 single-control FFN visits per target pass run the wave-rich pair too. NOT bit-identical to the
+        // mmv path (K split over 8 slices, fixed slice sum order; measured relL2 ~1e-7, n=1 vs n=4 bitwise):
+        // gate values shift -> the committed stream re-baselines, spec-check must be re-recorded, not bit-diffed.
+        let ks8_shape = |j: usize| {
+            let t = lw.get(&format!("loop_{}_ctrl_down.weight", name(j)));
+            let gn = lw.get(&format!("loop_{}_ctrl_gain.weight", name(j)));
+            let fr = lw.get(&format!("loop_{}_ctrl_forget.weight", name(j)));
+            t.fmt == 0 && t.row_bytes == t.k() * 4 && t.rows() == 64 && t.k() == 2 * D
+                && gn.fmt == 0 && fr.fmt == 0 && gn.k() == 64 && fr.k() == 64
+                && gn.rows() == D && fr.rows() == D
+                && gn.row_bytes == 64 * 4 && fr.row_bytes == 64 * 4
+        };
+        let ks8 = ctrl_ks8_on()
+            && (nc == 1 || batch3)
             && (1..=16).contains(&k.n)
             && !k.pf()
             && !self.emu
             && !self.prof
             && std::env::var("CHERRY_NO_CTRL_POST").is_err()
-            && ["q", "k", "v"].iter().all(|j| {
-                let t = lw.get(&format!("loop_{j}_ctrl_down.weight"));
-                t.fmt == 0 && t.row_bytes == t.k() * 4 && t.rows() == 64
-            })
-            && ["q", "k", "v"].iter().all(|j| {
-                let gn = lw.get(&format!("loop_{j}_ctrl_gain.weight"));
-                let fr = lw.get(&format!("loop_{j}_ctrl_forget.weight"));
-                gn.fmt == 0 && fr.fmt == 0 && gn.k() == 64 && fr.k() == 64 && gn.rows() == D && fr.rows() == D && gn.row_bytes == 64 * 4 && fr.row_bytes == 64 * 4
-            });
+            && cs.iter().all(|c| ks8_shape(c.0));
         if ks8 {
-            for i in 0..3 {
+            for i in 0..nc {
                 ensure!(set(i).cgate.bytes >= k.n * 64 * 8 * 4, "ctrl_ks8: cgate holds the [n][8][64] f32 partials");
             }
         }
@@ -3273,36 +3656,40 @@ impl Engine {
             // per-slice partials into cgate; ctrl_post_w4: ctrl_post_packed's 164 B push verbatim, the
             // 8 slices summed in fixed ascending order in the LDS cgate stage (deterministic cgate).
             let nb = k.n.next_power_of_two() as u32;
-            let w = |j: usize| lw.get(&format!("loop_{}_ctrl_down.weight", name(j)));
+            // The shaders keep their 3-slot push layout; with a single control (the FFN gate) slots 1/2
+            // repeat slot 0 and are never dereferenced (grid.z = nc selects the item). set(i) already
+            // collapses to ctl[0] when !grouped, so all six scratch pointers land on one control set.
+            let slots: [usize; 3] = [0, if nc > 1 { 1 } else { 0 }, if nc > 2 { 2 } else { 0 }];
+            let w = |s: usize| lw.get(&format!("loop_{}_ctrl_down.weight", name(cs[slots[s]].0)));
             let pd = g.pipe("ctrl_down_ks8", &[nb])?;
             let push = Push::new()
                 .p(w(0).addr).p(w(1).addr).p(w(2).addr)
-                .p(set(0).cg.addr).p(set(1).cg.addr).p(set(2).cg.addr)
-                .p(set(0).cgate.addr).p(set(1).cgate.addr).p(set(2).cgate.addr)
+                .p(set(slots[0]).cg.addr).p(set(slots[1]).cg.addr).p(set(slots[2]).cg.addr)
+                .p(set(slots[0]).cgate.addr).p(set(slots[1]).cgate.addr).p(set(slots[2]).cgate.addr)
                 .p(k.tick).p(b.tabs.addr)
                 .u(w(0).row_bytes as u32).u(w(0).k() as u32).u(w(0).rows() as u32).u(k.n as u32)
                 .u(w(0).k() as u32).u(w(0).rows() as u32).u(0).u(0).f(1.0).u(1);
             assert_eq!(push.0.len(), 128, "ctrl_down_ks8 push layout");
             rec.group_begin_t("ctrl_down_ks8");
-            rec.dispatch(g, &pd, &push, (w(0).rows() as u32, 8, 3));
+            rec.dispatch(g, &pd, &push, (w(0).rows() as u32, 8, nc as u32));
             rec.group_end(g);
             let pp = g.pipe("ctrl_post_w4", &[])?;
-            let gw = |j: usize| lw.get(&format!("loop_{}_ctrl_gain.weight", name(j))).addr;
-            let fw = |j: usize| lw.get(&format!("loop_{}_ctrl_forget.weight", name(j))).addr;
+            let gw = |s: usize| lw.get(&format!("loop_{}_ctrl_gain.weight", name(cs[slots[s]].0))).addr;
+            let fw = |s: usize| lw.get(&format!("loop_{}_ctrl_forget.weight", name(cs[slots[s]].0))).addr;
             let push = Push::new()
                 .p(gw(0)).p(gw(1)).p(gw(2))
                 .p(fw(0)).p(fw(1)).p(fw(2))
-                .p(set(0).cgate.addr).p(set(1).cgate.addr).p(set(2).cgate.addr)
-                .p(cs[0].1).p(cs[1].1).p(cs[2].1)
-                .p(cs[0].2).p(cs[1].2).p(cs[2].2)
-                .p(cs[0].3.map_or(cs[0].1, |(o, _)| o))
-                .p(cs[1].3.map_or(cs[1].1, |(o, _)| o))
-                .p(cs[2].3.map_or(cs[2].1, |(o, _)| o))
+                .p(set(slots[0]).cgate.addr).p(set(slots[1]).cgate.addr).p(set(slots[2]).cgate.addr)
+                .p(cs[slots[0]].1).p(cs[slots[1]].1).p(cs[slots[2]].1)
+                .p(cs[slots[0]].2).p(cs[slots[1]].2).p(cs[slots[2]].2)
+                .p(cs[slots[0]].3.map_or(cs[slots[0]].1, |(o, _)| o))
+                .p(cs[slots[1]].3.map_or(cs[slots[1]].1, |(o, _)| o))
+                .p(cs[slots[2]].3.map_or(cs[slots[2]].1, |(o, _)| o))
                 .p(k.tick)
                 .u(D as u32).u(D as u32).u(D as u32);
             assert_eq!(push.0.len(), 164, "ctrl_post_w4 push layout");
             rec.group_begin_t("ctrl_post_w4");
-            rec.dispatch(g, &pp, &push, (D.div_ceil(16) as u32, k.n as u32, 3));
+            rec.dispatch(g, &pp, &push, (D.div_ceil(16) as u32, k.n as u32, nc as u32));
             rec.group_end(g);
             let norms: Vec<(u64, u64, u64)> = cs.iter().filter_map(|c| c.3.map(|(out, w)| (out, out, w))).collect();
             if !norms.is_empty() {
@@ -3420,9 +3807,38 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn conv(&self, k: &K, rec: &mut Rec, v: &Visit, x: u64, y: u64, w: u64, dyn_: u64, ch: usize, coff: usize, norm: f32, ci: ConvIn) -> Result<()> {
         if k.n <= CTL_GROUP_ROWS {
-            // small batches: outputs and the state commit in one stage
+            // small batches: outputs and the state commit in one stage (mode 2: the L-006 history and the
+            // single-pass commit stay on conv.comp - precombine only replaces the mode 0 + mode 1 pair)
             return self.conv_mode(k, rec, v, x, y, w, dyn_, ch, coff, norm, 2, ci);
         }
+        // Prefill wave 8: conv_precombine.comp folds the top-k expert rows into one scratch matrix once,
+        // so BOTH modes below read flags = 1 (mode 1's commit re-reads xin() for the last three rows -
+        // the same combined values). Bit-identical (conv.comp xin()'s ascending-e accumulation, byte-
+        // verified against the repo shaders incl. the conv state; -16.1 ms @ 4k chunk 1024, NEUTRAL at
+        // 2048 - hence the n <= 1024 gate; k.n <= 64 never reaches this branch, it runs mode 2 above).
+        // Scratch aliasing: xc = b.act. Every comb conv is recorded in the same visit strictly AFTER the
+        // MoE down dispatch that consumes act (b.act is written by situ / the fused epilogues and read
+        // only by gemm_down / mmv7 / mmv6 / gemm2 down, command order + per-dispatch barriers order it);
+        // b.act is a distinct scratch-arena slice - no overlap with dn (= gu), xq, xn, rw, x, y or the
+        // conv state - and the deferred mix_a_conv comb (PendingConv, n <= 8) never reaches this branch.
+        // Guards: top_k <= 8 (the shader's weight array), ch % 4 == 0 (vec4 lanes; D = 2304), and the
+        // scratch fit - any miss silently keeps the flags = 3 pair, correctness never depends on it.
+        let (x, ci) = match ci.comb {
+            Some((dn, rw, kk))
+                if conv_precombine_on() && !skip("conv") && k.n <= 1024 && kk <= 8 && ch % 4 == 0 && k.n * ch * 4 <= k.c.bufs.act.bytes =>
+            {
+                let g = &k.c.g;
+                let xc = k.c.bufs.act.addr;
+                let p = g.pipe("conv_precombine", &[])?;
+                let push = Push::new().p(dn).p(rw).p(xc).p(k.tick).u(ch as u32).u(kk);
+                assert_eq!(push.0.len(), 40, "conv_precombine push layout");
+                rec.tag = Some("conv_precombine");
+                rec.dispatch(g, &p, &push, (ch.div_ceil(256) as u32, k.n as u32, 1));
+                rec.tag = None;
+                (xc, ConvIn { acc: ci.acc, comb: None })
+            }
+            _ => (x, ci),
+        };
         self.conv_mode(k, rec, v, x, y, w, dyn_, ch, coff, norm, 0, ci)?;
         self.conv_mode(k, rec, v, x, y, w, dyn_, ch, coff, norm, 1, ci)
     }
@@ -3570,7 +3986,7 @@ impl Engine {
         let nb = if spec == 2 { n.min(NMAX) } else { n.next_power_of_two().min(NMAX) };
         let ob = if nout == 0 { 0 } else if spec == 2 { nout.min(NOUT) } else { nout.next_power_of_two().min(NOUT) };
         // L-022: attn_pf's grid.z (= the full-attention chunk count) is baked into every recorded
-        // command buffer now, for all KV formats. Encode BOTH the chunk count and the 49152 split-regime
+        // command buffer now, for all KV formats. Encode BOTH the chunk count and the 24576 split-regime
         // bit into pfz so mixed KVarN+block recipes (e.g. compact) never collide across ATTN_PF_SPLIT_FROM.
         let pf_split = maxkeys.0 as usize > ATTN_PF_SPLIT_FROM;
         let pf_chunks = if pf_split || self.card.kvf.kvarn() {
@@ -3703,6 +4119,20 @@ impl Engine {
         let visits = |lo: usize, hi: usize| c.visits.iter().filter(move |v| v.slot >= lo && v.slot < hi && v.slot < cut).copied().collect::<Vec<_>>();
         if spec != 0 {
             if let Some(d) = &c.draft {
+                // Prefill wave 8 (2026-11-30, audited): the empty-batch skip for this dispatch (7488 WG
+                // early-return when no rewind is pending) CANNOT be made static at record time. The
+                // guard lives in the shader (`GU32(spec)[3]`), the host flips `ctl[3]` per submit
+                // (`write_draft_ctl`), and the SAME cached CB replays across armed and unarmed rounds:
+                // the replay key carries (bucket, spec, ...) but no rewind bit, so recording the CB
+                // without the dispatch is only sound if the cache is keyed on the armed flag AND every
+                // submit path proves it (the handoff round submits draft + verify as ONE batch with
+                // `ctl[3]` = 1 still set - the draft applies the restore, the verify re-apply is an
+                // idempotent state := hist copy; the host path clears `ctl[3]` right after the draft,
+                // L-019a, whose poison-forever story is exactly why the guard must keep following the
+                // ctl value at replay time). A key split would record one extra CB variant per arm bit
+                // and save one all-early-out dispatch on unarmed verify / spec=1 replays - real but
+                // unmeasured here: adopting it needs `spec-check` + `bench-depth` A/B on the oracle
+                // (no GPU run in this promotion) - kept dynamic, correctness first.
                 d.rewind(c, rec, g)?;
             }
         }
@@ -3847,38 +4277,80 @@ impl Engine {
                     let fused_cap = std::env::var("CHERRY_NO_FUSED_SOFTCAP").is_err();
                     // the candidate path keeps the logits in VRAM (no PCIe write): topk.comp reads them there
                     let lg_dst = if cands { mbb.logits_dev.addr } else { mbb.logits.addr };
-                    let mut b0 = 0;
-                    let chunk = 16;
-                    while b0 < nout {
-                        let nb = (nout - b0).min(chunk).next_power_of_two() as u32;
-                        let ch = if !self.emu { kh.choice(head, false, nb)? } else { 0 };
-                        // batch-1 kernels (mmv4 / mmv6) only for one row; mmv7 is the batched one
-                        let ch = if ch >= 100 && !(4000..5000).contains(&ch) && nb > 1 { 0 } else { ch };
-                        let (p, hgrid) = kh.mmv_pipe(head, false, nb, ch, 1, false)?;
+                    // L-037 (dot4): the head takes the SAME Q8_1 activation path as the decode/verify
+                    // projections for nout in 1..=8 (output.weight is Q5_K -> mmv7_q5_q6_dot4 FMT = 4,
+                    // 464-480 GB/s cold; Q8_0 / Q6_K heads: mmv7_q8_dot4 / q5_q6 FMT = 5), so the W = 0
+                    // decode and W >= 1 verify logits stay bit-identical through the head (n = 1 is the
+                    // legal NB = 1 chunk, identical numerics to NB >= 2). Fused softcap rides the kernel
+                    // epilogue (acc = 2, alpha = cap). nout > 8 (wide accept loops) keep the FP32 path.
+                    let d4 = !self.emu && (1..=8).contains(&nout) && !kh.pf() && !pf_fam("dense")
+                        && (head.fmt == 2 && mmv7_q8_dot4() && head.k() % 32 == 0
+                            || matches!(head.fmt, 4 | 5) && mmv7_q56_dot4() && head.k() % 256 == 0);
+                    if d4 {
+                        kh.x_quant(rec, b.hg.addr, b.xq.addr, head.k(), D, nout as u32, 1, "x_quant")?;
+                        let nb4 = nout.next_power_of_two() as u32;
+                        let g4 = (head.k() / 32) as u32;
+                        let p4 = if head.fmt == 2 {
+                            g.pipe("mmv7_q8_dot4", &[nb4, g4, 4, 256, 64, 4, 1, 0])?
+                        } else {
+                            g.pipe("mmv7_q5_q6_dot4", &[nb4, g4, 4, 256, 64, 4, 1, 0, head.fmt])?
+                        };
                         let push = Push::new()
                             .p(head.addr)
-                            .p(b.hg.addr)
+                            .p(0u64) // x: unused - activations arrive as the Q8_1 blocks under tick
                             .p(lg_dst)
-                            .p(k.tick)
-                            .p(b.ids.addr)
-                            .p(b.ones.addr)
+                            .p(b.xq.addr) // tick: nout rows x G blocks of 40 bytes (x_quant layout)
+                            .p(0u64) // ids / scale: unused
+                            .p(0u64)
                             .u(head.row_bytes as u32)
                             .u(head.k() as u32)
                             .u(m_rows as u32)
                             .u(nout as u32)
-                            .u(D as u32)
-                            .u(self.hp.vocab as u32)
+                            .u(D as u32) // ldx: unused
+                            .u(self.hp.vocab as u32) // ldy: logits row stride
                             .u(1)
                             .u(0)
-                            .u(b0 as u32)
+                            .u(0) // b0: nout <= 8 -> single chunk
                             .u(if fused_cap { 2 } else { 0 })
                             .f(if fused_cap { self.hp.softcap } else { 1.0 })
-                            .u(0x8000_0000)
-                            .p(b.tabs.addr);
+                            .u(1);
                         rec.tag = Some("head");
-                        rec.dispatch(g, &p, &push, hgrid);
+                        rec.dispatch(g, &p4, &push, (m_rows.div_ceil(16) as u32, 1, 1));
                         rec.tag = None;
-                        b0 += chunk;
+                    } else {
+                        let mut b0 = 0;
+                        let chunk = 16;
+                        while b0 < nout {
+                            let nb = (nout - b0).min(chunk).next_power_of_two() as u32;
+                            let ch = if !self.emu { kh.choice(head, false, nb)? } else { 0 };
+                            // batch-1 kernels (mmv4 / mmv6) only for one row; mmv7 is the batched one
+                            let ch = if ch >= 100 && !(4000..5000).contains(&ch) && nb > 1 { 0 } else { ch };
+                            let (p, hgrid) = kh.mmv_pipe(head, false, nb, ch, 1, false)?;
+                            let push = Push::new()
+                                .p(head.addr)
+                                .p(b.hg.addr)
+                                .p(lg_dst)
+                                .p(k.tick)
+                                .p(b.ids.addr)
+                                .p(b.ones.addr)
+                                .u(head.row_bytes as u32)
+                                .u(head.k() as u32)
+                                .u(m_rows as u32)
+                                .u(nout as u32)
+                                .u(D as u32)
+                                .u(self.hp.vocab as u32)
+                                .u(1)
+                                .u(0)
+                                .u(b0 as u32)
+                                .u(if fused_cap { 2 } else { 0 })
+                                .f(if fused_cap { self.hp.softcap } else { 1.0 })
+                                .u(0x8000_0000)
+                                .p(b.tabs.addr);
+                            rec.tag = Some("head");
+                            rec.dispatch(g, &p, &push, hgrid);
+                            rec.tag = None;
+                            b0 += chunk;
+                        }
                     }
                     let _ = kh;
                     if !fused_cap {

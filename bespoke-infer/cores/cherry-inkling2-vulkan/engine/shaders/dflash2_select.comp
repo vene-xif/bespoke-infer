@@ -4,7 +4,10 @@
 // codebooks; only the ACTIVE predecessor row is dequantized per slot (e=0 anchor, else the previous slot's
 // chosen id). That row is folded into g_e (SH_PG), and 32 candidates x 8 lanes split the 256-dim dot in f32.
 // The softcap is applied AFTER the edge correction (30*tanh(S/30)); the walk is greedy or sampled over p.topk.
-// sel_ctl (BAR): [0] temperature bits, [1] greedy, [2..8] seven uniform draws, [9] anchor id.
+// sel_ctl (BAR): [0] temperature bits, [1] greedy, [2..8] seven uniform draws, [9] anchor id,
+// [10] adaptive-W threshold bits (0/negative/NaN = off). With a positive threshold the workgroup leader also
+// replays dspark::adaptive_w on the seven T=1 confidences and writes uint(W) to out_q[231], so the host needs no
+// second fence to pick the next draft width.
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
@@ -27,6 +30,7 @@ shared float SH_G[256];
 shared float SH_PG[256];
 shared float SH_PART[32][8];
 shared float SH_S[32];
+shared float SH_CONF[8];
 shared uint SH_IDX;
 shared uint SH_PREV_ID;
 
@@ -115,9 +119,27 @@ void main() {
             [[unroll]] for (uint c = 0u; c < 32u; ++c) {
                 if (c < p.topk) zc += exp(SH_S[c] - mx);
             }
-            F32(p.out_q + uint64_t(7u * 32u + e) * 4u).v[0] = exp(SH_S[idx] - mx) / zc;
+            float conf = exp(SH_S[idx] - mx) / zc;
+            F32(p.out_q + uint64_t(7u * 32u + e) * 4u).v[0] = conf;
+            SH_CONF[e] = conf;
             SH_PREV_ID = id;
         }
         barrier();
+    }
+    // Device-side adaptive width: the exact dspark::adaptive_w walk (product of the seven confidences, first break
+    // below threshold, clamped to draft_max as adaptive_w does). Opt-in: threshold <= 0, or NaN, writes nothing.
+    if (t == 0u) {
+        float th = uintBitsToFloat(GU32(p.sel_ctl).v[10u]);
+        if (th > 0.0) {
+            uint wmax = min(p.slots, 7u);
+            uint w = 1u;
+            float prod = 1.0;
+            for (uint e = 0u; e < wmax; ++e) {
+                prod *= SH_CONF[e];
+                if (prod >= th) w = e + 1u; else break;
+            }
+            w = w < wmax ? w : wmax; // adaptive_w's w.min(w_max), including its w_max = 0 -> 0
+            U32(p.out_q + 231u * 4u).v[0] = w;
+        }
     }
 }

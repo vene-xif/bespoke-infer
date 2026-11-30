@@ -4,14 +4,14 @@
 // threads). Keys are dequantized KB at a time (K and V, scales applied) into shared memory, once per tile instead of
 // once per row (KB keys per step), and every query runs an online softmax over the keys its row may see (lo..pos, sliding window
 // included). Rows of different sequences in one tile are handled in turn (one segment of same-sequence rows at a
-// time). Output: attn2's partial format; full-attention visits past 48k keys (and all KVarN visits, L-020a)
-// run SPLIT over the key range: the engine dispatches grid.z = nch workgroups, z owns the key window
+// time). Output: attn2's partial format; full-attention (window = 0) visits run SPLIT over the key range when
+// the pool K format is KVarN (all depths, L-020a) or when the range crosses ATTN_PF_SPLIT_FROM = 24k (L-022): the engine dispatches grid.z = nch workgroups, z owns the key window
 // [klo + z*ck, klo + (z+1)*ck) of the tick's (ck, nch) chunking and writes ONLY partial chunk z of its
 // rows (a real partial, or the empty m = -1e30 / l = 0 / acc = 0 partial when the window misses the row's
 // range). This bounds one kernel's key scan: an unsplit 131k scan exceeded the amdgpu compute TDR for
-// block-32 as well as KVarN. Below 48k and on sliding-window visits the old unsplit path stays
+// block-32 as well as KVarN. Below 24k and on sliding-window visits the old unsplit path stays
 // byte-identical: SWA rows have different `lo` values, so a segment-klo z-window would not line up
-// with attn_merge's per-row chunk slots.
+// with attn_merge's per-row chunk slots (engine's gz gate likewise requires which == 0).
 #include "kv.glsl"
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require   // L-020a5: packed-f16 K / V staging
 #extension GL_EXT_control_flow_attributes : enable   // [[unroll]] on the FA2 block-softmax key loops (keeps sc[KB] statically indexed)
@@ -93,9 +93,13 @@ void main() {
         uint pos_first = row_pos(p.tick, start), pos_last = row_pos(p.tick, send - 1u);
         uint klo = (p.window != 0u && pos_first + 1u > p.window) ? pos_first + 1u - p.window : 0u;
         uint khi = pos_last + 1u;
-        // L-022: KVarN keeps L-020a's split; block-32 full-attention visits switch past 48k keys,
-        // where an unsplit scan crosses the compute-ring timeout. SWA visits stay unsplit.
-        bool ksplit = kvn_fmt(KQ) || (p.window == 0u && khi > 49152u);
+        // L-022: the split gate is engine.rs's gz gate verbatim:
+        //   which == 0 && (sp[0] >= 12 || maxkeys.0 > ATTN_PF_SPLIT_FROM = 24576)
+        // i.e. window == 0 && (KVarN || khi > 24576) - past it an unsplit scan crosses the compute-ring
+        // timeout. KVarN SWA visits must NOT split either: engine's gz stays 1, so a split z = 0 window
+        // would drop the keys past tick.cks for tiles spanning more than ck keys. The 24576u here and
+        // ATTN_PF_SPLIT_FROM must never disagree (a 48k stale copy double-scanned full tiles at gz > 1).
+        bool ksplit = p.window == 0u && (kvn_fmt(KQ) || khi > 24576u);
         uint pos = live ? row_pos(p.tick, r) : 0u;
         uint lo = (p.window != 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
         vec4 qv[8];
@@ -268,17 +272,23 @@ void main() {
             uint64_t b0 = (uint64_t(r) * 8u + g) * nch;
             // split: each dispatch writes its own chunk slot z (m = -1e30 / l = 0 / acc = 0 when its
             // window covered no key of the row); unsplit: chunk 0 plus empty chunks 1..
-            F32 dst = F32(p.part + (b0 + (ksplit ? z : 0u)) * 392u * 4u);
+            // the 32-float acc block of this lane (8 + hj*128 + sl*32 .. +32, 16-B aligned) goes out as
+            // 8 vec4 stores, not 32 scalar dword stores: the scalar form was the kernel's largest store
+            // cost and the vec4 form is bit-identical (L-034 record). Slot stride 392*4 = 98*16 keeps
+            // every slot 16-B aligned (part is 256-B aligned), independent of n and nch.
+            uint64_t pbase = p.part + (b0 + (ksplit ? z : 0u)) * 392u * 4u;
+            F32 dst = F32(pbase);
+            V4 dst4 = V4(pbase);
             if (sl == 0u) { dst.v[hj] = m; dst.v[3u + hj] = l; }
-            for (uint e = 0u; e < 8u; ++e) {
-                uint o = 8u + hj * 128u + sl * 32u + 4u * e;
-                dst.v[o] = acc[e].x; dst.v[o + 1u] = acc[e].y; dst.v[o + 2u] = acc[e].z; dst.v[o + 3u] = acc[e].w;
-            }
+            uint o4 = (8u + hj * 128u + sl * 32u) / 4u;
+            for (uint e = 0u; e < 8u; ++e) dst4.v[o4 + e] = acc[e];
             uint chunks = ksplit || ck == 0u ? 0u : min((nk + ck - 1u) / ck, nch);
+            vec4 zero = vec4(0.0);
             for (uint c = 1u; c < chunks; ++c) {
-                F32 dc = F32(p.part + (b0 + c) * 392u * 4u);
-                if (sl == 0u) { dc.v[hj] = -1e30; dc.v[3u + hj] = 0.0; }
-                for (uint e = 0u; e < 32u; ++e) dc.v[8u + hj * 128u + sl * 32u + e] = 0.0;
+                uint64_t pc = p.part + (b0 + c) * 392u * 4u;
+                if (sl == 0u) { F32 dc = F32(pc); dc.v[hj] = -1e30; dc.v[3u + hj] = 0.0; }
+                V4 dc4 = V4(pc);
+                for (uint e = 0u; e < 8u; ++e) dc4.v[o4 + e] = zero;
             }
         }
         start = send;

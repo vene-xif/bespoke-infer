@@ -133,7 +133,6 @@ pub struct Draft {
     // DFlash-2 only
     mask_emb: Slice,   // [D] f32: normalized target embedding of token 200056
     conv_delta: Slice, // [8][576] f32
-    conv_out: Slice,   // [8][D] f32
     hsel: Slice,       // [8][256] f32
     cand_dev: Slice,   // [8][32] u32 device (unaliased top-32 candidate ids for selector + sampled_pairs)
     cand_rb: Slice,    // [8][32] u32 readback
@@ -482,10 +481,9 @@ impl Draft {
         let hcorr = f32(scratch, g, DBLOCK * D)?;
         let dids_dev = scratch.alloc(g, DBLOCK * TOPK * 4)?;
         let dids_val = scratch.alloc(g, DBLOCK * TOPK * 4)?;
-        let (mask_emb, conv_delta, conv_out, hsel, cand_dev, cand_rb, out_q, out_q_rb, out_idx, sel_ctl) = if dflash2 {
+        let (mask_emb, conv_delta, hsel, cand_dev, cand_rb, out_q, out_q_rb, out_idx, sel_ctl) = if dflash2 {
             let me = f32(bar, g, D)?;
             let cd = f32(scratch, g, DBLOCK * 576)?;
-            let co = f32(scratch, g, DBLOCK * D)?;
             let hs = f32(scratch, g, DBLOCK * DRANK)?;
             let cdev = scratch.alloc(g, DBLOCK * TOPK * 4)?;
             let crb = rb.alloc(g, DBLOCK * TOPK * 4)?;
@@ -494,9 +492,9 @@ impl Draft {
             let oi = scratch.alloc(g, 7 * 4)?;
             let sc = bar.alloc(g, SEL_WORDS * 4)?;
             sc.write(0, &[0u32; SEL_WORDS]);
-            (me, cd, co, hs, cdev, crb, oq, oqrb, oi, sc)
+            (me, cd, hs, cdev, crb, oq, oqrb, oi, sc)
         } else {
-            (dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy)
+            (dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy)
         };
         // own context KV: DFlash-2 has only 2112-cell rings; the other kinds share a linear plane sized from
         // the VRAM left above the 1024-page pool floor.
@@ -528,7 +526,7 @@ impl Draft {
             hp, warena, hostarena, w, taps, conv_hist, ctl, dtick, otick, dids, tap_slots, tapcat, fuse,
             cur, xn, xn2, q, k, v, opre, gu, gup, act, xn_ctx, kc, vc, kv, dctx, part,
             state, frnn, joint_in, joint_out, latent, corr, hcorr, dids_dev, dids_val,
-            mask_emb, conv_delta, conv_out, hsel, cand_dev, cand_rb, out_q, out_q_rb, out_idx, sel_ctl,
+            mask_emb, conv_delta, hsel, cand_dev, cand_rb, out_q, out_q_rb, out_idx, sel_ctl,
             sel: Cell::new(sel),
         })
     }
@@ -888,38 +886,52 @@ impl Draft {
         let pa = g.pipe("dspark_attn", &[crate::engine::dspark_f16s(), self.hp.qh as u32])?;
         let pb = g.pipe("dspark_merge", &[self.hp.qh as u32])?;
         let scale = 1.0f32 / 128.0f32.sqrt();
+        // Barrier groups (decode wave 8): members of each group are RAW/WAR/WAW-free (pairwise-disjoint
+        // writes, reads only of buffers no member writes, no copy reading a member's write, no indirect
+        // dispatch), so only the end-of-group barrier orders them; -22 barriers per round.
+        // AUX_NO_GROUP=df2_qkv,df2_nr,df2_gu,df2_copy re-enables per-command barriers for the A/B.
         for il in 0..self.hp.n_layer {
             k8.rmsnorm(rec, self.cur.addr, self.xn.addr, Some(self.blk(il, "attn_norm")), D)?;
             k8.mmv(rec, self.blk(il, "attn_conv.weight"), self.xn.addr, self.conv_delta.addr, false)?;
             conv(rec, self.xn.addr, self.xn2.addr, self.blk(il, "attn_conv_base.weight"), 0);
-            k8.mmv(rec, self.blk(il, "attn_q.weight"), self.xn2.addr, self.q.addr, false)?;
-            k8.mmv(rec, self.blk(il, "attn_k.weight"), self.xn2.addr, self.k.addr, false)?;
-            k8.mmv(rec, self.blk(il, "attn_v.weight"), self.xn2.addr, self.v.addr, false)?;
+            // df2_qkv: all three read xn2, write disjoint q/k/v
+            rec.group_begin_t("df2_qkv");
+            k8.mmv_l(rec, self.blk(il, "attn_q.weight"), self.xn2.addr, self.q.addr, false, "df2_q")?;
+            k8.mmv_l(rec, self.blk(il, "attn_k.weight"), self.xn2.addr, self.k.addr, false, "df2_k")?;
+            k8.mmv_l(rec, self.blk(il, "attn_v.weight"), self.xn2.addr, self.v.addr, false, "df2_v")?;
+            rec.group_end(g);
+            // df2_nr: in-place q and in-place k, disjoint buffers, ctl read-only; the indirect attention
+            // (group_end emits its barrier) and its args stay outside the group
+            rec.group_begin_t("df2_nr");
             let push = Push::new().p(self.q.addr).p(self.blk(il, "attn_q_norm.weight").addr).p(self.ctl.addr)
                 .u((128 * 8 * self.hp.qh) as u32).f(self.hp.eps).f(ROPE_EXP_1E4);
             rec.dispatch(g, &pn, &push, (DBLOCK as u32, (8 * self.hp.qh) as u32, 1));
             let push = Push::new().p(self.k.addr).p(self.blk(il, "attn_k_norm.weight").addr).p(self.ctl.addr)
                 .u(1024).f(self.hp.eps).f(ROPE_EXP_1E4);
             rec.dispatch(g, &pn, &push, (DBLOCK as u32, 8, 1));
+            rec.group_end(g);
             let push = Push::new().p(self.q.addr).p(self.kvk(il)).p(self.kvv(il)).p(self.k.addr).p(self.v.addr)
                 .p(self.part.addr).p(self.ctl.addr).u(1).u(1).u(self.hp.ring_cells as u32).f(scale).u(self.hp.window as u32);
             rec.dispatch_indirect(g, &pa, &push, &self.dtick.sub(48, 12));
             let push = Push::new().p(self.part.addr).p(self.q.addr).p(self.ctl.addr).u(1);
             rec.dispatch(g, &pb, &push, (DBLOCK as u32, (8 * self.hp.qh) as u32, 1));
-            k8.mmv(rec, self.blk(il, "attn_output.weight"), self.q.addr, self.opre.addr, false)?;
-            conv(rec, self.opre.addr, self.conv_out.addr, self.blk(il, "attn_conv_base.weight"), 1);
-            k8.ew(rec, 1, self.cur.addr, self.conv_out.addr, self.cur.addr, D, 1.0)?;
+            k8.mmv_l(rec, self.blk(il, "attn_output.weight"), self.q.addr, self.opre.addr, false, "df2_o")?;
+            // MODE 3: side-1 conv + residual add into cur in one dispatch (was conv mode 1 + ew mode 1);
+            // bit-identical: IEEE-754 addition is commutative over the same conv value and cur
+            conv(rec, self.opre.addr, self.cur.addr, self.blk(il, "attn_conv_base.weight"), 3);
             k8.rmsnorm(rec, self.cur.addr, self.xn.addr, Some(self.blk(il, "ffn_norm")), D)?;
             k8.mmv(rec, self.blk(il, "ffn_conv.weight"), self.xn.addr, self.conv_delta.addr, false)?;
             conv(rec, self.xn.addr, self.xn2.addr, self.blk(il, "ffn_conv_base.weight"), 0);
-            k8.mmv(rec, self.blk(il, "ffn_gate.weight"), self.xn2.addr, self.gu.addr, false)?;
-            k8.mmv(rec, self.blk(il, "ffn_up.weight"), self.xn2.addr, self.gup.addr, false)?;
+            // df2_gu: both read xn2, write disjoint gu/gup; dspark_act reads both - outside, after group_end
+            rec.group_begin_t("df2_gu");
+            k8.mmv_l(rec, self.blk(il, "ffn_gate.weight"), self.xn2.addr, self.gu.addr, false, "df2_gu")?;
+            k8.mmv_l(rec, self.blk(il, "ffn_up.weight"), self.xn2.addr, self.gup.addr, false, "df2_gu")?;
+            rec.group_end(g);
             let pag = g.pipe("dspark_act", &[])?;
             let push = Push::new().p(self.gu.addr).p(self.gup.addr).p(self.act.addr).u(DFF2 as u32);
             rec.dispatch(g, &pag, &push, ((DFF2 / 256) as u32, DBLOCK as u32, 1));
-            k8.mmv(rec, self.blk(il, "ffn_down.weight"), self.act.addr, self.xn.addr, false)?;
-            conv(rec, self.xn.addr, self.conv_out.addr, self.blk(il, "ffn_conv_base.weight"), 1);
-            k8.ew(rec, 1, self.cur.addr, self.conv_out.addr, self.cur.addr, D, 1.0)?;
+            k8.mmv_l(rec, self.blk(il, "ffn_down.weight"), self.act.addr, self.xn.addr, false, "df2_down")?;
+            conv(rec, self.xn.addr, self.cur.addr, self.blk(il, "ffn_conv_base.weight"), 3);
         }
         k8.rmsnorm(rec, self.cur.addr, self.hcorr.addr, Some(self.w("output_norm.weight")), D)?;
         // Raw logits: the target head has no fused softcap on this path (§3.6).
@@ -935,7 +947,7 @@ impl Draft {
         let push1 = Push::new().p(0).p(pv).p(pi).p(self.dids_val.addr).p(self.cand_dev.addr).p(self.dtick.addr)
             .u(0).u(crate::engine::TOPK_WGS);
         rec.dispatch(g, &p1, &push1, (1, DBLOCK as u32, 1));
-        k8.mmv(rec, self.w("selector.hidden.weight"), self.hcorr.addr, self.hsel.addr, false)?;
+        k8.mmv_l(rec, self.w("selector.hidden.weight"), self.hcorr.addr, self.hsel.addr, false, "df2_hsel")?;
         let ps = g.pipe("dflash2_select", &[])?;
         let push = Push::new().p(self.cand_dev.addr).p(self.dids_val.addr).p(self.hsel.addr)
             .p(self.w("selector.predecessor.weight").addr).p(self.w("selector.successor.weight").addr)
@@ -943,9 +955,13 @@ impl Draft {
             .u(self.hp.softcap as u32).u(self.hp.selector_rank as u32).u(dflash2_topk() as u32).u(7);
         assert_eq!(push.0.len(), 88, "dflash2_select push layout");
         rec.dispatch(g, &ps, &push, (1, 1, 1));
+        // df2_copy: disjoint (src, dst) pairs; the sources were written by the selector above, whose
+        // trailing barrier (pending) covers the group's first copy
+        rec.group_begin_t("df2_copy");
         rec.copy(g, &self.dids_dev, &self.dids, DBLOCK * TOPK * 4);
         rec.copy(g, &self.cand_dev, &self.cand_rb, DBLOCK * TOPK * 4);
         rec.copy(g, &self.out_q, &self.out_q_rb, (7 * 32 + 8) * 4);
+        rec.group_end(g);
         Ok(())
     }
 

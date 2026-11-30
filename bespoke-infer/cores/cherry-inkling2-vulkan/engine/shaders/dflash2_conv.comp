@@ -3,23 +3,26 @@
 //   out[r,c] = sum_t (base[MODE*2*C + t*C + c] + delta[r*4*G + (MODE*2+t)*G + c/gs]) * x[(r-t)*C+c]
 // Tap t reads BACKWARDS (row r-t) with block-local zero padding: row 0's t=1 term is zero.
 // The base weight is per channel, the delta slope per group; f32 throughout, t=0 then t=1 accumulation.
+// MODE 3 fuses the residual add: y=cur is read once, conv() is the side-1 convolution, and the result is
+// y = y + conv, bit-identical to MODE 1 writing conv_out followed by ew mode 1 (a + b) over the same rows.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
-    uint64_t x, delta, base, y; // x,y: f32 [8][C]; delta: f32 [8][2*2*G]; base: f32 [2][2][C]
+    uint64_t x, delta, base, y; // x,y: f32 [8][C]; delta: f32 [8][2*2*G]; base: f32 [2][2][C]; mode 3: y=cur in/out
     uint C;    // 2304
     uint G;    // 144
     uint gs;   // 16
-    uint MODE; // 0: side 0 (input), 1: side 1 (residual output)
+    uint MODE; // 0: side 0 (input), 1: side 1 (residual output), 3: side 1 + residual add into y
 } p;
 void main() {
     uint r = gl_WorkGroupID.y;
     uint c = gl_LocalInvocationID.x + 256u * gl_WorkGroupID.x;
     if (c >= p.C) return;
+    uint side = p.MODE == 3u ? 1u : p.MODE;
     // delta layout [8][576] = [8][2 sides][2 taps][144 groups] (direct output of mmv on [576, 2304])
     uint64_t xr = p.x + uint64_t(r) * uint64_t(p.C) * 4u;
-    uint64_t dr = p.delta + uint64_t(r * 4u * p.G + p.MODE * 2u * p.G) * 4u;
-    uint64_t br = p.base + uint64_t(p.MODE * 2u) * uint64_t(p.C) * 4u;
+    uint64_t dr = p.delta + uint64_t(r * 4u * p.G + side * 2u * p.G) * 4u;
+    uint64_t br = p.base + uint64_t(side * 2u) * uint64_t(p.C) * 4u;
     float acc = F32(br + uint64_t(c) * 4u).v[0] * F32(xr + uint64_t(c) * 4u).v[0];
     float d0 = F32(dr + (c / p.gs) * 4u).v[0];
     acc += d0 * F32(xr + uint64_t(c) * 4u).v[0];
@@ -28,5 +31,6 @@ void main() {
         float d1 = F32(dr + (uint64_t(p.G) + c / p.gs) * 4u).v[0];
         acc += (base1 + d1) * F32(p.x + uint64_t(r - 1u) * uint64_t(p.C) * 4u + uint64_t(c) * 4u).v[0];
     }
+    if (p.MODE == 3u) acc += F32(p.y + (uint64_t(r) * uint64_t(p.C) + c) * 4u).v[0];
     F32(p.y + (uint64_t(r) * uint64_t(p.C) + c) * 4u).v[0] = acc;
 }

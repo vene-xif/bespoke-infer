@@ -1,0 +1,137 @@
+#version 460
+// mmv7_q8_dot4.comp -- Q8_0 weights x Q8_1 activations batched mat-vec, gfx1030.
+//
+// Q8_0 weight block (34 B): f16 d at +0, 32 raw signed int8 at +2..+33 (8 packed u32).
+// Q8_1 X block (40 B, EXACT bytes from the repo engine's x_quant.comp): 32 signed int8
+// at +0..+31, f32 dx = max|x|/127 at +32, f32 sum(x) at +36.  No LUT, no nibble unpack,
+// no int->float conversion per weight: 8x dotPacked4x8EXT (v_dot4_i32_i8) cover all 32
+// weights of a block, then ONE fma(float(int_dot), d_w * d_x, acc) per token.
+//
+// Two activation paths (XLD specialization constant):
+//   XLD=1 (default): stage the current chunk's Q8_1 blocks in LDS (2 uvec4 of int8 +
+//     1 uvec4 holding dx/sum per block): 3 * NB * (SG/RPW) uvec4 = 2.5 KiB at NB=8,
+//     SG=64, RPW=8.  Two barriers/chunk, like repo mmv7, but ~3x less LDS traffic and
+//     no dequant work at all.
+//   XLD=0: read XQ straight from global (zero barriers, zero LDS), useful as a control.
+//
+// Spec constants: 0 NB, 1 G=K/32, 2 RPW (rows/wave), 3 WGS=SG*WAVES,
+//                 4 SG, 5 WAVES, 6 XLD, 7 DBG.
+// Push: standard mmv7/mmv8 128-B prefix; p.tick carries the Q8_1 X base address;
+// p.x is unused.  y[b0+b][row] = alpha * dot(W[row], XQ[b0+b]).
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#include "dq.glsl"
+layout(local_size_x_id = 3) in;
+layout(constant_id = 0) const uint NB = 4u;
+layout(constant_id = 1) const uint G = 72u;
+layout(constant_id = 2) const uint RPW = 8u;
+layout(constant_id = 3) const uint WGS = 256u;
+layout(constant_id = 4) const uint SG = 64u;
+layout(constant_id = 5) const uint WAVES = 4u;
+layout(constant_id = 6) const uint XLD = 1u;
+layout(constant_id = 7) const uint DBG = 0u;
+
+const uint LPRW = SG / RPW;                     // lanes per row = 32-weight blocks per chunk
+shared uvec4 XL[NB * LPRW * 3u];                // XLD=1: [b][blk][0..1]=i8 words, [2].x=dx bits
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, y, tick, ids, scale;
+    uint row_bytes, K, M, n, ldx, ldy, xdiv, expert_bytes, b0, acc;
+    float alpha;
+    uint nmul;
+    uint64_t tabs, list, items;
+} p;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t % SG, wave = t / SG;
+    if (p.b0 >= p.n) return;                    // uniform per workgroup
+
+    uint rr = lane / LPRW;                      // row within the wave
+    uint ib = lane % LPRW;                      // 32-weight block within the chunk
+    uint row = (gl_WorkGroupID.x * WAVES + wave) * RPW + rr;
+    bool live = row < p.M;
+    uint64_t wr = p.w + uint64_t(row) * p.row_bytes;
+    uint64_t xb = p.tick;
+    uint xstride = G * 40u;
+    uint nb = min(NB, p.n - p.b0);
+
+    float acc[NB];
+    [[unroll]] for (uint b = 0u; b < NB; ++b) acc[b] = 0.0;
+
+    for (uint c = 0u; c < (G + LPRW - 1u) / LPRW; ++c) {
+        if (XLD == 1u) {
+            // Stage NB * LPRW Q8_1 blocks (3 uvec4 each) with fully coalesced 16-B reads.
+            uint slots = NB * LPRW * 3u;
+            for (uint idx = t; idx < slots; idx += WGS) {
+                uint b = idx / (LPRW * 3u);
+                uint rem = idx % (LPRW * 3u);
+                uint blk = rem / 3u;
+                uint part = rem % 3u;
+                uint64_t src = xb + uint64_t(p.b0 + b) * xstride +
+                               uint64_t(c * LPRW + blk) * 40u + uint64_t(part * 4u) * 4u;
+                uvec4 v = uvec4(0u);
+                if (part < 2u) {
+                    v = uvec4(GU32(src).v[0], GU32(src + 4u).v[0],
+                              GU32(src + 8u).v[0], GU32(src + 12u).v[0]);
+                } else {
+                    v.x = floatBitsToUint(F32(src).v[0]);
+                    v.y = floatBitsToUint(F32(src + 4u).v[0]);
+                }
+                XL[idx] = v;
+            }
+            barrier();                          // XQ staging visible to every lane
+        }
+
+        uint g = c * LPRW + ib;
+        if (live && g < G) {                    // dead rows must not read past the weight buffer
+            uint64_t ba = wr + uint64_t(g) * 34u;
+            float dw = unpackHalf2x16(b16(ba)).x;
+            uint w0, w1, w2, w3, w4, w5, w6, w7;
+            w0 = U32(ba + 2u).v[0];  w1 = U32(ba + 6u).v[0];
+            w2 = U32(ba + 10u).v[0]; w3 = U32(ba + 14u).v[0];
+            w4 = U32(ba + 18u).v[0]; w5 = U32(ba + 22u).v[0];
+            w6 = U32(ba + 26u).v[0]; w7 = U32(ba + 30u).v[0];
+
+            [[unroll]] for (uint b = 0u; b < NB; ++b) {
+                uvec4 q0, q1;
+                float dx;
+                if (XLD == 1u) {
+                    uint s = (b * LPRW + ib) * 3u;
+                    q0 = XL[s]; q1 = XL[s + 1u];
+                    dx = uintBitsToFloat(XL[s + 2u].x);
+                } else {
+                    uint64_t xr = xb + uint64_t(p.b0 + b) * xstride + uint64_t(g) * 40u;
+                    q0 = uvec4(GU32(xr).v[0], GU32(xr + 4u).v[0], GU32(xr + 8u).v[0], GU32(xr + 12u).v[0]);
+                    q1 = uvec4(GU32(xr + 16u).v[0], GU32(xr + 20u).v[0], GU32(xr + 24u).v[0], GU32(xr + 28u).v[0]);
+                    dx = F32(xr + 32u).v[0];
+                }
+                int d = dotPacked4x8EXT(int(w0), int(q0.x)) +
+                        dotPacked4x8EXT(int(w1), int(q0.y)) +
+                        dotPacked4x8EXT(int(w2), int(q0.z)) +
+                        dotPacked4x8EXT(int(w3), int(q0.w)) +
+                        dotPacked4x8EXT(int(w4), int(q1.x)) +
+                        dotPacked4x8EXT(int(w5), int(q1.y)) +
+                        dotPacked4x8EXT(int(w6), int(q1.z)) +
+                        dotPacked4x8EXT(int(w7), int(q1.w));
+                acc[b] = fma(float(d), dw * dx, acc[b]);
+            }
+        }
+        if (XLD == 1u) barrier();                // no lane may overwrite before all readers are done
+    }
+
+    [[unroll]] for (uint b = 0u; b < NB; ++b) {
+        float a = acc[b];
+        if (DBG == 1u) a = float(row * 100u + ib);
+        // Reduce ONLY the LPRW lanes that own this row. subgroupAdd() would sum all
+        // RPW rows in the wave into every output (mmv7 uses the same xor-mask pattern).
+        for (uint mask = LPRW >> 1u; mask > 0u; mask >>= 1u) a += subgroupShuffleXor(a, mask);
+        float o = a;
+        if (ib == 0u && live && b < nb) {
+            uint64_t ya = p.y + (uint64_t(p.b0 + b) * p.ldy + row) * 4u;
+            float r = p.acc == 2u ? p.alpha * tanh_s(o / p.alpha) : p.alpha * o;
+            if (p.acc == 1u) r += F32(ya).v[0];
+            F32(ya).v[0] = r;
+        }
+    }
+}

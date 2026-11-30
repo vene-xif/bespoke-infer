@@ -2595,6 +2595,52 @@ Verdict: bit-exact wiring behind a default-on toggle on the verified NVFP4-down 
 (`bench-depth` n=4/8 A/B) and `spec-check` are the coordinator's oracle, verdict PENDING. No
 deploy.
 
+## L-034 · Prefill wave 8: situ_q8.comp (fused SiTU + Q8_1) + conv_precombine.comp (compile gates only)
+
+2026-11-30 (UTC). `engine/shaders/situ_q8.comp` + `engine/shaders/conv_precombine.comp` (new) +
+`engine/src/engine.rs`; no live service, no GPU run. Both shaders are promoted byte-verified
+prototypes from `/tmp/prefill_conv_situ.c` (full active-buffer byte compare against the unmodified
+repo shaders, incl. the conv state): situ_q8 -30.36 ms @ 4k chunk 2048 / -5.85 ms @ 4k chunk 1024;
+conv_precombine -16.12 ms @ 4k chunk 1024, neutral at 2048.
+
+- `situ_q8.comp` = `situ` + the `x_quant` gemm_moe(down) would run, in ONE wave64 workgroup per
+  (row, expert) pair (grid `(1, n*top_k, 1)`): SiTU in registers, then x_quant.comp's exact 4-lane
+  max/sum xor-1/xor-2 reductions, round/clamp and 40-byte Q8_1 block layout into `b.xq`. Wired in
+  `visit` replacing the `situ` dispatch iff prefill && the down tile will take XQ = 1 (gemm_moe's
+  own predicate: `mmq_on(fmt) && tn in {64,128} && tx == 16 && mmq_xq()`) && `ff % 32 == 0 &&
+  ff <= 2048` && the xq-buffer fit; `gemm_moe` gains an `xq_pre` flag (assert `xq_pre -> xq`) that
+  skips its internal `x_quant`. Every other situ consumer is untouched: decode mmv6 / grouped mmv7
+  keep the `situ` dispatch, the fused dedup / mmv6_situ epilogues keep writing `b.act`, and emu
+  never sets `prefill`. Toggle: default ON, `CHERRY_SITU_Q8=0` A/B.
+- `conv_precombine.comp` pre-sums the top-k `b.dn` rows into one scratch matrix with conv.comp
+  xin()'s ascending-e accumulation, so the post-FFN conv's mode 0 + mode 1 pair runs flags = 1
+  (mode 1's commit re-reads the same combined rows). Gate in `Engine::conv`: MoE combine conv,
+  64 < n <= 1024 (n <= 64 runs conv mode 2, untouched; > 1024 measured neutral), top_k <= 8,
+  ch % 4 == 0, scratch fits - any miss keeps the flags = 3 pair. Toggle: default ON,
+  `CHERRY_CONV_PRECOMBINE=0` A/B. Scratch = `b.act` (aliasing audit: every comb conv is recorded
+  in the same visit strictly after the down dispatch that consumes act, command order + recorder
+  barriers; `b.act` is a distinct arena slice from `dn` (= `gu`), `xq`, `xn`, `rw`, `x`, `y`, the
+  conv state; vision's L-015 carve-out of act/gu runs strictly BETWEEN passes, host-side wait,
+  never in a recorded CB; the deferred mix_a_conv comb (n <= 8) never reaches this branch).
+- The third wave-8 candidate (skip the empty `conv_rewind` on no-rewind verify CBs) is NOT taken:
+  the guard is runtime-dynamic (`GU32(spec)[3]`, host flips `ctl[3]` per submit) and the replay
+  cache key carries no rewind bit, so no CB variant is statically rewind-free; recording without
+  the dispatch would need a cache-key split plus per-submit proof on both the handoff (draft +
+  verify in one submission with the flag still armed) and host paths, against the L-019a
+  stale-flag poison story. Comment at the dispatch site in `record_into`; adoption needs
+  `spec-check` + `bench-depth` A/B.
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3 -Ishaders` + `spirv-val --target-env vulkan1.3` (situ_q8, conv_precombine) | both compile, both valid |
+| `cargo build --release` (workspace: engine lib + bin; after `touch engine.rs`) | clean, 0 warnings (23.9 s), `build.rs` registered both SPIR-V blobs in the generated `spirv.rs` |
+
+Verdict: bit-exact-by-construction wiring (byte-verified prototypes) behind default-on toggles;
+full-model verify + `bench-depth` 4k chunk 1024/2048 A/B and `spec-check` are the coordinator's
+oracle, verdict PENDING. No deploy, no GPU run performed here.
+
 ## L-035 · kvq.comp f16/bf16 batch stores vectorized to uvec4 (promoted)
 
 2026-11-30 (UTC). `engine/shaders/kvq.comp`: the fmt 0/7 (bf16 / f16) store loop writes the 32 packed
@@ -2621,3 +2667,137 @@ No GPU run, no deploy (zero-GPU task). Adversarial audit of the L-033/L-034 addi
 wiring) found no bounds, aliasing, barrier or spec-constant defect; only the router_dedup Phase 1
 comment ("both wave64s compute the same winners") was wrong about wave 1 (it sees experts 64..127
 only; its winners are never published) - comment fixed, SPIR-V-relevant code unchanged.
+
+## L-036 · mix_b exact 9 x 256 output tiling - 4x overlap killed (zero-GPU, pending A/B)
+
+2026-11-30 (UTC). mix_b Opt 1 from the verify-tiling audit. `engine/shaders/mix_b.comp`:
+`uint i = sl * 64u + t * 4u` -> `sl * 256u + t * 4u` (a 64-lane wave64 with vec4 lanes covers 256
+channels; stepping by 64 made tiles `c/64-3 .. c/64` redundantly read + write every channel of
+[256, D) four times and recompute the softmax/Gram coefficients in all 36 tiles per row), and the
+`(sl & 3u) == 0u` commit gate is dropped - with the exact partition every `r == 0` tile commits its
+own 256 channels, so the 9 tiles still cover [0, D) exactly once (per-lane `commit()` calls and the
+loads-before-stores ordering per thread are unchanged). Host: `engine/src/engine.rs` `K::mixes` drops
+`grid_b` (phase 2 dispatched 36 tiles) and runs phase 2 on the same exact grid `(n, D/256)` as phase 1;
+`const _: () = assert!(D % 256 == 0)` beside `pub const D` (D = 2304 = 9*256 - a tail tile would make
+the commit spill past D). `engine/src/selftest.rs`: the `mix_a_conv` and `mix32` differentials now
+dispatch wave64 phase 2 at `(n, D/256)` too. `mix_b_32` untouched (already an exact 32-channel
+partition). Bit-exact by construction (coefficients are sl-independent per row; the removed writers
+wrote identical values), NOT yet GPU-verified: gates = selftest `mix_a_conv` + `mix32` bit-diff, then
+AUX_PROF verify profile (kernel-kb `records/2026-11-30_mix-b-exact-output-tiling_attempt01.md`;
+projection 1.43 -> ~0.75 ms mix_b/verify at n = 4/8).
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3 mix_b.comp` + `spirv-val` | green; OUT_DIR `.spv` byte-identical to the standalone output |
+| `cargo build --release -p cherry-inkling2-vulkan` | clean, 0 warnings, workspace binary relinked |
+
+No GPU run, no deploy, live service untouched (zero-GPU task).
+## L-037 · mmv7_q8_dot4: Q8_0 x Q8_1 v_dot4 verify GEMVs behind CHERRY_MMV7_Q8_DOT4 (zero-GPU, pending A/B)
+
+2026-11-30 (UTC). Prototype `task-6382` (`/tmp/mmv7_q8_dot4.comp`, `/tmp/mmv7_q8_dot4_test.c`,
+`/tmp/mmv7_q8_dot4_compile.sh`): Q8_0 weights x the engine's `Q8_1` activations on 8x
+`dotPacked4x8EXT` (`v_dot4_i32_i8`) per 32-weight block + ONE `fma(float(int_dot), d_w * d_x, acc)`
+per token - no LUT, no nibble unpack, no dequant work. The chunk's activation blocks are staged in
+LDS (SG = 64, RPW = 4, XLD = 1: 3 KiB at NB = 4, 6 KiB at NB = 8, two barriers per chunk).
+Cold-DRAM 1 GiB rotating pools, RX 6900 XT: 441-442 GB/s (87 % of 507) at NB = 4 and 399-414 GB/s
+(79-82 %) at NB = 8; -0.95 ms/verify @ n = 4, -2.40 ms @ n = 8; 0 spills; cpuQ8 parity relL2 8.1e-8
+PASS; row0 bit-identical n = 1..8 (the NB = 8 pipeline serves any n <= 8).
+
+Files: `engine/shaders/mmv7_q8_dot4.comp` (new, verbatim prototype; standard mmv7 128-B push prefix,
+`p.tick` carries the Q8_1 X base, `p.x` unused; spec constants [NB, G = K/32, RPW, WGS, SG, WAVES,
+XLD, DBG] = [nb, K/32, 4, 256, 64, 4, 1, 0] via `Gpu::pipe` (wave64, as tested); grid
+`ceil(rows / (RPW * WAVES)) = ceil(rows / 16)` workgroups of 256). `engine/src/engine.rs`:
+`mmv7_q8_dot4()` toggle (**opt-in**: CHERRY_MMV7_Q8_DOT4 = 1; unset/0 keeps every tuned
+mmv / mmv3 / mmv4 / mmv6 / mmv7 choice untouched); `mmv_l` -> `mmv_l_q4(.., xq_pre)` with gate
+`!acc && !emu && !pf() && !pf_fam("dense") && fmt == 2 && rows >= 512 && K % 32 == 0 && n in 2..=8`
+(q 3072, o 2304, k / v / kdyn / vdyn >= 512 rows - the 164 visits; n <= 8 keeps mmv_l's chunk loop
+at ONE dispatch, b0 = 0, so the quantization runs exactly once per visit; NB = next_pow2(n));
+`K::q4_pf` hoists x_quant to ONCE per DISTINCT norm input before the L1071 group opens
+(q/rel/gate/sink share nrm[0], k/kdyn nrm[1], v/vdyn nrm[2]; !full layers share one norm -> one
+region; disjoint regions of n x D/32 x 40 B, fall back to no-hoist if they do not fit b.xq); the
+L1071 `proj` closure forwards the region to `mmv_l_q4` (bonus: 3 dot4 quantizations -> 1 shared
+when the norms are shared). Inside a group without a hoisted region the GEMV stays on the tuned
+path (an in-group x_quant pair of barriers would serialize the fan-out). `o` (outside any group,
+K = 3072 =! D so it never uses a hoisted region) quantizes attn_out -> b.xq itself: x_quant
+barriers on BOTH sides, then ONE dot4 dispatch.
+
+Scratch/barrier safety: every b.xq write is an x_quant dispatch barrier-bracketed on both sides
+(RAW to the reader, WAR against earlier situ_q8 / gemm_moe readers); q4_pf hoists run BEFORE
+group_begin, so the L1071 fan-out keeps zero in-group barriers and its dot4 readers only read their
+region - no in-group xq writer (the mmq/gemm paths are prefill-only and mutually exclusive with
+q4_pf through the pf() gates); the pending barrier from the hoisted quant is emitted by the first
+in-group dispatch, group_end closes the fan-out. dot4 outputs (q / kpre / vpre / opre) are plain
+arena slices, disjoint from b.xq. Staging reads of xq rows b >= n (NB > n) stay inside the b.xq
+buffer (>= NMAX x 96 x 40 B >= 8 x 96 x 40) and are dropped by the kernel's `b < nb` store guard -
+garbage dx bits never reach an output. AUX_EMU and prefill never reach the dot4 gate.
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3 mmv7_q8_dot4.comp` + `spirv-val --target-env vulkan1.3` | green; OUT_DIR `.spv` byte-identical to the standalone output; static gate: 8 OpSDot, 2 OpControlBarrier (XLD = 1) |
+| `cargo build --release -p cherry-inkling2-vulkan` | clean, 0 warnings, shader auto-compiled by build.rs |
+
+No GPU run, no deploy, live service untouched (zero-GPU task). GPU gates before promotion: A/B
+CHERRY_MMV7_Q8_DOT4 = 0 vs 1 on `spec-check --widths 0,1,3,7` + KL, then the AUX_PROF verify wall
+(kernel-kb `records/2026-11-30_mmv7-q8-dot4_attempt01.md`).
+
+**Promoted 2026-11-30 (L-038 below):** `CHERRY_MMV7_Q8_DOT4=1` passed `spec-check --widths 0,1,3,7`
+(0 mismatches) and the `short.tokens` KL gate (mean KL 0.000001, top-1 100.00 %). `mmv7_q8_dot4()`
+is now DEFAULT ON; `CHERRY_MMV7_Q8_DOT4=0` opts out for the A/B.
+
+## L-038 · mmv7_q5_q6_dot4: Q5_K / Q6_K x Q8_1 verify + head GEMVs, q8 dot4 promoted default ON (zero-GPU)
+
+2026-11-30 (UTC). Prototype `task-6414` (`/tmp/mmv7_q5_q6_dot4.comp`, `/tmp/mmv7_q5_q6_dot4_test.c`):
+the L-037 dot4 design extended to the K-quant dense weights. One lane per 32-value group extracts
+packed i8 weight bytes straight from the GGUF block - Q5_K (176 B / 256 w): low nibble at
+blk+48+32*j | (bit-plane blk+16 bit c) << 4 -> 0..31, per-group sc/mn from the scale_min_k4 bytes,
+`y += fma(dot, d*sc*dx) - (dmin*mn)*sum(x)` (the x_quant sum field); Q6_K (210 B / 256 w): low
+nibble | (2-bit plane) << 4 then -32 per packed byte without borrow, two 16-value halves with
+signed i8 sub-scales at blk+192.. times f16(blk+208) (gemm_mmq XQ = 1 HALF_SCALE numerics) - then
+the same LDS-staged Q8_1 blocks (SG = 64, RPW = 4, WAVES = 4, XLD = 1) and 8 / 4+4
+dotPacked4x8EXT per group. Spec constants [NB, G = K/32, RPW, WGS, SG, WAVES, XLD, DBG, FMT];
+push = standard mmv7 128-B prefix, `p.tick` = Q8_1 base, `p.x` unused, acc = 2 fused softcap
+epilogue for the head; grid ceil(rows / 16); NB = next_pow2(n) covers any n in 1..=8
+(stores clamped to b < min(NB, n - b0), NB = 1 legal).
+
+Cold-DRAM pools, RX 6900 XT (kernel-kb `records/2026-11-30_mmv7-q5-q6-dot4_attempt01.md`): Q5_K
+head (`output.weight`, 201024 x 2304, 1.21 GiB distinct pool) 464.3 GB/s = 91.6 % of the 507 GB/s
+baseline at NB = 8 (1105 -> 687 us, -0.418 ms/verify) and 480.5 = 94.8 % at NB = 4 (760 -> 664 us,
+-0.097); Q6_K `q` (3072 x 2304, 12 visits/verify) 37.0 -> 19.6 us at NB = 8 (-0.209 ms/verify),
+24.1 -> 16.3 at NB = 4 (-0.093), ZERO extra x_quant when q shares the q4_pf region. CPU Q8_1 oracle
+relL2 < 1e-6 both formats, row0 bit-identical n = 1..8, 0 NaNs.
+
+### Wiring (`mmv7_q5_q6_dot4()` toggle, default ON when `mmv7_q8_dot4()` is on)
+
+`mmv7_q5_q6_dot4.comp` added to `engine/shaders/` (build.rs auto-compile; glslc -O
+--target-env=vulkan1.3 + spirv-val green). `mmv7_q8_dot4()` flipped to default ON
+(`CHERRY_MMV7_Q8_DOT4 = 0` opts out) after the passed spec-check + KL gates. New
+`mmv7_q56_dot4()` = `CHERRY_MMV7_Q56_DOT4` override, default follows `mmv7_q8_dot4()`
+(0 = clean A/B vs L-037-only, 1 = q56-only with q8 off). `K::mmv_l_q4`: the q4 gate now
+dispatches fmt 4 / 5 (dense Q5_K / Q6_K, rows >= 512, K % 256, n in 1..=8, non-emu, non-pf)
+through `mmv7_q5_q6_dot4` with the identical x_quant plumbing - `q` / `k` / `v` / `kdyn` / `vdyn`
+share the D-wide `q4_pf` hoist (gate `xq_pre == 0 || t.k() = D`), `o` (K = 3072) quantizes
+`attn_out` into b.xq itself with x_quant's double barrier. `K::q4_pf` hoists whenever either dot4
+family is on (one x_quant per distinct norm input serves all formats - identical Q8_1 layout).
+Head call site (`output.weight`, Q5_K): own mmv loop, NOT `mmv_l_q4` - added a dot4 branch for
+nout in 1..=8 (x_quant of the nout hg rows into b.xq, then ONE dispatch, acc = 2 / alpha = softcap
+fused softcap epilogue, ldy = vocab) so n = 1 decode (mmv6 was 494 GB/s there - dot4 Q5_K is
+464-480 cold, and the point is bit-identity, not n = 1 bandwidth) and verify n >= 2 take the SAME
+Q8_1 path: W = 0 and W = 1,3,7 stay bit-identical through the head (the L-037 n = 1 lesson).
+nout > 8 keeps the FP32 chunked path. Staging overhang (G = 72 with LPRW = 16 reads up to block 79
+of NB <= 8 rows) stays far inside the >= NMAX x 96 x 40 B xq scratch and is dropped by the store
+guard; every b.xq write remains an x_quant barrier-bracketed dispatch.
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3 mmv7_q5_q6_dot4.comp` + `spirv-val` | green (source byte-identical to the validated /tmp prototype bar one duplicated `#extension` line) |
+| `cargo build --release -p cherry-inkling2-vulkan` | clean, 0 warnings, OUT_DIR `mmv7_q5_q6_dot4.spv` + spirv.rs entry, binary relinked |
+
+No GPU run, no deploy, live service untouched (zero-GPU task). GPU gates before promoting the
+Q5_K / Q6_K wiring itself: A/B `CHERRY_MMV7_Q56_DOT4 = 0` vs default on `spec-check --widths
+0,1,3,7` + KL, then the AUX_PROF verify wall.
