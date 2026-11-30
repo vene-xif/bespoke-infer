@@ -710,6 +710,10 @@ fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice)
 }
 
 pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Option<&std::path::Path>, filter: &str) -> Result<()> {
+    if filter == "ckpt" {
+        // engine-level checkpoint parity (hybrid-cache overhaul): own engine boot, no kernel cases
+        return crate::park::check_ckpt(model_path, device);
+    }
     let inst = Instance::new()?;
     let g = Gpu::open(&inst, device, 0)?;
     eprintln!("selftest on {}", g.name);

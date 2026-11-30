@@ -1,17 +1,24 @@
 //! Host-side KV bookkeeping (SPEC D4-D6): the elastic page pool (one page id = one pool page), sequence states
-//! with their page lists, resident slots (ring set + conv state on the GPU), checkpoints (ring + conv copies in host
-//! memory) and parked sequences (pages + state in host memory).
+//! with their page lists, resident slots (ring set + conv state on the GPU), checkpoints and parked sequences
+//! (pages + state in host memory).
 //!
 //! L-011 (Stage 10/11) residency levels, cheapest first:
 //! - **resident**: a resident slot `res` holds rings + conv in VRAM, pages live in the pool.
-//! - **detached** (`res = None`, `dstate: Some`): the slot was handed to another sequence; the rings + conv were
-//!   saved to a host state slot (`dstate`, possibly a checkpoint at the sequence's length: zero copy) and the full
-//!   attention pages *stay in the VRAM pool*. Reattach costs one `copy_state` (~6 ms), no page traffic.
+//! - **detached** (`res = None`, `dstate: Some`): the slot was handed to another sequence; the trimmed state
+//!   (`dstate`, possibly a checkpoint at the sequence's length: zero copy) was saved to pageable host RAM and
+//!   the full attention pages *stay in the VRAM pool*. Reattach costs one `restore_state_snap`, no page traffic.
 //! - **parked**: pages live in host page slots (or stay in the pool, pinned, while `refs > 1`: a shared prefix is
-//!   never copied or duplicated, L-011 C4) and the state is in a host slot. Unpark restores pages with one batched
-//!   submission and re-attaches pinned shared pages with zero PCIe traffic.
+//!   never copied or duplicated, L-011 C4) and the state is a pageable `StateSnap`. Unpark restores pages with one
+//!   batched submission and re-attaches pinned shared pages with zero PCIe traffic.
+//!
+//! Hybrid-cache overhaul: sequence state (checkpoints, `dstate`, parked state, QSA streams) lives in
+//! **pageable host RAM** bounded by a **byte budget** (`state_cap`, `CHERRY_STATE_RAM_MIB`), never by fixed
+//! pinned slots - a checkpoint is never hard-refused, the budget evicts by a FlashStates-style cost-benefit
+//! cascade (`evict_victim`). Two checkpoint kinds: `Full` (window-trimmed rings + conv + live tail + QSA
+//! stream: restorable anywhere) and `Short` (conv + sealed + QSA hidden tail: a ~4 MiB same-slot rewind of at
+//! most `Engine::ring_slack()` positions, e.g. a mid-turn interrupt).
 
-use crate::engine::{Engine, QsaSnap, MAXPAGES, PAGE};
+use crate::engine::{Engine, QsaSnap, ShortSnap, StateSnap, MAXPAGES, PAGE};
 use crate::engine::DraftSnap;
 use crate::gpu::Slice;
 use anyhow::{bail, ensure, Result};
@@ -30,6 +37,48 @@ fn dsnap_ckpt_max() -> u32 {
             .unwrap_or(8192)
     });
     *MAX
+}
+
+/// One sequence's checkpoint inventory for the eviction policy (plain data, unit-testable without a GPU).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictSeq {
+    pub busy: bool,
+    /// idle age in microseconds (bigger = LRU)
+    pub lru: u64,
+    /// checkpoints as `(pos, bytes)`, ascending by pos
+    pub ck: Vec<(usize, usize)>,
+}
+
+/// Pick the checkpoint the byte budget evicts next, FlashStates-style cost-benefit (the hybrid-cache
+/// overhaul's anti-starvation cascade):
+/// 1. the oldest **intermediate** checkpoint of the least recently used idle sequence with >= 2 checkpoints
+///    (every sequence keeps its latest - detach / park always find their state),
+/// 2. else the oldest checkpoint of the idle sequence with the **smallest** checkpoint position (a 20-token
+///    helper loses its checkpoint before a 100k-token main session: a deep checkpoint is worth far more RAM),
+/// 3. else the asker's own oldest checkpoint (only with >= 2, so its latest survives),
+/// 4. else nothing evictable: the budget is exceeded rather than a checkpoint refused or a slot starved.
+/// Returns `(seq, ckpt index)` (index 0 = oldest position).
+pub fn evict_victim(cands: &[EvictSeq], asker: usize) -> Option<(usize, usize)> {
+    if let Some((i, _)) = cands
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.busy && s.ck.len() >= 2)
+        .max_by_key(|(_, s)| s.lru)
+    {
+        return Some((i, 0));
+    }
+    if let Some((i, _)) = cands
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.busy && !s.ck.is_empty())
+        .min_by_key(|(_, s)| (s.ck.last().unwrap().0, std::cmp::Reverse(s.lru)))
+    {
+        return Some((i, 0));
+    }
+    if asker != usize::MAX && cands.get(asker).is_some_and(|s| s.ck.len() >= 2) {
+        return Some((asker, 0));
+    }
+    None
 }
 
 /// Fixed-size slots carved out of host memory, handed out by index. Chunk allocation is **lazy** (L-011 C1): a
@@ -114,13 +163,46 @@ impl HostSlots {
     }
 }
 
+/// What a checkpoint physically holds (hybrid-cache overhaul).
+pub enum CkptKind {
+    /// A window-trimmed full state (`Engine::save_state_snap`) + the QSA stream: restorable into **any**
+    /// resident slot (fork / takeover / unpark) and valid at any rewind depth.
+    Full { state: Rc<StateSnap> },
+    /// A conv-only rewind checkpoint (`Engine::save_short_snap`): valid **only** while the sequence still
+    /// owns `res_slot` and the rewind is short (`Kv::ckpt_eligible`); dropped on detach / park, and never
+    /// considered by `fork` (a cross-slot restore needs the full state).
+    Short { conv: Vec<u8>, sealed: [u32; 8], qsa_tail: Option<Vec<u8>>, res_slot: usize },
+}
+
+impl CkptKind {
+    pub fn is_full(&self) -> bool {
+        matches!(self, CkptKind::Full { .. })
+    }
+    /// Pageable bytes (the `sealed` words of a `Short` ride on top: 32 B, counted).
+    pub fn bytes(&self) -> usize {
+        match self {
+            CkptKind::Full { state } => state.byte_len(),
+            CkptKind::Short { conv, qsa_tail, .. } => conv.len() + 8 * 4 + qsa_tail.as_ref().map_or(0, |t| t.len()),
+        }
+    }
+    /// The sealed frontiers this checkpoint would restore.
+    pub fn sealed(&self) -> &[u32; 8] {
+        match self {
+            CkptKind::Full { state } => &state.sealed,
+            CkptKind::Short { sealed, .. } => sealed,
+        }
+    }
+}
+
+/// One checkpoint of a sequence, in pageable host RAM (byte-budgeted by `Kv::state_used`).
 pub struct Ckpt {
     pub pos: usize,
-    pub slot: usize,
+    pub kind: CkptKind,
     /// L-014: the drafter's KV snapshot at this position, if the sequence was speculated at checkpoint time.
     /// A fork / takeover that resumes exactly here can re-attach speculation without re-prefilling.
     pub dsnap: Option<DraftSnap>,
     /// L-021: the QSA indexer stream at this position, so a fork / rollback can re-arm a host-pool slot.
+    /// Only `Full` checkpoints carry one (a `Short` rewind restores its `qsa_tail` instead).
     pub qsa: Option<Rc<QsaSnap>>,
 }
 
@@ -136,7 +218,8 @@ pub enum PPage {
 pub struct Parked {
     /// pages, in the sequence's page order
     pub pages: Vec<PPage>,
-    pub state: usize,
+    /// trimmed state snapshot in pageable host RAM (moved out of `dstate` or freshly saved by `park`)
+    pub state: Rc<StateSnap>,
 }
 
 pub struct Seq {
@@ -150,9 +233,9 @@ pub struct Seq {
     /// empty while parked.
     pub pages: Vec<u32>,
     pub res: Option<usize>,
-    /// L-011 C3: state slot holding rings + conv of a detached (page-resident) sequence; `res.is_none() &&
-    /// parked.is_none()` and `pages` non-empty <=> detached.
-    pub dstate: Option<usize>,
+    /// L-011 C3: trimmed state snapshot of a detached (page-resident) sequence in pageable host RAM;
+    /// `res.is_none() && parked.is_none()` and `pages` non-empty <=> detached.
+    pub dstate: Option<Rc<StateSnap>>,
     pub parked: Option<Parked>,
     /// checkpoints kept per sequence
     pub ckpts: Vec<Ckpt>,
@@ -169,9 +252,10 @@ pub struct Seq {
     pub gen: u64,
 }
 
-/// Which pool pages of a parked sequence already have a host copy that stays valid while the pool page id is
-/// alive (`refs > 0`, i.e. held by a resident / detached sequence or pinned by another parked one). Dedup key =
-/// pool page id: one parked holder stores the copy, everyone else pins the slot (L-011 C4).
+/// The sequence manager: pool pages (VRAM) + host page slots (pinned GTT DMA targets) + the **pageable**
+/// state RAM (`state_cap` bytes for checkpoints / `dstate` / parked state / QSA streams, moved through one
+/// reusable engine staging buffer). Shared prefix pages stay in the pool: the dedup key is the pool page id
+/// (L-011 C4).
 pub struct Kv {
     pub free_pages: Vec<u32>,
     /// references per pool page (sequences sharing a prefix share its full pages)
@@ -184,25 +268,38 @@ pub struct Kv {
     pub nres: usize,
     pub res_owner: Vec<Option<usize>>,
     pub seqs: Vec<Option<Seq>>,
-    pub states: HostSlots,
     pub hpages: HostSlots,
-    /// checkpoints kept per sequence
+    /// checkpoints kept per sequence (`Full`) and per sequence (`Short`, the cheap same-slot rewind)
     pub ckpts_per_seq: usize,
+    pub short_per_seq: usize,
+    /// hybrid-cache overhaul: the pageable-RAM budget for all sequence state (checkpoints of both kinds,
+    /// `dstate`, parked state, QSA streams). `state_used()` sums the live bytes; saves run the
+    /// `evict_victim` cascade first and are **never hard-refused** (bounded by the per-sequence caps).
+    pub state_cap: usize,
     /// L-014: host bytes currently held by drafter snapshots (all sequences), and the global cap beyond which
     /// the LRU idle sequence's snapshots are dropped (one conversation's snapshots are ~5-20 MiB).
     pub dsnap_bytes: usize,
     pub dsnap_cap: usize,
     next_gen: u64,
-    /// Recycled QSA snapshot buffers (prevents unbounded bump-only `host_arena` growth).
-    qsa_free: Vec<QsaSnap>,
+}
+
+/// The pageable state budget: `CHERRY_STATE_RAM_MIB` overrides; otherwise a generous default derived from the
+/// legacy `--state-slots` argument (which stays accepted for config compatibility): 4 GiB or
+/// `state_slots x 200 MiB`, whichever is larger. ~22 full trimmed checkpoints or hundreds of short ones fit
+/// while the pinned GTT stays at the single reusable staging buffer.
+fn state_cap_from_env(state_slots: usize) -> usize {
+    std::env::var("CHERRY_STATE_RAM_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|mib| mib << 20)
+        .unwrap_or_else(|| (4096usize << 20).max(state_slots.saturating_mul(200 << 20)))
 }
 
 impl Kv {
     pub fn new(e: Rc<RefCell<Engine>>, nres: usize, state_slots: usize, host_pages: usize) -> Result<Kv> {
-        let (npages, sb, pb) = (e.borrow().npages(), e.borrow().state_bytes(), e.borrow().page_bytes());
-        // state slots: one chunk up front (they are taken with no slot left to fall back on); page slots: lazy
+        let (npages, pb) = (e.borrow().npages(), e.borrow().page_bytes());
+        // host page slots stay pinned-GTT (they are the DMA staging targets); state is pageable RAM now
         let (g, arena) = (e.borrow().card.g.clone(), e.borrow().host_arena.clone());
-        let states = HostSlots::new(g.clone(), arena.clone(), sb, state_slots, true)?;
         let hpages = HostSlots::new(g, arena, pb, host_pages, false)?;
         Ok(Kv {
             free_pages: (0..npages as u32).rev().collect(),
@@ -213,13 +310,13 @@ impl Kv {
             nres,
             res_owner: vec![None; nres],
             seqs: vec![],
-            states,
             hpages,
             ckpts_per_seq: 3,
+            short_per_seq: 4,
+            state_cap: state_cap_from_env(state_slots),
             dsnap_bytes: 0,
             dsnap_cap: std::env::var("CHERRY_DSNAP_TOTAL_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024) << 20,
             next_gen: 1,
-            qsa_free: vec![],
         })
     }
 
@@ -252,6 +349,11 @@ impl Kv {
         self.seq(i).pages.iter().filter(|&&p| self.refs[p as usize] == 1).count()
     }
 
+    /// The resident slot of sequence `i` (diagnostics / snapshot A/B in the parity selftest).
+    pub fn res_of(&self, i: usize) -> Option<usize> {
+        self.seq(i).res
+    }
+
     pub fn new_seq(&mut self) -> usize {
         let gen = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1);
@@ -265,34 +367,9 @@ impl Kv {
         }
     }
 
-    fn recycle_qsa(&mut self, snap: Option<Rc<QsaSnap>>) {
-        if let Some(rc) = snap {
-            if let Ok(s) = Rc::try_unwrap(rc) {
-                self.qsa_free.push(s);
-            }
-        }
-    }
-
-    fn alloc_qsa_snap(&mut self, e: &Engine, pos: usize) -> Result<QsaSnap> {
-        let need_nblk = e.card.qsa.as_ref().map_or(0, |q| (pos / crate::qsa::QSA_BLK).min(q.nblk as usize));
-        if let Some((idx, _)) = self
-            .qsa_free
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.cap_nblk >= need_nblk)
-            .min_by_key(|(_, s)| s.cap_nblk)
-        {
-            let mut s = self.qsa_free.swap_remove(idx);
-            s.pos = pos;
-            s.nblk = need_nblk;
-            return Ok(s);
-        }
-        let mut arena = e.host_arena.borrow_mut();
-        e.qsa_alloc_snap(pos, &mut arena)
-    }
-
     /// L-021: snapshot a resident sequence's armed QSA stream at `pos`. No snapshot is made for a
     /// disarmed stream (its block keys have a hole) or when the engine has no QSA indexer at all.
+    /// The snapshot is pageable RAM (`QsaSnap` `Vec<u8>`s): dropping the last `Rc` frees it - no free list.
     fn qsa_snapshot(&mut self, e: &Engine, i: usize, pos: usize) -> Result<Option<Rc<QsaSnap>>> {
         if !e.qsa_enabled() {
             return Ok(None);
@@ -305,9 +382,8 @@ impl Kv {
         let reuse = self.seq(i).qsa.clone().filter(|s| s.pos == pos && Rc::strong_count(s) == 2);
         let snap = match reuse {
             Some(s) => s,
-            None => Rc::new(self.alloc_qsa_snap(e, pos)?),
+            None => Rc::new(e.qsa_save_snap(r, pos)?),
         };
-        e.qsa_save(r, &snap)?;
         Ok(Some(snap))
     }
 
@@ -323,13 +399,11 @@ impl Kv {
             pos % crate::qsa::QSA_BLK == 0 || (frontier as usize) <= (pos & !(crate::qsa::QSA_BLK - 1)) + crate::qsa::QSA_TAIL,
             "source QSA tail wrapped past non-aligned fork point {pos} (frontier {frontier})"
         );
-        let snap = self.alloc_qsa_snap(e, pos)?;
-        e.qsa_save(r, &snap)?;
-        Ok(Rc::new(snap))
+        Ok(Rc::new(e.qsa_save_snap(r, pos)?))
     }
 
     /// L-021: restore the sequence's snapshot into resident slot `r` (or disarm the slot when the
-    /// sequence has a prefix but no saved stream). Call after `copy_state` has landed.
+    /// sequence has a prefix but no saved stream). Call after the state restore has landed.
     fn qsa_restore_seq(&self, e: &Engine, i: usize, r: usize) -> Result<()> {
         let pos = self.seq(i).tokens.len();
         let snap = self.seq(i).qsa.clone().filter(|s| s.pos == pos);
@@ -357,7 +431,9 @@ impl Kv {
         self.seqs[i].as_mut().unwrap()
     }
 
-    /// Drop a sequence entirely (pages, resident slot, checkpoints, parked copies).
+    /// Drop a sequence entirely (pages, resident slot, checkpoints, parked copies). The pageable state
+    /// snapshots (checkpoints, `dstate`, parked state, QSA streams) are released by `Drop`; the byte budget
+    /// is derived from the live snapshots (`state_used`), so nothing else needs to notice.
     pub fn drop_seq(&mut self, i: usize) {
         if let Some(s) = self.seqs[i].take() {
             for &p in s.pages.iter().rev() {
@@ -367,18 +443,12 @@ impl Kv {
                 self.res_owner[r] = None;
             }
             for c in s.ckpts {
-                self.states.give(c.slot);
                 if let Some(d) = c.dsnap {
                     self.dsnap_bytes -= d.bytes.len();
                 }
-                self.recycle_qsa(c.qsa);
             }
-            self.recycle_qsa(s.qsa);
             if let Some((_, d)) = s.dsnap_end {
                 self.dsnap_bytes -= d.bytes.len();
-            }
-            if let Some(d) = s.dstate {
-                self.states.give(d);
             }
             if let Some(p) = s.parked {
                 for pp in p.pages {
@@ -387,9 +457,145 @@ impl Kv {
                         PPage::Resident(pg) => self.release(pg),
                     }
                 }
-                self.states.give(p.state);
             }
         }
+    }
+
+    /// All `Short` checkpoints of sequence `i` are gone: they are only valid while the sequence holds the
+    /// resident slot they were saved from (the SWA ring slack and the conv rewind depend on it).
+    fn drop_short_ckpts(&mut self, i: usize) {
+        let mut freed_dsnap = 0usize;
+        let s = self.seq_mut(i);
+        s.ckpts.retain(|c| {
+            if matches!(c.kind, CkptKind::Short { .. }) {
+                if let Some(d) = &c.dsnap {
+                    freed_dsnap += d.bytes.len();
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.dsnap_bytes -= freed_dsnap;
+    }
+
+    /// Drop one checkpoint (pageable bytes released by `Drop`; drafter bytes stay accounted).
+    fn drop_ckpt(&mut self, i: usize, j: usize) {
+        let c = self.seq_mut(i).ckpts.remove(j);
+        if let Some(d) = c.dsnap {
+            self.dsnap_bytes -= d.bytes.len();
+        }
+    }
+
+    /// Live pageable bytes: every sequence's checkpoints (both kinds), `dstate`, parked state and QSA
+    /// streams. QSA streams are deduplicated by pointer (a `fork` shares its branch-point snapshot `Rc` with
+    /// the checkpoint it came from), so a shared snapshot counts once.
+    pub fn state_used(&self) -> usize {
+        let mut sum = 0usize;
+        let mut qsa_ptrs: Vec<*const QsaSnap> = vec![];
+        let qsa = |s: &Option<Rc<QsaSnap>>, sum: &mut usize, ptrs: &mut Vec<*const QsaSnap>| {
+            if let Some(q) = s {
+                let p = Rc::as_ptr(q);
+                if !ptrs.contains(&p) {
+                    ptrs.push(p);
+                    *sum += q.byte_len();
+                }
+            }
+        };
+        for s in self.seqs.iter().flatten() {
+            for c in &s.ckpts {
+                sum += c.kind.bytes();
+                qsa(&c.qsa, &mut sum, &mut qsa_ptrs);
+            }
+            if let Some(d) = &s.dstate {
+                sum += d.byte_len();
+            }
+            if let Some(p) = &s.parked {
+                sum += p.state.byte_len();
+            }
+            qsa(&s.qsa, &mut sum, &mut qsa_ptrs);
+        }
+        sum
+    }
+
+    /// Eviction cascade until the new state fits the budget (**best effort**: a checkpoint is never
+    /// hard-refused - the sequence-count caps bound the total anyway). `asker` = the sequence about to save
+    /// (its own oldest intermediate checkpoint is the last resort), `usize::MAX` for moves (detach / park).
+    fn enforce_state_budget(&mut self, asker: usize) {
+        let mut guard = 0usize;
+        while self.state_used() > self.state_cap && guard < 4096 {
+            guard += 1;
+            let freed = match self.evict_step(asker) {
+                Some(f) => f,
+                None => break,
+            };
+            if freed == 0 {
+                break;
+            }
+        }
+    }
+
+    /// One cascade step over the current state. Returns the freed bytes, or `None` when nothing is evictable.
+    fn evict_step(&mut self, asker: usize) -> Option<usize> {
+        let base = Instant::now();
+        let cands: Vec<EvictSeq> = self
+            .seqs
+            .iter()
+            .map(|s| match s {
+                Some(s) => EvictSeq {
+                    busy: s.busy,
+                    lru: base.saturating_duration_since(s.last_used).as_micros() as u64,
+                    ck: s.ckpts.iter().map(|c| (c.pos, c.kind.bytes())).collect(),
+                },
+                None => EvictSeq { busy: true, lru: 0, ck: vec![] },
+            })
+            .collect();
+        let (i, j) = evict_victim(&cands, asker)?;
+        let freed = cands[i].ck[j].1;
+        self.drop_ckpt(i, j);
+        Some(freed)
+    }
+
+    /// The highest `Full` checkpoint position of sequence `i` (the 2048-position spacing of automatic
+    /// `Full` checkpoints is judged against this).
+    pub fn last_full_pos(&self, i: usize) -> Option<usize> {
+        self.seq(i).ckpts.iter().filter(|c| c.kind.is_full()).map(|c| c.pos).max()
+    }
+
+    /// Whether checkpoint `c` of sequence `i` can rewind it **right now**.
+    ///
+    /// `Full` is always eligible (state + QSA stream come from host RAM; pages are the sequence's own).
+    /// `Short` needs all of: the sequence still owns the slot the snapshot was taken on (`res_slot` - ring
+    /// slack and conv rewind are per-slot), the rewind `d = tokens.len() - c.pos` fits the SWA ring slack
+    /// (`Engine::ring_slack`) and the KVarN tail cycle slack, and - with QSA - the slot's indexer stream is
+    /// still armed through `c.pos` (a stream that went dense in the meantime left block-key holes; the saved
+    /// hidden tail only makes the rewind bit-exact while block appends stayed seamless).
+    pub fn ckpt_eligible(&self, e: &Engine, i: usize, c: &Ckpt) -> bool {
+        let s = self.seq(i);
+        match &c.kind {
+            CkptKind::Full { .. } => true,
+            CkptKind::Short { sealed, res_slot, .. } => {
+                let d = s.tokens.len().saturating_sub(c.pos);
+                s.res == Some(*res_slot)
+                    && d <= e.ring_slack()
+                    && e.tail_rewind_safe(sealed, c.pos, d)
+                    && (!e.qsa_enabled() || {
+                        let (f, armed) = e.qsa_stream(*res_slot);
+                        armed && (f as usize) >= c.pos
+                    })
+            }
+        }
+    }
+
+    /// The best checkpoint position `<= pos` that sequence `i` could roll back to **right now** (either
+    /// kind, eligibility per `ckpt_eligible`); `None` when only a full reset is possible.
+    pub fn best_rewind(&self, e: &Engine, i: usize, pos: usize) -> Option<usize> {
+        self.seq(i)
+            .ckpts
+            .iter()
+            .filter(|c| c.pos <= pos && self.ckpt_eligible(e, i, c))
+            .max_by_key(|c| c.pos)
+            .map(|c| c.pos)
     }
 
     fn pin(&mut self, h: usize) {
@@ -449,16 +655,10 @@ impl Kv {
             }
         }
         let extra: Vec<u32> = s.pages.drain(keep.min(s.pages.len())..).collect();
-        // L-014: checkpoints past the new length (and their drafter snapshots + host state slots) die with the positions
-        let mut freed_slots = vec![];
-        let mut freed_qsa = vec![];
+        // L-014: checkpoints past the new length (and their drafter / QSA snapshots) die with the positions
         s.ckpts.retain(|c| {
             if c.pos > len {
                 freed_dsnap += c.dsnap.as_ref().map_or(0, |d| d.bytes.len());
-                freed_slots.push(c.slot);
-                if let Some(q) = &c.qsa {
-                    freed_qsa.push(q.clone());
-                }
                 false
             } else {
                 true
@@ -472,12 +672,6 @@ impl Kv {
         self.next_gen = self.next_gen.wrapping_add(1);
         s.gen = ng;
         self.dsnap_bytes -= freed_dsnap;
-        for slot in freed_slots {
-            self.states.give(slot);
-        }
-        for q in freed_qsa {
-            self.recycle_qsa(Some(q));
-        }
         for p in extra.into_iter().rev() {
             self.release(p);
         }
@@ -496,15 +690,25 @@ impl Kv {
     /// `src` may be resident or detached (L-011: a detached source keeps its pages in the pool, so forking a
     /// tool-waiting agent costs one page copy + one state copy, no page traffic).
     pub fn fork(&mut self, e: &Engine, src: usize, pos: usize, r: usize) -> Result<usize> {
-        let slot = self
+        // cross-slot restore needs a `Full` snapshot: `Short` checkpoints never fork
+        let state = self
             .seq(src)
             .ckpts
             .iter()
-            .find(|c| c.pos == pos)
-            .map(|c| c.slot)
-            // L-011 C3: a detached source's end-of-turn state lives in `dstate` (the checkpoint slot, moved
+            .find(|c| c.pos == pos && c.kind.is_full())
+            .map(|c| match &c.kind {
+                CkptKind::Full { state } => state.clone(),
+                CkptKind::Short { .. } => unreachable!(),
+            })
+            // L-011 C3: a detached source's end-of-turn state lives in `dstate` (the snapshot, moved
             // there by `detach_slot`); forking at the detached sequence's length uses it without consuming it
-            .or(if pos == self.seq(src).tokens.len() && self.seq(src).res.is_none() { self.seq(src).dstate } else { None })
+            .or_else(|| {
+                if pos == self.seq(src).tokens.len() && self.seq(src).res.is_none() {
+                    self.seq(src).dstate.clone()
+                } else {
+                    None
+                }
+            })
             .ok_or_else(|| anyhow::anyhow!("no checkpoint at {pos}"))?;
         // L-021: inherit the indexer stream at the branch point. A checkpoint carries its own snapshot;
         // otherwise a resident source can donate one by device copy (no dense pass over a host pool).
@@ -527,7 +731,6 @@ impl Kv {
             let np = self.alloc_page().ok_or_else(|| anyhow::anyhow!("KV pool exhausted (fork)"))?;
             if let Err(err) = e.copy_page(sp, np) {
                 self.free_pages.push(np);
-                self.recycle_qsa(qsa);
                 return Err(err);
             }
             pages.push(np);
@@ -559,8 +762,7 @@ impl Kv {
             s.qsa = qsa;
         }
         self.attach(e, d, r)?;
-        let h = self.states.slice(slot, 1);
-        e.copy_state(r, &h, false)?;
+        e.restore_state_snap(r, &state)?;
         Ok(d)
     }
 
@@ -596,33 +798,16 @@ impl Kv {
             Some(r) => r,
             None => return Ok(false),
         };
-        if self.seq(i).ckpts.iter().any(|c| c.pos == pos) {
+        if self.seq(i).ckpts.iter().any(|c| c.pos == pos && c.kind.is_full()) {
             return Ok(true);
         }
-        // checkpoints must never starve detach/park of state slots: every resident sequence always keeps the
-        // budget for one detach, and one park stays possible even when every resident gets detached at once.
-        // With no headroom, skip the checkpoint - a takeover below the oldest one resets the slot (admit does it).
-        let resident = self.res_owner.iter().filter(|o| o.is_some()).count();
-        if self.states.free() <= resident + 1 {
-            return Ok(false);
-        }
-        let slot = match self.states.take() {
-            Some(s) => s,
-            None => {
-                // reuse this sequence's oldest checkpoint slot
-                if self.seq(i).ckpts.is_empty() {
-                    return Ok(false);
-                }
-                let c = self.seq_mut(i).ckpts.remove(0);
-                if let Some(d) = c.dsnap {
-                    self.dsnap_bytes -= d.bytes.len();
-                }
-                self.recycle_qsa(c.qsa);
-                c.slot
-            }
-        };
-        let h = self.states.slice(slot, 1);
-        e.copy_state(r, &h, true)?;
+        // A `Full` at `pos` subsumes any `Short` at the same position (and the reverse: see `checkpoint_short`)
+        self.drop_ckpts_where(i, |c| c.pos == pos && !c.kind.is_full());
+        // Never hard-refused: run the byte-budget eviction cascade first; if the cascade cannot free enough
+        // (everything busy / single-checkpoint), the save still goes through - the per-sequence caps and the
+        // sequence cap bound the total.
+        self.enforce_state_budget(i);
+        let state = Rc::new(e.save_state_snap(r, pos)?);
         // L-021: a fork / takeover at this checkpoint re-arms its slot from this snapshot.
         let qsa = self.qsa_snapshot(e, i, pos)?;
         // L-025 F-A: past the depth cap (default 8192) skip the 2.1 KiB/token snapshot entirely; a fork there
@@ -642,29 +827,67 @@ impl Kv {
         if let Some(sn) = &dsnap {
             self.dsnap_bytes += sn.bytes.len();
         }
-        let cap = self.ckpts_per_seq;
         {
             let s = self.seq_mut(i);
-            s.ckpts.push(Ckpt { pos, slot, dsnap, qsa });
+            s.ckpts.push(Ckpt { pos, kind: CkptKind::Full { state }, dsnap, qsa });
             s.ckpts.sort_by_key(|c| c.pos);
         }
-        let mut freed = vec![];
-        let mut freed_qsa = vec![];
-        let mut drop_dsnap = 0usize;
-        while self.seq(i).ckpts.len() > cap {
-            let c = self.seq_mut(i).ckpts.remove(0);
-            freed.push(c.slot);
-            drop_dsnap += c.dsnap.map_or(0, |d| d.bytes.len());
-            freed_qsa.push(c.qsa);
-        }
-        self.dsnap_bytes -= drop_dsnap;
-        for f in freed {
-            self.states.give(f);
-        }
-        for q in freed_qsa {
-            self.recycle_qsa(q);
+        // the per-sequence `Full` cap: drop the oldest `Full` (the newest is always kept)
+        let cap = self.ckpts_per_seq;
+        while self.seq(i).ckpts.iter().filter(|c| c.kind.is_full()).count() > cap {
+            let j = self.seq(i).ckpts.iter().position(|c| c.kind.is_full()).unwrap();
+            self.drop_ckpt(i, j);
         }
         Ok(true)
+    }
+
+    /// The cheap (`3.66` - `4.8 MiB`, sub-millisecond) conv-only checkpoint at the sequence's current length:
+    /// an instant same-slot rewind for at most `Engine::ring_slack()` positions (mid-turn interrupts,
+    /// takeovers right after a turn start). Skipped on a disarmed QSA stream (the rewind it enables could
+    /// never be bit-exact); superseded by a `Full` checkpoint at the same position.
+    pub fn checkpoint_short(&mut self, e: &Engine, i: usize) -> Result<bool> {
+        let pos = self.seq(i).tokens.len();
+        let Some(r) = self.seq(i).res else { return Ok(false) };
+        if self.seq(i).ckpts.iter().any(|c| c.pos == pos) {
+            return Ok(true);
+        }
+        if e.qsa_enabled() {
+            let (f, armed) = e.qsa_stream(r);
+            if !armed || (f as usize) < pos {
+                return Ok(false);
+            }
+        }
+        self.enforce_state_budget(i);
+        let snap = e.save_short_snap(r, pos)?;
+        // the per-sequence `Short` cap: drop the oldest `Short`
+        while self.seq(i).ckpts.iter().filter(|c| !c.kind.is_full()).count() >= self.short_per_seq {
+            let j = self.seq(i).ckpts.iter().position(|c| !c.kind.is_full()).unwrap();
+            self.drop_ckpt(i, j);
+        }
+        let s = self.seq_mut(i);
+        s.ckpts.push(Ckpt {
+            pos,
+            kind: CkptKind::Short { conv: snap.conv, sealed: snap.sealed, qsa_tail: snap.qsa_tail, res_slot: r },
+            dsnap: None,
+            qsa: None,
+        });
+        s.ckpts.sort_by_key(|c| c.pos);
+        Ok(true)
+    }
+
+    /// Drop every checkpoint matching `pred`, keeping drafter-byte accounting.
+    fn drop_ckpts_where(&mut self, i: usize, pred: impl Fn(&Ckpt) -> bool) {
+        let mut freed = 0usize;
+        let s = self.seq_mut(i);
+        s.ckpts.retain(|c| {
+            if pred(c) {
+                freed += c.dsnap.as_ref().map_or(0, |d| d.bytes.len());
+                false
+            } else {
+                true
+            }
+        });
+        self.dsnap_bytes -= freed;
     }
 
     /// L-014: room for a new drafter snapshot of `need` bytes under the global cap, dropping the snapshots of
@@ -719,29 +942,46 @@ impl Kv {
         self.dsnap_bytes += new;
     }
 
-    /// Roll resident sequence `i` back to the latest checkpoint at or before `pos`; returns the new length (0 when
-    /// there is none). Callers taking over a **fresh** (empty) sequence must have zeroed its slot themselves
-    /// (`Engine::reset_res`), which keeps this whole path `&Engine`-clean for the L-011 park flows.
+    /// Roll resident sequence `i` back to the best **eligible** checkpoint at or before `pos` (the hybrid-cache
+    /// overhaul: the deepest eligible checkpoint of either kind - a same-slot `Short` rewind is the cheap
+    /// path, a `Full` restore works at any depth); returns the new length (0 when there is none). Callers
+    /// taking over a **fresh** (empty) sequence must have zeroed their slot themselves (`Engine::reset_res`),
+    /// which keeps this whole path `&Engine`-clean for the L-011 park flows.
     pub fn rollback(&mut self, e: &Engine, i: usize, pos: usize) -> Result<usize> {
         let r = self.seq(i).res.expect("rollback of a non-resident sequence");
         if std::env::var("CHERRY_KV_DEBUG").is_ok() {
-            let ck = self.seq(i).ckpts.iter().filter(|c| c.pos <= pos).max_by_key(|c| c.pos).map(|c| c.pos);
+            let ck = self.best_rewind(e, i, pos);
             eprintln!("kv: rollback seq {i} res {r} pos {pos} len {} ckpt {ck:?}", self.seq(i).tokens.len());
         }
-        let best = self.seq(i).ckpts.iter().filter(|c| c.pos <= pos).max_by_key(|c| c.pos)
-            .map(|c| (c.pos, c.slot, c.qsa.clone()));
+        let best = self
+            .seq(i)
+            .ckpts
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.pos <= pos && self.ckpt_eligible(e, i, c))
+            .max_by_key(|(_, c)| c.pos)
+            .map(|(_, c)| (c.pos, matches!(c.kind, CkptKind::Short { .. })));
         match best {
-            Some((p, slot, qsa)) if p > 0 => {
+            Some((p, short)) if p > 0 => {
                 // Truncate (and allocate any COW partial page) before overwriting resident state, so an OOM
                 // cannot leave the resident GPU state rolled back while `tokens`/`pages` still reflect the old length.
                 self.truncate(e, i, p)?;
-                let h = self.states.slice(slot, 1);
-                e.copy_state(r, &h, false)?;
+                let ck = &self.seq(i).ckpts.iter().find(|c| c.pos == p).expect("checkpoint survived its own truncate");
+                if short {
+                    // conv-only rewind: rings / tail ring / pool / QSA block keys stay in place, `truncate`
+                    // already re-set the QSA frontier to `p` and the sparse `meta_end`; restore `conv` +
+                    // `sealed` (+ the straddling-block hidden tail) around it.
+                    let CkptKind::Short { conv, sealed, qsa_tail, .. } = &ck.kind else { unreachable!() };
+                    e.restore_short_snap(r, &ShortSnap { pos: p, conv: conv.clone(), sealed: *sealed, qsa_tail: qsa_tail.clone() })?;
+                    return Ok(p);
+                }
+                let CkptKind::Full { state } = &ck.kind else { unreachable!() };
+                e.restore_state_snap(r, state)?;
                 // L-021: restore the indexer keys/tail of the checkpoint we rolled back to, not the
                 // stale stream of the longer prefix; there is no dense fallback on a host pool.
-                if let Some(s) = qsa {
+                if let Some(s) = ck.qsa.clone() {
                     e.qsa_restore(r, &s)?;
-                } else {
+                } else if e.qsa_enabled() {
                     e.qsa_disarm(r);
                 }
                 Ok(p)
@@ -754,15 +994,15 @@ impl Kv {
         }
     }
 
-    /// Give sequence `i` a resident slot (it must not be parked or already resident). A detached sequence's rings +
-    /// conv are restored from its `dstate` host slot (L-011 C3, one `copy_state`); a fresh sequence starts with
-    /// zero conv history.
+    /// Give sequence `i` a resident slot (it must not be parked or already resident). A detached sequence's
+    /// rings + conv + live tail are restored from its `dstate` snapshot (L-011 C3); a fresh sequence starts
+    /// with zero conv history.
     pub fn attach(&mut self, e: &Engine, i: usize, r: usize) -> Result<()> {
         if std::env::var("CHERRY_KV_DEBUG").is_ok() {
-            eprintln!("kv: attach seq {i} len {} -> res {r} (dstate {:?})", self.seq(i).tokens.len(), self.seq(i).dstate);
+            eprintln!("kv: attach seq {i} len {} -> res {r} (dstate {:?})", self.seq(i).tokens.len(), self.seq(i).dstate.as_ref().map(|s| s.pos));
         }
         ensure!(self.res_owner[r].is_none() && self.seq(i).res.is_none() && self.seq(i).parked.is_none());
-        let d = self.seq(i).dstate;
+        let d = self.seq_mut(i).dstate.take();
         self.res_owner[r] = Some(i);
         self.seq_mut(i).res = Some(r);
         e.set_pages(r, &self.seq(i).pages);
@@ -775,20 +1015,18 @@ impl Kv {
                 sp.meta_end.write(r * 8 + slot, &[hi]);
             }
         }
-        if let Some(slot) = d {
-            let h = self.states.slice(slot, 1);
-            e.copy_state(r, &h, false)?;
-            self.seq_mut(i).dstate = None;
-            self.states.give(slot);
+        if let Some(state) = d {
+            e.restore_state_snap(r, &state)?;
         }
         self.qsa_restore_seq(e, i, r)?;
         Ok(())
     }
 
     /// L-011 C3 level 1: give up resident slot `res` for sequence `i`, keeping its full-attention pages in the
-    /// VRAM pool (detached). The rings + conv go to a host state slot; if a checkpoint already covers the
-    /// sequence's exact length (the usual end-of-turn case) that slot is reused and **no GPU->host DMA is issued
-    /// at all**. False when no state slot can be had (caller falls back to a full park).
+    /// VRAM pool (detached). The trimmed state goes to a pageable snapshot (`dstate`); if a `Full` checkpoint
+    /// already covers the sequence's exact length (the usual end-of-turn case) that snapshot **becomes**
+    /// `dstate` and no GPU->host DMA is issued at all. The state move cannot starve (pageable RAM, best-effort
+    /// budget), so this only fails on GPU errors. All `Short` checkpoints die with the slot they rode on.
     pub fn detach_slot(&mut self, e: &Engine, i: usize) -> Result<bool> {
         let r = match self.seq(i).res {
             Some(r) => r,
@@ -798,87 +1036,35 @@ impl Kv {
             eprintln!("kv: detach seq {i} res {r} len {}", self.seq(i).tokens.len());
         }
         let pos = self.seq(i).tokens.len();
-        let ck = self.seq(i).ckpts.iter().find(|c| c.pos == pos).map(|c| c.slot);
-        let slot = match ck.or_else(|| {
-            // L-014: checkpoints can starve the state pool under churn - free a slot by dropping one
-            // sequence's oldest intermediate checkpoint (each keeps its latest) before giving up
-            if self.states.free() == 0 {
-                self.prune_ckpt_for_state();
-            }
-            self.states.take()
-        }) {
-            Some(s) => s,
-            None => {
-                // reuse this sequence's oldest checkpoint
-                {
-                    let s = self.seq_mut(i);
-                    if s.ckpts.is_empty() {
-                        return Ok(false);
-                    }
-                }
-                let c = self.seq_mut(i).ckpts.remove(0);
-                if let Some(d) = c.dsnap {
-                    self.dsnap_bytes -= d.bytes.len();
-                }
-                self.recycle_qsa(c.qsa);
-                c.slot
-            }
-        };
-        // L-021: save the indexer stream only after a state slot is secured (so an early Ok(false) never
-        // leaks a QsaSnap), while the sequence still owns its resident slot.
+        let state = self.take_end_state(e, i, r)?;
+        // L-021: save the indexer stream while the sequence still owns its resident slot.
         let qsa = match self.qsa_snapshot(e, i, pos) { Ok(s) => s, Err(err) => { eprintln!("qsa: snapshot failed on detach: {err:#}"); None } };
-        if ck != Some(slot) {
-            let h = self.states.slice(slot, 1);
-            e.copy_state(r, &h, true)?; // zero-copy detach: skipped when a checkpoint holds the exact end state
-        } else {
-            // `slot` was a checkpoint at the current length: it now **is** `dstate` (removed from the list, so
-            // the list can never hand a slot out twice once `attach` returns it to the pool). The detach is
-            // still zero-copy, and `fork` at this length reads the state straight through `dstate`.
-            // L-014: a drafter snapshot riding that checkpoint moves to `dsnap_end` (the end-of-turn resume
-            // point) - the detached sequence stays resumable for speculation.
-            let moved = self.seq_mut(i).ckpts.iter().position(|c| c.slot == slot && c.pos == pos).map(|ix| self.seq_mut(i).ckpts.remove(ix));
-            self.seq_mut(i).ckpts.retain(|c| c.slot != slot);
-            if let Some(c) = moved {
-                if let Some(d) = c.dsnap {
-                    if let Some((_, old)) = self.seq_mut(i).dsnap_end.replace((pos, d)) {
-                        self.dsnap_bytes -= old.bytes.len();
-                    }
-                }
-                self.recycle_qsa(c.qsa);
-            }
-        }
-        self.seq_mut(i).dstate = Some(slot);
-        let old_qsa = std::mem::replace(&mut self.seq_mut(i).qsa, qsa);
-        self.recycle_qsa(old_qsa);
+        self.seq_mut(i).dstate = Some(state);
+        self.seq_mut(i).qsa = qsa;
+        self.drop_short_ckpts(i);
         self.seq_mut(i).res = None;
         self.res_owner[r] = None;
         Ok(true)
     }
 
-    /// L-014 (the `L-011` starvation edge from the storm audit): free one host **state** slot by dropping the
-    /// oldest intermediate checkpoint - each sequence keeps its latest - of the least recently used idle
-    /// sequence that holds more than one. This keeps detach / park (which need exactly one slot) from
-    /// falling through to dropping whole conversations when checkpoints fill the pool.
-    pub fn prune_ckpt_for_state(&mut self) -> bool {
-        let v = self
-            .seqs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| s.as_ref().map(|s| (i, s)))
-            .filter(|(_, s)| !s.busy && s.ckpts.len() >= 2)
-            .min_by_key(|(_, s)| s.last_used)
-            .map(|(i, _)| i);
-        match v {
-            Some(i) => {
-                let c = self.seq_mut(i).ckpts.remove(0);
-                self.states.give(c.slot);
-                if let Some(d) = c.dsnap {
-                    self.dsnap_bytes -= d.bytes.len();
+    /// The `Full` snapshot to carry sequence `i`'s end-of-turn state: the checkpoint at the exact length is
+    /// moved out of the list zero-copy (its drafter snapshot moves to `dsnap_end`, the end-of-turn resume
+    /// point); otherwise the trimmed state is saved from the resident slot right now.
+    fn take_end_state(&mut self, e: &Engine, i: usize, r: usize) -> Result<Rc<StateSnap>> {
+        if let Some(j) = self.seq(i).ckpts.iter().position(|c| c.pos == self.seq(i).tokens.len() && c.kind.is_full()) {
+            let c = self.seq_mut(i).ckpts.remove(j);
+            if let Some(d) = c.dsnap {
+                if let Some((_, old)) = self.seq_mut(i).dsnap_end.replace((c.pos, d)) {
+                    self.dsnap_bytes -= old.bytes.len();
                 }
-                self.recycle_qsa(c.qsa);
-                true
             }
-            None => false,
+            match c.kind {
+                CkptKind::Full { state } => Ok(state),
+                CkptKind::Short { .. } => unreachable!(),
+            }
+        } else {
+            self.enforce_state_budget(usize::MAX);
+            Ok(Rc::new(e.save_state_snap(r, self.seq(i).tokens.len())?))
         }
     }
 
@@ -923,7 +1109,7 @@ impl Kv {
     }
 
     /// L-011 C3 level 2: demote a **detached** sequence's pages from the VRAM pool to host RAM. Its state is
-    /// already in `dstate`: no `copy_state` is issued; that slot becomes the parked state slot.
+    /// already a pageable snapshot in `dstate`: no state DMA is issued; the snapshot moves to `parked.state`.
     pub fn park_detached(&mut self, e: &Engine, i: usize) -> Result<bool> {
         {
             let s = self.seq(i);
@@ -940,7 +1126,7 @@ impl Kv {
         let need = self.park_pages(&pages, &mut out)?;
         let regions: Vec<(u32, Slice)> = need.iter().map(|&(p, h)| (p, self.hpages.slice(h, 1))).collect();
         // single batched submission, one fence (L-011 C2)
-        e.copy_pages_state(&regions, None, true)?;
+        e.copy_pages_state(&regions, true)?;
         // pages kept in VRAM as `PPage::Resident` still hold this sequence's reference (that is the pin)
         let privs: Vec<u32> = pages.iter().copied().filter(|&p| self.refs[p as usize] == 1).collect();
         for p in privs {
@@ -950,9 +1136,12 @@ impl Kv {
         Ok(true)
     }
 
-    /// Park resident sequence `i` in host memory: pages and state are copied out **in one batched submission**
-    /// (L-011 C2) and released. Shared pages (`refs > 1`) are never copied: they stay in the pool, pinned, and
-    /// their pool page ids double as the host-side dedup key (L-011 C4).
+    /// Park resident sequence `i` in host memory: the trimmed state goes to a pageable snapshot (zero-copy
+    /// from a `Full` checkpoint at the exact length when one exists), the pages are copied out in **one
+    /// batched submission** (L-011 C2) and released. Shared pages (`refs > 1`) are never copied: they stay in
+    /// the pool, pinned, and their pool page ids double as the host-side dedup key (L-011 C4). Only host
+    /// *page* slots can still refuse a park; the state move cannot starve. All `Short` checkpoints die with
+    /// the slot they rode on.
     pub fn park(&mut self, e: &Engine, i: usize) -> Result<bool> {
         let r = match self.seq(i).res {
             Some(r) => r,
@@ -966,39 +1155,31 @@ impl Kv {
         if self.hpages.free() < self.page_host_need(i) {
             return Ok(false);
         }
-        // L-014: no state slot: free one by dropping an idle sequence's oldest intermediate checkpoint
-        // (each keeps its latest) before refusing the park
-        if self.states.free() == 0 && !self.prune_ckpt_for_state() {
-            return Ok(false);
-        }
-        let Some(st) = self.states.take() else {
-            return Ok(false);
-        };
-        // L-021: save the stream after preconditions and state-slot acquisition pass.
+        let state = self.take_end_state(e, i, r)?;
+        // L-021: save the stream after the preconditions pass, while the sequence still owns its slot.
         let qsa = match self.qsa_snapshot(e, i, self.seq(i).tokens.len()) { Ok(s) => s, Err(err) => { eprintln!("qsa: snapshot failed on park: {err:#}"); None } };
         let pages: Vec<u32> = std::mem::take(&mut self.seq_mut(i).pages);
         let mut out: Vec<PPage> = vec![];
         let need = self.park_pages(&pages, &mut out)?;
         let regions: Vec<(u32, Slice)> = need.iter().map(|&(p, h)| (p, self.hpages.slice(h, 1))).collect();
-        let hs = self.states.slice(st, 1);
-        // one command buffer, one fence: all page regions + the state regions (L-011 C2)
-        e.copy_pages_state(&regions, Some((r, &hs)), true)?;
+        // one command buffer, one fence for all page regions (L-011 C2); the state was captured above
+        e.copy_pages_state(&regions, true)?;
         // `PPage::Resident` pages keep this sequence's reference (the pin); the private ones are released
         let privs: Vec<u32> = pages.iter().copied().filter(|&p| self.refs[p as usize] == 1).collect();
         for p in privs {
             self.release(p);
         }
-        self.seq_mut(i).parked = Some(Parked { pages: out, state: st });
-        let old_qsa = std::mem::replace(&mut self.seq_mut(i).qsa, qsa);
-        self.recycle_qsa(old_qsa);
+        self.seq_mut(i).parked = Some(Parked { pages: out, state });
+        self.seq_mut(i).qsa = qsa;
+        self.drop_short_ckpts(i);
         self.seq_mut(i).res = None;
         self.res_owner[r] = None;
         Ok(true)
     }
 
     /// Bring parked sequence `i` back into resident slot `r`: private pages are restored from host memory in a
-    /// single batched submission (L-011 C2), pinned shared pages are re-attached with zero PCIe traffic, and the
-    /// state lands in the same submission.
+    /// single batched submission (L-011 C2), pinned shared pages are re-attached with zero PCIe traffic, and
+    /// the pageable state snapshot lands afterwards.
     pub fn unpark(&mut self, e: &Engine, i: usize, r: usize) -> Result<()> {
         let npriv = self
             .seq(i)
@@ -1025,16 +1206,123 @@ impl Kv {
                 }
             }
         }
-        let hs = self.states.slice(parked.state, 1);
         self.attach(e, i, r)?;
         self.seq_mut(i).pages = pages;
         e.set_pages(r, self.seq(i).pages.as_slice());
-        // one command buffer, one fence (L-011 C2)
-        e.copy_pages_state(&regions, Some((r, &hs)), false)?;
+        // one command buffer, one fence (L-011 C2), then the trimmed state on top
+        e.copy_pages_state(&regions, false)?;
+        e.restore_state_snap(r, &parked.state)?;
         for h in hosts {
             self.unpin(h);
         }
-        self.states.give(parked.state);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idle(lru: u64, ck: Vec<(usize, usize)>) -> EvictSeq {
+        EvictSeq { busy: false, lru, ck }
+    }
+
+    /// The L-014 starvation regression (the hybrid-cache overhaul's anti-starvation cascade): a crowd of tiny
+    /// helper sequences must absorb the eviction pressure before a busy main session loses anything, and a
+    /// helper never loses its **latest** checkpoint while another still holds two.
+    #[test]
+    fn evict_victim_never_starves_the_busy_session() {
+        // 10 idle helpers, 2 checkpoints each (distinct ages), plus a busy 100k-token main session; the
+        // asker is a fresh sequence with no checkpoints of its own
+        let mut cands: Vec<EvictSeq> = (0..10)
+            .map(|i| idle((i as u64 + 1) * 1_000_000, vec![(20 + i, 4 << 20), (40 + i, 4 << 20)]))
+            .collect();
+        cands.push(EvictSeq {
+            busy: true,
+            lru: 0,
+            ck: (0..5).map(|k| ((k + 1) * 20_000, 8 << 20)).collect(),
+        });
+        let asker = cands.len(); // a sequence with nothing to drop: only rules 1 and 2 apply
+        let busy = asker - 1;
+        let mut taken = vec![0usize; asker];
+        let mut drained = 0usize;
+        while let Some((i, j)) = evict_victim(&cands, asker) {
+            assert!(!cands[i].busy, "cascade evicted from a busy sequence");
+            assert!(j < cands[i].ck.len());
+            cands[i].ck.remove(j);
+            taken[i] += 1;
+            drained += 1;
+            // intermediates before latest: the first drop of a helper leaves its latest (pos 40 + i) intact
+            if i < 10 && taken[i] == 1 {
+                assert_eq!(cands[i].ck, vec![(40 + i, 4 << 20)]);
+            }
+        }
+        // rule 1 drains every helper to one checkpoint (LRU first), rule 2 spends the remainders
+        // (smallest max pos first) - all 20 helper checkpoints, then nothing left
+        assert_eq!(drained, 20);
+        assert_eq!(cands[..10].iter().map(|s| s.ck.len()).sum::<usize>(), 0);
+        assert_eq!(cands[busy].ck.len(), 5, "the busy session lost a checkpoint");
+        // nothing evictable left -> None: the budget is exceeded rather than a needed checkpoint starved
+        assert_eq!(evict_victim(&cands, asker), None);
+        assert_eq!(evict_victim(&[], usize::MAX), None);
+    }
+
+    /// Rule 1 ordering: among sequences with >= 2 checkpoints the **oldest-used** goes first.
+    #[test]
+    fn evict_victim_picks_the_least_recently_used_helper() {
+        let cands = vec![
+            idle(10, vec![(50, 1), (60, 1)]),
+            idle(999, vec![(30, 1), (31, 1)]), // oldest idle
+            idle(500, vec![(40, 1), (41, 1)]),
+        ];
+        assert_eq!(evict_victim(&cands, usize::MAX), Some((1, 0)));
+    }
+
+    /// Rule 2: with no sequence holding >= 2 checkpoints, the one with the **smallest** checkpoint position
+    /// loses its last one (a 20-token helper before a 100k-token session), age as tie-break (oldest first).
+    #[test]
+    fn evict_victim_spends_shallow_checkpoints_first() {
+        let cands = vec![
+            idle(10, vec![(98_975, 200 << 20)]),
+            idle(5, vec![(21_331, 8 << 20)]),
+            idle(7, vec![(20, 4 << 20)]),
+            idle(9, vec![(20, 4 << 20)]), // same tiny max pos, older than seq 2
+        ];
+        assert_eq!(evict_victim(&cands, usize::MAX), Some((3, 0)));
+        let cands = vec![
+            idle(10, vec![(98_975, 200 << 20)]),
+            idle(5, vec![(21_331, 8 << 20)]),
+        ];
+        assert_eq!(evict_victim(&cands, usize::MAX), Some((1, 0)));
+    }
+
+    /// Rule 3: the asker's own oldest checkpoint is the **last** resort (only with >= 2, so its latest -
+    /// what detach / park roll through - survives), and `usize::MAX` (a move) never self-evicts.
+    #[test]
+    fn evict_victim_asker_fallback_is_last_and_safe() {
+        let cands = vec![
+            idle(10, vec![(20, 4 << 20)]),        // single checkpoint: rule 2 takes it first
+            EvictSeq { busy: true, lru: 0, ck: vec![(30, 1), (31, 1), (32, 1)] }, // busy asker
+        ];
+        let mut c2 = cands.clone();
+        assert_eq!(evict_victim(&c2, 1), Some((0, 0))); // idle remainder first despite busy asker
+        c2[0].ck.clear();
+        assert_eq!(evict_victim(&c2, 1), Some((1, 0))); // asker with >= 2 self-evicts its oldest
+        assert_eq!(evict_victim(&c2, usize::MAX), None); // a move never touches the busy-only cands
+        let single = vec![EvictSeq { busy: true, lru: 0, ck: vec![(30, 1)] }];
+        assert_eq!(evict_victim(&single, 0), None); // the asker's only checkpoint is never dropped
+    }
+
+    #[test]
+    fn ckpt_kind_accounting() {
+        let s = StateSnap { pos: 5, n_swa: 5, tail_start: 0, tail_len: 0, sealed: [0; 8], bytes: vec![0u8; 10] };
+        let f = CkptKind::Full { state: Rc::new(s) };
+        assert!(f.is_full());
+        assert_eq!(f.bytes(), 10);
+        let k = CkptKind::Short { conv: vec![0u8; 79_872], sealed: [0; 8], qsa_tail: Some(vec![0u8; 1 << 20]), res_slot: 0 };
+        assert!(!k.is_full());
+        assert_eq!(k.bytes(), 79_872 + 32 + (1 << 20));
+        let k2 = CkptKind::Short { conv: vec![0u8; 79_872], sealed: [0; 8], qsa_tail: None, res_slot: 0 };
+        assert_eq!(k2.bytes(), 79_872 + 32);
     }
 }

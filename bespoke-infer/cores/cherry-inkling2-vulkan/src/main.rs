@@ -124,7 +124,9 @@ enum Cmd {
         /// concurrent sequences (resident slots)
         #[arg(long, default_value_t = 2)]
         slots: usize,
-        /// checkpoint / parked-state slots in host memory (L-011: chunks are allocated lazily, idle costs 0 MiB)
+        /// budget source for the **pageable** checkpoint / detached / parked state RAM (hybrid-cache
+        /// overhaul: budget = `CHERRY_STATE_RAM_MIB` MiB or max(4 GiB, state_slots x 200 MiB); chunks are
+        /// allocated lazily, idle costs 0 MiB)
         #[arg(long, default_value_t = 32)]
         state_slots: usize,
         /// parked KV pages in host memory (L-011 C1: 4096 pages = 1,048,576 tokens, allocated on demand)
@@ -679,14 +681,16 @@ fn main() -> Result<()> {
                 progress("warmup", 0.95);
                 serve::warmup(&mut e.borrow_mut(), &mut kv, spec_w)?;
                 eprintln!(
-                    "[serve] {} KV pages ({} tokens), {} slots, host: {} state slots, {} pages ({} MiB + {} MiB allocated on demand)",
+                    "[serve] {} KV pages ({} tokens), {} slots, host: {} MiB pageable state budget (from {} state slots), {} pages ({} MiB allocated on demand); {} MiB full-slot state, {} MiB staging GTT",
                     kv.npages,
                     kv.npages * 256,
                     slots,
+                    kv.state_cap >> 20,
                     state_slots,
                     host_pages,
-                    kv.states.allocated() >> 20,
-                    kv.hpages.allocated() >> 20
+                    kv.hpages.allocated() >> 20,
+                    e.borrow().state_bytes() >> 20,
+                    e.borrow().state_stage_bytes() >> 20
                 );
                 ready();
                 serve::worker(e, kv, jrx, serve::Opts { nres: slots, prefill_with_decode: 256, max_seqs: 64, spec_w, mmproj, n_ctx: ctx })

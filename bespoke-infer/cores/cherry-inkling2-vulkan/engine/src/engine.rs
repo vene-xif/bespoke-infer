@@ -1135,7 +1135,8 @@ pub struct Batch {
 }
 
 pub struct Engine {
-    /// host (GTT) memory for checkpoints and parked sequences
+    /// host (GTT) memory for parked page slots (sequence / checkpoint state lives in pageable RAM:
+    /// `StateSnap` / `QsaSnap` transfer through `state_stage`)
     pub host_arena: std::rc::Rc<std::cell::RefCell<Arena>>,
     /// oracle calibration: emulate llama.cpp CPU attention rounding (AUX_EMU=1)
     pub emu: bool,
@@ -1161,6 +1162,12 @@ pub struct Engine {
     /// L-025 F-B: staging for the one in-flight deferred snapshot; separate from `dsnap_stage` so a restore
     /// or a blocking checkpoint cannot reuse the DMA destination while the worker's copy is still pending.
     dsnap_pending_stage: std::cell::RefCell<Option<Slice>>,
+    /// Hybrid-cache overhaul: one reusable staging buffer for **all** trimmed-state / QSA-snapshot traffic
+    /// (state save/restore and QSA save/restore never overlap: GPU ops are serialized on `&Engine`), so the
+    /// pinned GTT footprint of checkpointing is a single grow-only buffer instead of per-snapshot arena chunks.
+    /// CPU-cached (`Place::Readback`): both the DMA-out read and the DMA-in write run through cached RAM.
+    state_stage_arena: std::cell::RefCell<Arena>,
+    state_stage: std::cell::RefCell<Option<Slice>>,
     /// L-027: a recorded-but-not-submitted seal CB, and whether the current round is a device handoff
     pending_seal: Option<Rec>,
     handoff_active: bool,
@@ -1204,19 +1211,69 @@ pub struct PendingSnap {
 /// L-021: a host copy of one sequence's QSA indexer stream (complete block keys + the raw hidden tail).
 /// Kept per sequence (and per checkpoint) so a fork / cold attach / unpark can re-arm a resident slot
 /// without a dense pass over the host-resident KV pool. `nblk` is the number of 4-token blocks copied.
+/// The bytes live in **pageable** host RAM (`Vec<u8>`, freed by `Drop`): the device transfer runs through the
+/// engine's reusable staging slice, so snapshots never pin GTT and can't leak the bump arena.
 #[derive(Clone)]
 pub struct QsaSnap {
     pub pos: usize,
     pub nblk: usize,
-    /// Allocated block capacity of `keys` (allows recycling into `Kv::qsa_free` without leaking `host_arena`).
-    pub cap_nblk: usize,
-    pub keys: Slice,
-    pub tail: Slice,
+    /// `QSA_NFULL * nblk * QSA_DIDX * 2` f16 block keys, layer-major
+    pub keys: Vec<u8>,
+    /// `QSA_NFULL * QSA_TAIL * QSA_NEMBD * 4` f32 raw hidden tail (1.125 MiB), layer-major
+    pub tail: Vec<u8>,
+}
+
+impl QsaSnap {
+    /// Pageable bytes held by this snapshot (for the state byte budget).
+    pub fn byte_len(&self) -> usize {
+        self.keys.len() + self.tail.len()
+    }
 }
 
 impl Clone for DraftSnap {
     fn clone(&self) -> DraftSnap {
         DraftSnap { pos: self.pos, bytes: self.bytes.clone() }
+    }
+}
+
+/// The hybrid-cache overhaul: a window-trimmed copy of one sequence's state at frontier `pos`, living in
+/// **pageable** host RAM (one `Vec<u8>`, freed by `Drop`: no pinned GTT, no fixed slot pool, no starvation).
+/// The packed staging layout is produced / consumed by `Engine::state_regions`:
+/// `[swa window | conv 3.66 MiB | tail sink + live cells]`; the sealed frontiers ride along as a field.
+#[derive(Debug)]
+pub struct StateSnap {
+    pub pos: usize,
+    /// live SWA ring cells per plane: `pos.min(hp.window)`
+    pub n_swa: usize,
+    /// first live KVarN cycling tail position (`max(min sealed, 128)`); live cells cover `[start, start + len)`
+    pub tail_start: usize,
+    pub tail_len: usize,
+    /// sealed frontiers of the 8 full-attention slots (device-visible BAR copy)
+    pub sealed: [u32; 8],
+    pub bytes: Vec<u8>,
+}
+
+impl StateSnap {
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+/// The conv-only rewind checkpoint of a resident sequence (`Kv::checkpoint_short`): everything that a same-slot
+/// rollback of at most `RING - window` positions cannot recompute in place.
+#[derive(Debug)]
+pub struct ShortSnap {
+    pub pos: usize,
+    /// all 48 slot conv states (3.66 MiB)
+    pub conv: Vec<u8>,
+    pub sealed: [u32; 8],
+    /// QSA hidden tail (1.125 MiB) when the stream was armed at a non-block-aligned `pos`
+    pub qsa_tail: Option<Vec<u8>>,
+}
+
+impl ShortSnap {
+    pub fn byte_len(&self) -> usize {
+        self.conv.len() + 8 * 4 + self.qsa_tail.as_ref().map_or(0, |t| t.len())
     }
 }
 
@@ -2543,7 +2600,7 @@ impl Engine {
         let card = Card::new(&inst, pci, &model, nres, pool_pages, draft, mmproj, target_ctx)?;
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
         let emu = std::env::var("AUX_EMU").is_ok_and(|v| v == "1");
-        Ok(Engine { host_arena: std::rc::Rc::new(std::cell::RefCell::new(Arena::new(Place::Host, 0))), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None, dseq: None, ddlen: 0, dsnap_stage: Default::default(), dsnap_pending_stage: Default::default(), pending_seal: None, handoff_active: false })
+        Ok(Engine { host_arena: std::rc::Rc::new(std::cell::RefCell::new(Arena::new(Place::Host, 0))), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None, dseq: None, ddlen: 0, dsnap_stage: Default::default(), dsnap_pending_stage: Default::default(), state_stage_arena: std::cell::RefCell::new(Arena::new(Place::Readback, 0)), state_stage: Default::default(), pending_seal: None, handoff_active: false })
     }
 
     pub fn page_bytes(&self) -> usize {
@@ -2949,7 +3006,7 @@ impl Engine {
             // n <= 116 (decode rows and small tail chunks; bigger visits keep the prefill shape).
             // CHERRY_QSA_KB=0 pins the old shape everywhere.
             let sliced = k.n <= 116 && std::env::var("CHERRY_QSA_KB").map_or(true, |v| v != "0");
-            let push = Push::new().p(b.nrm[1].addr).p(qs.kt.addr).p(qs.kc.addr).p(qs.w.addr).p(k.tick).u(qs.nblk).p(qs.kps.addr);
+            let push = Push::new().p(nrm[1]).p(qs.kt.addr).p(qs.kc.addr).p(qs.w.addr).p(k.tick).u(qs.nblk).p(qs.kps.addr);
             // epoch A tail: the KBs partials (sliced decode shape) or the prefill-shape KB; plus
             // qsa_q (reads nrm[0], writes qi: independent of qkvr and the append chain)
             if sliced {
@@ -2962,7 +3019,7 @@ impl Engine {
             if qchain {
                 // qsa_q: raw GEMV, grid (16, 2, 1) = 32 workgroups x 16 slots/WG = 512 slots (RMS folded into qsa_score)
                 let pq = g.pipe("qsa_q", &[i as u32])?;
-                let pushq = Push::new().p(b.nrm[0].addr).p(qs.qi.addr + (i as u64) * (8 * 512 * 4)).p(qs.w.addr).p(k.tick).u(k.n as u32);
+                let pushq = Push::new().p(nrm[0]).p(qs.qi.addr + (i as u64) * (8 * 512 * 4)).p(qs.w.addr).p(k.tick).u(k.n as u32);
                 rec.dispatch(g, &pq, &pushq, (16, 2, 1));
             }
             if attn_ep {
@@ -3091,7 +3148,7 @@ impl Engine {
                 // (P2 3b: with the epoch layout on, qsa_q rode epoch A above - see qchain)
                 if !attn_ep {
                     let pq = g.pipe("qsa_q", &[i as u32])?;
-                    let push = Push::new().p(b.nrm[0].addr).p(qi).p(qs.w.addr).p(k.tick).u(ncap);
+                    let push = Push::new().p(nrm[0]).p(qi).p(qs.w.addr).p(k.tick).u(ncap);
                     rec.dispatch(g, &pq, &push, (16, 2, 1));
                 }
                 let ps = g.pipe("qsa_score", &[i as u32])?;
@@ -4398,6 +4455,12 @@ impl Engine {
                 rec.dispatch(g, &hp2, &push, (1, 1, 1));
             }
         }
+        // L-027: logits / candidates land in the cached host-visible readback arena; without a
+        // device->host memory barrier the copy writes may still sit in the GPU L2 when the fence
+        // signals, and the post-wait `Slice::read` then returns stale lines (the same barrier the
+        // drafter snapshot and `read_back` have always issued). Every host byte the engine reads
+        // after a pass fence (selftest parity, serve sampling) rides this barrier.
+        rec.host_barrier(g);
         rec.end(g)?;
         Ok(())
     }
@@ -4593,71 +4656,98 @@ impl Engine {
         }
     }
 
-    /// L-021: allocate host buffers for a snapshot of the prefix ending at `pos`. The arena is the
-    /// engine's host arena; it is passed in because KV state moves hold only a `&Engine`.
-    pub fn qsa_alloc_snap(&self, pos: usize, host: &mut Arena) -> Result<QsaSnap> {
-        let q = self.card.qsa.as_ref().ok_or_else(|| anyhow::anyhow!("qsa buffers absent (--qsa not given)"))?;
-        let nblk = (pos / crate::qsa::QSA_BLK).min(q.nblk as usize);
-        let keys = host.alloc(&self.card.g, crate::qsa::QSA_NFULL * nblk * crate::qsa::QSA_DIDX * 2)?;
-        let tail = host.alloc(&self.card.g, crate::qsa::QSA_NFULL * crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD * 4)?;
-        Ok(QsaSnap { pos, nblk, cap_nblk: nblk, keys, tail })
-    }
-
-    /// L-021: save resident slot `res`'s indexer keys / hidden tail into `snap` (device -> host).
-    pub fn qsa_save(&self, res: usize, snap: &QsaSnap) -> Result<()> {
+    /// L-021 / hybrid-cache overhaul: snapshot resident slot `res`'s indexer stream at `pos` into a fresh
+    /// **pageable** `QsaSnap` (`QSA_NFULL * nblk * QSA_DIDX * 2` block keys + the full 1.125 MiB hidden tail):
+    /// one batched device -> staging submission, then a memcpy out. Freeing the snapshot is a plain `Drop` —
+    /// no pinned GTT and no bump-arena recycling needed.
+    pub fn qsa_save_snap(&self, res: usize, pos: usize) -> Result<QsaSnap> {
         let c = &self.card;
         let q = c.qsa.as_ref().ok_or_else(|| anyhow::anyhow!("qsa buffers absent (--qsa not given)"))?;
-        ensure!(res < c.nres && snap.nblk <= q.nblk as usize, "bad QSA snapshot geometry (res {res}, {} blocks)", snap.nblk);
+        let nblk = (pos / crate::qsa::QSA_BLK).min(q.nblk as usize);
+        ensure!(res < c.nres && nblk <= q.nblk as usize, "bad QSA snapshot geometry (res {res}, {nblk} blocks)");
+        let kdev = q.nblk as usize * crate::qsa::QSA_DIDX * 2;
+        let khl = nblk * crate::qsa::QSA_DIDX * 2;
+        let khos = crate::qsa::QSA_NFULL * khl;
+        let tend = crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD * 4;
+        let ktot = crate::qsa::QSA_NFULL * tend;
+        let stage = self.state_stage(khos + ktot)?;
         let mut rec = Rec::new(&c.g, false)?;
         rec.begin(&c.g, false)?;
-        let kdev = q.nblk as usize * crate::qsa::QSA_DIDX * 2;
-        let khos = snap.nblk * crate::qsa::QSA_DIDX * 2;
-        let tend = crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD * 4;
         unsafe {
             for i in 0..crate::qsa::QSA_NFULL {
-                if khos != 0 {
-                    let r = [vk::BufferCopy::default()
-                        .src_offset((q.kc.off + (res * crate::qsa::QSA_NFULL + i) * kdev) as u64)
-                        .dst_offset((snap.keys.off + i * khos) as u64)
-                        .size(khos as u64)];
-                    c.g.device.cmd_copy_buffer(rec.cb, q.kc.buf, snap.keys.buf, &r);
+                if khl != 0 {
+                    c.g.device.cmd_copy_buffer(
+                        rec.cb,
+                        q.kc.buf,
+                        stage.buf,
+                        &[vk::BufferCopy::default()
+                            .src_offset((q.kc.off + (res * crate::qsa::QSA_NFULL + i) * kdev) as u64)
+                            .dst_offset((stage.off + i * khl) as u64)
+                            .size(khl as u64)],
+                    );
                 }
-                let r = [vk::BufferCopy::default()
-                    .src_offset((q.kt.off + (res * crate::qsa::QSA_NFULL + i) * tend) as u64)
-                    .dst_offset((snap.tail.off + i * tend) as u64)
-                    .size(tend as u64)];
-                c.g.device.cmd_copy_buffer(rec.cb, q.kt.buf, snap.tail.buf, &r);
+                c.g.device.cmd_copy_buffer(
+                    rec.cb,
+                    q.kt.buf,
+                    stage.buf,
+                    &[vk::BufferCopy::default()
+                        .src_offset((q.kt.off + (res * crate::qsa::QSA_NFULL + i) * tend) as u64)
+                        .dst_offset((stage.off + khos + i * tend) as u64)
+                        .size(tend as u64)],
+                );
             }
         }
-        self.submit_rec(&mut rec)
+        self.submit_rec(&mut rec)?;
+        Ok(QsaSnap { pos, nblk, keys: stage.read::<u8>(0, khos), tail: stage.read::<u8>(khos, ktot) })
     }
 
-    /// L-021: restore a saved indexer stream into resident slot `res` (host -> device) and arm it at
-    /// `snap.pos`. This is the re-arm path for fork / cold attach / unpark; the dense-pass refusal in
-    /// `segment_cb` stays in force because no pass ever needs to read a host pool densely.
+    /// L-021: restore a saved indexer stream into resident slot `res` (pageable Vecs -> staging -> device)
+    /// and arm it at `snap.pos`. This is the re-arm path for fork / cold attach / unpark; the dense-pass
+    /// refusal in `segment_cb` stays in force because no pass ever needs to read a host pool densely.
     pub fn qsa_restore(&self, res: usize, snap: &QsaSnap) -> Result<()> {
         let c = &self.card;
         let q = c.qsa.as_ref().ok_or_else(|| anyhow::anyhow!("qsa buffers absent (--qsa not given)"))?;
-        ensure!(res < c.nres && snap.nblk <= q.nblk as usize, "bad QSA snapshot geometry (res {res}, {} blocks)", snap.nblk);
+        let khl = snap.nblk * crate::qsa::QSA_DIDX * 2;
+        let khos = crate::qsa::QSA_NFULL * khl;
+        let tend = crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD * 4;
+        let ktot = crate::qsa::QSA_NFULL * tend;
+        ensure!(
+            res < c.nres && snap.nblk <= q.nblk as usize && snap.keys.len() == khos && snap.tail.len() == ktot,
+            "bad QSA snapshot geometry (res {res}, {} blocks, {} + {} B)",
+            snap.nblk,
+            snap.keys.len(),
+            snap.tail.len()
+        );
+        let kdev = q.nblk as usize * crate::qsa::QSA_DIDX * 2;
+        let stage = self.state_stage(khos + ktot)?;
+        if khos != 0 {
+            stage.write(0, &snap.keys);
+        }
+        stage.write(khos, &snap.tail);
         let mut rec = Rec::new(&c.g, false)?;
         rec.begin(&c.g, false)?;
-        let kdev = q.nblk as usize * crate::qsa::QSA_DIDX * 2;
-        let khos = snap.nblk * crate::qsa::QSA_DIDX * 2;
-        let tend = crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD * 4;
         unsafe {
             for i in 0..crate::qsa::QSA_NFULL {
-                if khos != 0 {
-                    let r = [vk::BufferCopy::default()
-                        .src_offset((snap.keys.off + i * khos) as u64)
-                        .dst_offset((q.kc.off + (res * crate::qsa::QSA_NFULL + i) * kdev) as u64)
-                        .size(khos as u64)];
-                    c.g.device.cmd_copy_buffer(rec.cb, snap.keys.buf, q.kc.buf, &r);
+                if khl != 0 {
+                    c.g.device.cmd_copy_buffer(
+                        rec.cb,
+                        stage.buf,
+                        q.kc.buf,
+                        &[vk::BufferCopy::default()
+                            .src_offset((stage.off + i * khl) as u64)
+                            .dst_offset((q.kc.off + (res * crate::qsa::QSA_NFULL + i) * kdev) as u64)
+                            .size(khl as u64)],
+                    );
                 }
-                let r = [vk::BufferCopy::default()
-                    .src_offset((snap.tail.off + i * tend) as u64)
-                    .dst_offset((q.kt.off + (res * crate::qsa::QSA_NFULL + i) * tend) as u64)
-                    .size(tend as u64)];
-                c.g.device.cmd_copy_buffer(rec.cb, snap.tail.buf, q.kt.buf, &r);
+                c.g.device.cmd_copy_buffer(
+                    rec.cb,
+                    stage.buf,
+                    q.kt.buf,
+                    &[vk::BufferCopy::default()
+                        .src_offset((stage.off + khos + i * tend) as u64)
+                        .dst_offset((q.kt.off + (res * crate::qsa::QSA_NFULL + i) * tend) as u64)
+                        .size(tend as u64)],
+                );
             }
         }
         self.submit_rec(&mut rec)?;
@@ -4665,6 +4755,63 @@ impl Engine {
         self.card.qsa_disarmed[res].set(false);
         if std::env::var("CHERRY_QSA_LOG").is_ok() {
             eprintln!("qsa: res {res} re-armed from a {}-token snapshot", snap.pos);
+        }
+        // L-027 parity diagnostic (CHERRY_QSA_LOG / CHERRY_QSA_VERIFY): read the restored stream back and
+        // assert it matches the snapshot byte-for-byte. `selftest --filter ckpt` under `--qsa` reproduces a
+        // bit-exact prefix (263 steps) then a divergent full-rewind replay; this check splits the two
+        // candidate causes - a restore that did not land (copy geometry / staging / submit) vs a faithful
+        // restore whose divergence lives downstream (re-append / select / gather).
+        if std::env::var("CHERRY_QSA_LOG").is_ok() || std::env::var("CHERRY_QSA_VERIFY").is_ok() {
+            let mut rec = Rec::new(&c.g, false)?;
+            rec.begin(&c.g, false)?;
+            unsafe {
+                for i in 0..crate::qsa::QSA_NFULL {
+                    if khl != 0 {
+                        c.g.device.cmd_copy_buffer(
+                            rec.cb,
+                            q.kc.buf,
+                            stage.buf,
+                            &[vk::BufferCopy::default()
+                                .src_offset((q.kc.off + (res * crate::qsa::QSA_NFULL + i) * kdev) as u64)
+                                .dst_offset((stage.off + i * khl) as u64)
+                                .size(khl as u64)],
+                        );
+                    }
+                    c.g.device.cmd_copy_buffer(
+                        rec.cb,
+                        q.kt.buf,
+                        stage.buf,
+                        &[vk::BufferCopy::default()
+                            .src_offset((q.kt.off + (res * crate::qsa::QSA_NFULL + i) * tend) as u64)
+                            .dst_offset((stage.off + khos + i * tend) as u64)
+                            .size(tend as u64)],
+                    );
+                }
+            }
+            self.submit_rec(&mut rec)?;
+            let back_k = stage.read::<u8>(0, khos);
+            let back_t = stage.read::<u8>(khos, ktot);
+            if let Some(o) = back_k.iter().zip(snap.keys.iter()).position(|(a, b)| a != b) {
+                let (layer, blk, byte) = (o / khl.max(1), (o % khl.max(1)) / 256, o % 256);
+                anyhow::bail!(
+                    "qsa: restore verify FAILED res {res}: layer {layer} block {blk} byte {byte} want {:02x} got {:02x} ({} blocks, frontier {})",
+                    snap.keys[o],
+                    back_k[o],
+                    snap.nblk,
+                    self.card.qsa_frontier[res].get()
+                );
+            }
+            if let Some(o) = back_t.iter().zip(snap.tail.iter()).position(|(a, b)| a != b) {
+                anyhow::bail!(
+                    "qsa: restore verify FAILED res {res}: tail layer {} slot {} byte {} want {:02x} got {:02x}",
+                    o / tend,
+                    (o % tend) / (crate::qsa::QSA_NEMBD * 4),
+                    o % (crate::qsa::QSA_NEMBD * 4),
+                    snap.tail[o],
+                    back_t[o]
+                );
+            }
+            eprintln!("qsa: restore verify res {res} OK ({} + {ktot} B)", snap.keys.len());
         }
         Ok(())
     }
@@ -5880,99 +6027,387 @@ impl Engine {
         self.submit_rec(&mut rec)
     }
 
-    /// Bytes of one resident slot's sequence state (ring set + conv states + tail ring + sealed block).
+    /// Bytes of one resident slot's full sequence state (ring set + conv states + tail ring + sealed block).
+    /// Snapshots are **window-trimmed** (`save_state_snap`): this is the untrimmed device footprint, used for
+    /// budget / log sizing.
     pub fn state_bytes(&self) -> usize {
         let c = &self.card;
         40 * c.kvf.pair_bytes(RING) + 48 * 3 * CONV_C * 4 + c.kvf.ntslots() * 2 * c.tail_cap * 2048 + 8 * 4
     }
 
-    /// Copy resident slot `res`'s ring set, conv states, tail ring and sealed block to (`save`) or from host
-    /// memory `host`. The sealed block is host-visible BAR memory (restored directly on `save=false`).
-    pub fn copy_state(&self, res: usize, host: &Slice, save: bool) -> Result<()> {
-        let mut rec = Rec::new(&self.card.g, false)?;
-        rec.begin(&self.card.g, false)?;
-        self.record_state(&mut rec, res, host, save);
+    /// The shared CPU-cached staging slice for one trimmed-state / QSA transfer of `total` bytes; grow-only in
+    /// 4 MiB steps, so the pinned GTT a full serve session spends on checkpoint staging stays one buffer.
+    fn state_stage(&self, total: usize) -> Result<Slice> {
+        let mut st = self.state_stage.borrow_mut();
+        if st.as_ref().map_or(true, |s| s.bytes < total) {
+            let cap = total.next_multiple_of(4 << 20).max(8 << 20);
+            *st = Some(self.state_stage_arena.borrow_mut().alloc(&self.card.g, cap)?);
+        }
+        Ok(st.unwrap())
+    }
+
+    /// Pinned GTT the staging arena holds right now (startup log).
+    pub fn state_stage_bytes(&self) -> usize {
+        self.state_stage_arena.borrow().allocated
+    }
+
+    /// The largest same-slot rewind a conv-only (`Short`) checkpoint survives: appends past the checkpoint
+    /// write ring cells `[pos, pos + d) mod RING`; the live window at `pos` spans `hp.window` cells ending at
+    /// `pos`, so the first overwritten window cell appears at `d = RING - window` (RING's window-plus-slack
+    /// design, see the `RING` docs).
+    pub fn ring_slack(&self) -> usize {
+        RING - self.hp.window
+    }
+
+    /// Whether a same-slot rewind of `d` positions from `cpos` leaves the KVarN tail ring's live cells at
+    /// `cpos` intact: appends at `[cpos, cpos + d)` cycle through the same ring slots, overwriting the
+    /// checkpoint's cells only once `d` exceeds the slack between the live span (`tail_live`) and the cycle.
+    /// Sink cells (`pos < 128`) are pinned and never cycled. Without KVarN slots the question is moot.
+    pub fn tail_rewind_safe(&self, sealed: &[u32; 8], cpos: usize, d: usize) -> bool {
+        if self.card.kvf.ntslots() == 0 {
+            return true;
+        }
+        let (_, tl) = self.tail_live(sealed, cpos);
+        d <= self.card.tail_cap - 128 - tl
+    }
+
+    /// The KVarN tail cells a snapshot at frontier `pos` must keep, given the slot's `sealed` frontiers:
+    /// sink cells `0..min(pos, 128)` are always live (tile 0 is never sealed), and the cycling window
+    /// `[t0, t0 + len)` with `t0 = max(min(sealed over the KVarN slots), 128)`: attention reads positions
+    /// below `sealed[slot]` from the pool tiles and `[sealed[slot], pos)` from the f16 tail, so the smallest
+    /// frontier across the KVarN slots covers every slot's tail reads. Returns `(t0, len)`.
+    pub fn tail_live(&self, sealed: &[u32; 8], pos: usize) -> (usize, usize) {
+        let c = &self.card;
+        if c.kvf.ntslots() == 0 || pos == 0 {
+            return (0, 0);
+        }
+        let smin = (0..8usize)
+            .filter(|&s| c.kvf.kfull[s] >= 12)
+            .map(|s| sealed[s] as usize)
+            .min()
+            .unwrap_or(0);
+        let t0 = smin.max(128);
+        if pos <= t0 {
+            (t0, 0)
+        } else {
+            (t0, (pos - t0).min(c.tail_cap - 128))
+        }
+    }
+
+    /// (device buffer, device byte offset, staging byte offset, length) + total size of the staging layout of
+    /// the trimmed state of resident slot `res` at frontier `pos`:
+    /// - **SWA rings**: only the live window `[pos - n_swa, pos)` of each of the 40 layers. A plane stores 8
+    ///   kv-head blocks of RING cells (`kv.glsl::bat_data_f`) plus a scale region (`bat_scale_f`); the window
+    ///   wraps at most once, so every (plane, head, wrap-run) is one contiguous copy.
+    /// - **conv**: all 48 slot conv states, always full (3.66 MiB).
+    /// - **tail**: the sink cells `0..min(pos, 128)` and the cycling live window of `tail_live`.
+    /// The `sealed` block rides in the snapshot struct (host-visible BAR), not in the staging bytes.
+    fn state_regions(&self, res: usize, pos: usize, n_swa: usize, t0: usize, tlen: usize) -> (Vec<(ash::vk::Buffer, usize, usize, usize)>, usize) {
+        let c = &self.card;
+        let mut r: Vec<(ash::vk::Buffer, usize, usize, usize)> = vec![];
+        let mut h = 0usize;
+        let mut runs: Vec<(usize, usize)> = vec![];
+        if n_swa > 0 {
+            let c0 = (pos - n_swa) % RING;
+            let l1 = n_swa.min(RING - c0);
+            runs.push((c0, l1));
+            if l1 < n_swa {
+                runs.push((0, n_swa - l1));
+            }
+        }
+        let pair = c.kvf.pair_bytes(RING);
+        let kplane = RING * 8 * (fmt_cell(c.kvf.kswa) + fmt_sb(c.kvf.kswa));
+        for layer in 0..40usize {
+            let lbase = c.rings.off + res * (40 * pair) + layer * pair;
+            for (pbase, f) in [(lbase, c.kvf.kswa), (lbase + kplane, c.kvf.vswa)] {
+                let (cell, sb) = (fmt_cell(f), fmt_sb(f));
+                for kvh in 0..8usize {
+                    for &(rc, rl) in &runs {
+                        let len = rl * cell;
+                        r.push((c.rings.buf, pbase + (kvh * RING + rc) * cell, h, len));
+                        h += len;
+                    }
+                }
+                if sb > 0 {
+                    for kvh in 0..8usize {
+                        for &(rc, rl) in &runs {
+                            let len = rl * sb;
+                            r.push((c.rings.buf, pbase + RING * 8 * cell + (kvh * RING + rc) * sb, h, len));
+                            h += len;
+                        }
+                    }
+                }
+            }
+        }
+        let cper = 3 * CONV_C * 4;
+        for slot in 0..48usize {
+            r.push((c.conv.buf, c.conv.off + (slot * c.nres + res) * cper, h, cper));
+            h += cper;
+        }
+        let nts = c.kvf.ntslots();
+        if nts > 0 {
+            let tcap = c.tail_cap;
+            let nsink = pos.min(128);
+            let mut truns: Vec<(usize, usize)> = vec![];
+            if nsink > 0 {
+                truns.push((0, nsink));
+            }
+            if tlen > 0 {
+                let i0 = tail_idx(t0, tcap);
+                let l1 = tlen.min(tcap - i0);
+                truns.push((i0, l1));
+                if tlen > l1 {
+                    truns.push((128, tlen - l1));
+                }
+            }
+            for ts in 0..nts {
+                for kv in 0..2usize {
+                    let base = c.tail.off + ((res * nts + ts) * 2 + kv) * tcap * 2048;
+                    for &(ci, cl) in &truns {
+                        r.push((c.tail.buf, base + ci * 2048, h, cl * 2048));
+                        h += cl * 2048;
+                    }
+                }
+            }
+        }
+        (r, h)
+    }
+
+    /// Snapshot the trimmed state of resident slot `res` at frontier `pos` into pageable host RAM: one batched
+    /// device->staging submission, then a memcpy out. The bytes a dense / QSA pass can read again
+    /// (window rings, conv, live tail cells) are kept bit-exactly; stale cells (outside every read window)
+    /// are not worth paging over PCIe.
+    pub fn save_state_snap(&self, res: usize, pos: usize) -> Result<StateSnap> {
+        let c = &self.card;
+        ensure!(res < c.nres, "state snapshot of out-of-range res {res}");
+        let n_swa = pos.min(self.hp.window);
+        let sealed: [u32; 8] = {
+            let v = c.sealed.read::<u32>(res * 8, 8);
+            let mut a = [0u32; 8];
+            a.copy_from_slice(&v);
+            a
+        };
+        let (t0, tlen) = self.tail_live(&sealed, pos);
+        let (regions, total) = self.state_regions(res, pos, n_swa, t0, tlen);
+        let stage = self.state_stage(total)?;
+        let mut rec = Rec::new(&c.g, false)?;
+        rec.begin(&c.g, false)?;
+        unsafe {
+            for (dbuf, doff, hoff, len) in &regions {
+                c.g.device.cmd_copy_buffer(
+                    rec.cb,
+                    *dbuf,
+                    stage.buf,
+                    &[vk::BufferCopy::default().src_offset(*doff as u64).dst_offset((stage.off + hoff) as u64).size(*len as u64)],
+                );
+            }
+        }
+        self.submit_rec(&mut rec)?;
+        Ok(StateSnap { pos, n_swa, tail_start: t0, tail_len: tlen, sealed, bytes: stage.read::<u8>(0, total) })
+    }
+
+    /// Restore a trimmed snapshot into resident slot `res`: staging -> device in one submission, then the
+    /// sealed frontiers (host-visible BAR). The caller must have truncated / rolled the sequence's pool
+    /// pages to `snap.pos` first (`Kv::truncate`), so no live pool cell was rewritten past the frontier.
+    pub fn restore_state_snap(&self, res: usize, snap: &StateSnap) -> Result<()> {
+        let c = &self.card;
+        ensure!(res < c.nres, "state restore of out-of-range res {res}");
+        let (regions, total) = self.state_regions(res, snap.pos, snap.n_swa, snap.tail_start, snap.tail_len);
+        ensure!(total == snap.bytes.len(), "state snapshot size {} for pos {} (layout changed?)", snap.bytes.len(), snap.pos);
+        let stage = self.state_stage(total)?;
+        stage.write(0, &snap.bytes);
+        let mut rec = Rec::new(&c.g, false)?;
+        rec.begin(&c.g, false)?;
+        unsafe {
+            for (dbuf, doff, hoff, len) in &regions {
+                c.g.device.cmd_copy_buffer(
+                    rec.cb,
+                    stage.buf,
+                    *dbuf,
+                    &[vk::BufferCopy::default().src_offset((stage.off + hoff) as u64).dst_offset(*doff as u64).size(*len as u64)],
+                );
+            }
+        }
+        self.submit_rec(&mut rec)?;
+        c.sealed.write(res * 8, &snap.sealed);
+        Ok(())
+    }
+
+    /// The conv-only checkpoint of a **resident** sequence: the whole conv state (3.66 MiB) + the sealed
+    /// frontiers + the QSA hidden tail when the indexer stream is armed and `pos` straddles a 4-token block
+    /// (`pos % 4 != 0`: the straddling block's rows live only in the 16-slot `kt` ring, which any append
+    /// past `pos` overwrites). Valid for a same-slot rewind of at most `RING - window` positions
+    /// (`Kv::rollback`): the SWA rings' slack cells and the KVarN tail window are untouched by the rewind's
+    /// overwritten positions, so the live windows still hold the checkpoint's cells.
+    pub fn save_short_snap(&self, res: usize, pos: usize) -> Result<ShortSnap> {
+        let c = &self.card;
+        ensure!(res < c.nres, "short snapshot of out-of-range res {res}");
+        let cper = 3 * CONV_C * 4;
+        let total = 48 * cper;
+        let stage = self.state_stage(total)?;
+        let mut rec = Rec::new(&c.g, false)?;
+        rec.begin(&c.g, false)?;
+        unsafe {
+            for slot in 0..48usize {
+                c.g.device.cmd_copy_buffer(
+                    rec.cb,
+                    c.conv.buf,
+                    stage.buf,
+                    &[vk::BufferCopy::default()
+                        .src_offset((c.conv.off + (slot * c.nres + res) * cper) as u64)
+                        .dst_offset((stage.off + slot * cper) as u64)
+                        .size(cper as u64)],
+                );
+            }
+        }
+        self.submit_rec(&mut rec)?;
+        let conv = stage.read::<u8>(0, total);
+        let sealed: [u32; 8] = {
+            let v = c.sealed.read::<u32>(res * 8, 8);
+            let mut a = [0u32; 8];
+            a.copy_from_slice(&v);
+            a
+        };
+        let qsa_tail = if c.qsa.is_some() && self.qsa_stream(res).1 && pos % crate::qsa::QSA_BLK != 0 {
+            Some(self.qsa_tail_save(res)?)
+        } else {
+            None
+        };
+        Ok(ShortSnap { pos, conv, sealed, qsa_tail })
+    }
+
+    /// Rewind a resident slot's conv state (+ sealed frontiers and the QSA hidden tail when saved) in place:
+    /// the SWA rings, the KVarN tail ring, the pool pages and the QSA block keys stay as they are.
+    pub fn restore_short_snap(&self, res: usize, snap: &ShortSnap) -> Result<()> {
+        let c = &self.card;
+        ensure!(res < c.nres, "short restore of out-of-range res {res}");
+        let cper = 3 * CONV_C * 4;
+        let total = 48 * cper;
+        ensure!(snap.conv.len() == total, "short snapshot conv size {} != {total}", snap.conv.len());
+        let stage = self.state_stage(total)?;
+        stage.write(0, &snap.conv);
+        let mut rec = Rec::new(&c.g, false)?;
+        rec.begin(&c.g, false)?;
+        unsafe {
+            for slot in 0..48usize {
+                c.g.device.cmd_copy_buffer(
+                    rec.cb,
+                    stage.buf,
+                    c.conv.buf,
+                    &[vk::BufferCopy::default()
+                        .src_offset((stage.off + slot * cper) as u64)
+                        .dst_offset((c.conv.off + (slot * c.nres + res) * cper) as u64)
+                        .size(cper as u64)],
+                );
+            }
+        }
+        self.submit_rec(&mut rec)?;
+        c.sealed.write(res * 8, &snap.sealed);
+        if let Some(t) = &snap.qsa_tail {
+            self.qsa_tail_restore(res, t)?;
+        }
+        Ok(())
+    }
+
+    /// Copy the raw hidden tail of all indexers of resident slot `res` (device -> staging -> Vec).
+    fn qsa_tail_save(&self, res: usize) -> Result<Vec<u8>> {
+        let c = &self.card;
+        let q = c.qsa.as_ref().ok_or_else(|| anyhow::anyhow!("qsa buffers absent (--qsa not given)"))?;
+        let tend = crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD * 4;
+        let total = crate::qsa::QSA_NFULL * tend;
+        let stage = self.state_stage(total)?;
+        let mut rec = Rec::new(&c.g, false)?;
+        rec.begin(&c.g, false)?;
+        unsafe {
+            for i in 0..crate::qsa::QSA_NFULL {
+                c.g.device.cmd_copy_buffer(
+                    rec.cb,
+                    q.kt.buf,
+                    stage.buf,
+                    &[vk::BufferCopy::default()
+                        .src_offset((q.kt.off + (res * crate::qsa::QSA_NFULL + i) * tend) as u64)
+                        .dst_offset((stage.off + i * tend) as u64)
+                        .size(tend as u64)],
+                );
+            }
+        }
+        self.submit_rec(&mut rec)?;
+        Ok(stage.read::<u8>(0, total))
+    }
+
+    /// Copy a hidden tail Vec back into resident slot `res`'s indexers (Vec -> staging -> device).
+    fn qsa_tail_restore(&self, res: usize, bytes: &[u8]) -> Result<()> {
+        let c = &self.card;
+        let q = c.qsa.as_ref().ok_or_else(|| anyhow::anyhow!("qsa buffers absent (--qsa not given)"))?;
+        let tend = crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD * 4;
+        let total = crate::qsa::QSA_NFULL * tend;
+        ensure!(bytes.len() == total, "qsa tail size {} != {total}", bytes.len());
+        let stage = self.state_stage(total)?;
+        stage.write(0, bytes);
+        let mut rec = Rec::new(&c.g, false)?;
+        rec.begin(&c.g, false)?;
+        unsafe {
+            for i in 0..crate::qsa::QSA_NFULL {
+                c.g.device.cmd_copy_buffer(
+                    rec.cb,
+                    stage.buf,
+                    q.kt.buf,
+                    &[vk::BufferCopy::default()
+                        .src_offset((stage.off + i * tend) as u64)
+                        .dst_offset((q.kt.off + (res * crate::qsa::QSA_NFULL + i) * tend) as u64)
+                        .size(tend as u64)],
+                );
+            }
+        }
         self.submit_rec(&mut rec)
     }
 
-    /// Record the state regions of resident slot `res` (`copy_state`) into an open recorder.
-    fn record_state(&self, rec: &mut Rec, res: usize, host: &Slice, save: bool) {
-        let c = &self.card;
-        let rbytes = 40 * c.kvf.pair_bytes(RING);
-        let cper = 3 * CONV_C * 4;
-        let tbytes = c.kvf.ntslots() * 2 * c.tail_cap * 2048;
-        let sbytes = 8 * 4;
-        // (device buffer, device byte offset, host offset, length). index 0 rings, 1..=48 conv, 49 tail, 50 sealed
-        let mut regions: Vec<(ash::vk::Buffer, usize, usize, usize)> = vec![(c.rings.buf, c.rings.off + res * rbytes, 0usize, rbytes)];
-        for slot in 0..48 {
-            regions.push((c.conv.buf, c.conv.off + (slot * c.nres + res) * cper, rbytes + slot * cper, cper));
-        }
-        if tbytes > 0 {
-            regions.push((c.tail.buf, c.tail.off + res * tbytes, rbytes + 48 * cper, tbytes));
-        }
-        regions.push((c.sealed.buf, c.sealed.off + res * sbytes, rbytes + 48 * cper + tbytes, sbytes));
-        let host_buf = host.buf;
-        for (dbuf, doff, hoff, len) in regions.into_iter() {
-            let r = [vk::BufferCopy::default()
-                .src_offset(if save { doff } else { host.off + hoff } as u64)
-                .dst_offset(if save { host.off + hoff } else { doff } as u64)
-                .size(len as u64)];
-            unsafe {
-                if save {
-                    self.card.g.device.cmd_copy_buffer(rec.cb, dbuf, host_buf, &r)
-                } else {
-                    self.card.g.device.cmd_copy_buffer(rec.cb, host_buf, dbuf, &r)
-                }
-            };
-        }
-    }
-
     /// One batched host <-> device transfer (L-011 C2): page copies `pages` (pool page id -> its host slice,
-    /// which may live in different arena chunks: one copy command per distinct buffer) plus optionally the state
-    /// of resident slot `state.0` (`state.1` = its host slice), all recorded into **a single command buffer
-    /// with a single fence**. `save` = device to host.
-    pub fn copy_pages_state(&self, pages: &[(u32, Slice)], state: Option<(usize, &Slice)>, save: bool) -> Result<()> {
+    /// which may live in different arena chunks: one copy command per distinct buffer), recorded into
+    /// **a single command buffer with a single fence**. `save` = device to host. Sequence *state* moves run
+    /// through the trimmed snapshots (`save_state_snap` / `restore_state_snap`).
+    pub fn copy_pages_state(&self, pages: &[(u32, Slice)], save: bool) -> Result<()> {
         let c = &self.card;
         let g = &c.g;
-        if pages.is_empty() && state.is_none() {
+        if pages.is_empty() {
             return Ok(());
         }
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
-        if !pages.is_empty() {
-            let pb = c.page_bytes;
-            let mut bufs: Vec<(ash::vk::Buffer, Vec<vk::BufferCopy>)> = vec![];
-            for &(pg, ref hs) in pages {
-                let d = (c.pool.off + pg as usize * pb) as u64;
-                let r = vk::BufferCopy::default().size(pb as u64);
-                let r = if save {
-                    r.src_offset(d).dst_offset(hs.off as u64)
+        let pb = c.page_bytes;
+        let mut bufs: Vec<(ash::vk::Buffer, Vec<vk::BufferCopy>)> = vec![];
+        for &(pg, ref hs) in pages {
+            let d = (c.pool.off + pg as usize * pb) as u64;
+            let r = vk::BufferCopy::default().size(pb as u64);
+            let r = if save {
+                r.src_offset(d).dst_offset(hs.off as u64)
+            } else {
+                r.src_offset(hs.off as u64).dst_offset(d)
+            };
+            match bufs.iter_mut().find(|(b, _)| *b == hs.buf) {
+                Some((_, regs)) => regs.push(r),
+                None => bufs.push((hs.buf, vec![r])),
+            }
+        }
+        unsafe {
+            for (hbuf, regs) in &bufs {
+                if save {
+                    g.device.cmd_copy_buffer(rec.cb, c.pool.buf, *hbuf, regs)
                 } else {
-                    r.src_offset(hs.off as u64).dst_offset(d)
-                };
-                match bufs.iter_mut().find(|(b, _)| *b == hs.buf) {
-                    Some((_, regs)) => regs.push(r),
-                    None => bufs.push((hs.buf, vec![r])),
+                    g.device.cmd_copy_buffer(rec.cb, *hbuf, c.pool.buf, regs)
                 }
             }
-            unsafe {
-                for (hbuf, regs) in &bufs {
-                    if save {
-                        g.device.cmd_copy_buffer(rec.cb, c.pool.buf, *hbuf, regs)
-                    } else {
-                        g.device.cmd_copy_buffer(rec.cb, *hbuf, c.pool.buf, regs)
-                    }
-                }
-            };
-        }
-        if let Some((res, hs)) = state {
-            self.record_state(&mut rec, res, hs, save);
-        }
+        };
         self.submit_rec(&mut rec)
     }
 
     fn submit_rec(&self, rec: &mut Rec) -> Result<()> {
         let g = &self.card.g;
+        // L-027: every caller of this helper reads the staging / readback slice on the host right
+        // after the wait (QSA + state snapshots, the restore verify). Device writes must be made
+        // host-visible before the fence (the barrier the drafter path already issues), or the
+        // post-wait memcpy reads stale GPU-L2 lines and a snapshot silently captures old bytes.
+        rec.host_barrier(g);
         rec.end(g)?;
         let f = g.fence()?;
         gpu::submit(g, g.cq, rec.cb, f)?;

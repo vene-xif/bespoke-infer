@@ -230,6 +230,176 @@ fn check_ctx(e: &Rc<RefCell<Engine>>, len: usize, steps: usize) -> Result<usize>
     Ok(fails)
 }
 
+/// Hybrid-cache overhaul parity (`selftest --filter ckpt`): `Short` (conv-only) and `Full` (trimmed-state)
+/// checkpoints coexist on one resident sequence; the cheap rewind must win while eligible, fall away exactly
+/// past its slack (same positions then restored through the `Full`), and a detach (zero-copy through the
+/// end-of-turn checkpoint) + attach into **another** slot must stay bit-identical too. Env-driven modes
+/// (`--qsa`, `--ram-kv`, dense) all have to pass: the test just asserts bit-exactness of every re-feed.
+pub fn check_ckpt(model: &std::path::Path, device: &str) -> Result<()> {
+    let e = Rc::new(RefCell::new(Engine::new(model, device, 2, None)?));
+    let mut fails = 0usize;
+    let mut ck = |name: &str, pass: bool, extra: String| {
+        if !pass {
+            fails += 1;
+        }
+        println!("ckpt: {name}: bit-identical {pass}{extra}")
+    };
+    let slack = e.borrow().ring_slack(); // RING - window (1056): the Short rewind ceiling
+    let a1 = 2800usize;
+    let npages = (a1 + 2 * slack + 2200).div_ceil(256);
+    anyhow::ensure!(npages + 8 <= e.borrow().npages(), "pool too small for the ckpt test (need {npages})");
+    let toks = synth_tokens(a1, 0xc0cafe);
+    let mut kv = Kv::new(e.clone(), 2, 8, 64)?;
+    kv.ckpts_per_seq = 6;
+    kv.short_per_seq = 8;
+    let s = kv.new_seq();
+    kv.attach(&e.borrow(), s, 0)?;
+    e.borrow_mut().reset_res(0)?; // fresh slot: zero conv state + rings
+    prefill(&mut e.borrow_mut(), &mut kv, s, &toks, a1, 512)?;
+    kv.checkpoint_short(&e.borrow(), s)?; // S1 at a1 (no Full exists yet)
+    anyhow::ensure!(kv.seq(s).ckpts.iter().any(|c| c.pos == a1 && !c.kind.is_full()), "S1 missing");
+
+    // 1. cheap rewind well inside the slack: Short path, re-feed must match
+    let d1 = 100usize;
+    let base = decode(&mut e.borrow_mut(), &mut kv, s, d1, 0xa1)?;
+    anyhow::ensure!(kv.best_rewind(&e.borrow(), s, a1) == Some(a1), "S1 not eligible for a {d1}-step rewind");
+    anyhow::ensure!(kv.rollback(&e.borrow(), s, a1)? == a1);
+    let got = decode(&mut e.borrow_mut(), &mut kv, s, d1, 0xa1)?;
+    if !ident(&base, &got) {
+        report_diff("short-d100", &base, &got);
+    }
+    ck("short rewind d=100 + re-feed", ident(&base, &got), String::new());
+
+    // 2. a `Full` at the current length (it subsumes any `Short` at the same position)
+    let p0 = a1 + d1;
+    kv.checkpoint(&e.borrow(), s)?;
+    anyhow::ensure!(kv.seq(s).ckpts.iter().any(|c| c.pos == p0 && c.kind.is_full()), "F at {p0} missing");
+    anyhow::ensure!(!kv.seq(s).ckpts.iter().any(|c| c.pos == p0 && !c.kind.is_full()), "a Short survived the Full at the same pos");
+
+    // 3. beyond the Short slack (d = 1057): the Short must NOT be usable; the `Full` restore must be exact
+    let d2 = slack + 1;
+    // L-027 parity diagnostics (CHERRY_QSA_VERIFY only): the full-stream kc/kt byte A/B, plus an early
+    // probe after the replay's first four steps — exactly when block p0/4, the first block appended
+    // AFTER a rewind, completes. Comparing (a) the kt ring rows that pass consumed and (b) that block's
+    // kc bytes splits the failure: ring differs ⇒ KT/ring path; ring equal, key differs ⇒ the key kernel
+    // saw different inputs; both equal ⇒ the divergence enters only later (select / gather).
+    let probe = std::env::var("CHERRY_QSA_VERIFY").is_ok() && e.borrow().qsa_enabled();
+    let res = kv.res_of(s).expect("resident");
+    let mut kb_probe: Option<crate::engine::QsaSnap> = None;
+    let mut kg_probe: Option<crate::engine::QsaSnap> = None;
+    let mut kb_front = (0u32, false);
+    // `synth_tokens` is a seeded LCG: decode(4) followed by decode(d2-4) emits the exact same stream.
+    let base2 = if probe {
+        let mut a = decode(&mut e.borrow_mut(), &mut kv, s, 4, 0xb2)?;
+        kb_probe = Some(e.borrow().qsa_save_snap(res, p0 + 4)?);
+        kb_front = e.borrow().qsa_stream(res);
+        a.extend(decode(&mut e.borrow_mut(), &mut kv, s, d2 - 4, 0xb2)?);
+        a
+    } else {
+        decode(&mut e.borrow_mut(), &mut kv, s, d2, 0xb2)?
+    };
+    let kc_base = if e.borrow().qsa_enabled() {
+        Some(e.borrow().qsa_save_snap(res, p0 + d2)?)
+    } else {
+        None
+    };
+    anyhow::ensure!(kv.best_rewind(&e.borrow(), s, p0) == Some(p0) || kv.best_rewind(&e.borrow(), s, p0) == Some(a1), "no rewind beyond the slack");
+    let back = kv.rollback(&e.borrow(), s, p0)?;
+    anyhow::ensure!(back == p0, "the Full at {p0} must win the rewind at depth {d2} (got {back})");
+    let mut kg_front = (0u32, false);
+    let got2 = if probe {
+        let mut a = decode(&mut e.borrow_mut(), &mut kv, s, 4, 0xb2)?;
+        kg_probe = Some(e.borrow().qsa_save_snap(res, p0 + 4)?);
+        kg_front = e.borrow().qsa_stream(res);
+        a.extend(decode(&mut e.borrow_mut(), &mut kv, s, d2 - 4, 0xb2)?);
+        a
+    } else {
+        decode(&mut e.borrow_mut(), &mut kv, s, d2, 0xb2)?
+    };
+    if std::env::var("CHERRY_QSA_VERIFY").is_ok() {
+        let slot = crate::qsa::QSA_NEMBD * 4;
+        let blk = crate::qsa::QSA_DIDX * 2;
+        if let (Some(kb), Some(kg)) = (&kb_probe, &kg_probe) {
+            let b0 = (p0 / crate::qsa::QSA_BLK) * blk;
+            // Slot comparability: KT rewrites slot `r & 15` for every appended row before any block
+            // straddles it, so slots covering rows [p0, p0+4) (the replay's KT writes) and rows
+            // [p0-12, p0) (the restore's writes) are meaningful; slots holding older rows are stale
+            // in both streams and legitimately differ.
+            let r0 = (p0 - crate::qsa::QSA_TAIL) & 15;
+            let mut diff = String::new();
+            for sl in r0..crate::qsa::QSA_TAIL as usize {
+                if kb.tail[sl * slot..(sl + 1) * slot] != kg.tail[sl * slot..(sl + 1) * slot] {
+                    diff.push(' ');
+                    diff.push_str(&sl.to_string());
+                }
+            }
+            eprintln!(
+                "ckpt: qsa probe@{}: ring{} (slots {}..15 comparable) kc[{}] {} (ref frontier {} armed {}, replay frontier {} armed {})",
+                p0 + 4,
+                if diff.is_empty() { " equal" } else { " DIFFERS slots" },
+                r0,
+                p0 / crate::qsa::QSA_BLK,
+                if kb.keys[b0..b0 + blk] == kg.keys[b0..b0 + blk] { "equal" } else { "DIFFERS" },
+                kb_front.0,
+                kb_front.1,
+                kg_front.0,
+                kg_front.1,
+            );
+        }
+        if let Some(kb) = &kc_base {
+            let kg = e.borrow().qsa_save_snap(res, p0 + d2)?;
+            let khl = kg.nblk * crate::qsa::QSA_DIDX * 2;
+            let tend = crate::qsa::QSA_TAIL * crate::qsa::QSA_NEMBD * 4;
+            for (tag, x, y, ls, us) in [
+                ("kc", &kb.keys, &kg.keys, khl, crate::qsa::QSA_DIDX * 2),
+                ("kt", &kb.tail, &kg.tail, tend, slot),
+            ] {
+                match x.iter().zip(y.iter()).position(|(a, b)| a != b) {
+                    None => eprintln!("ckpt: qsa {tag} identical over the replay ({} B)", x.len()),
+                    Some(o) => eprintln!("ckpt: qsa {tag} DIVERGES: layer {} unit {} byte {}", o / ls.max(1), (o % ls.max(1)) / us, o % us),
+                }
+            }
+        }
+    }
+    if !ident(&base2, &got2) {
+        report_diff("full-d1057", &base2, &got2);
+    }
+    ck("full rewind d=1057 (Short expired) + re-feed", ident(&base2, &got2), String::new());
+
+    // 4. a fresh `Short` taken deep in the sequence (its slack measured from a `Full`-restored base) must
+    // rewind bit-exactly on the cheap path
+    kv.checkpoint_short(&e.borrow(), s)?; // S3 at p0 + 1057
+    let p3 = p0 + d2;
+    let base3 = decode(&mut e.borrow_mut(), &mut kv, s, 64, 0xc3)?;
+    anyhow::ensure!(kv.rollback(&e.borrow(), s, p3)? == p3, "S3 must rewind to {p3}");
+    let got3 = decode(&mut e.borrow_mut(), &mut kv, s, 64, 0xc3)?;
+    if !ident(&base3, &got3) {
+        report_diff("short-boundary", &base3, &got3);
+    }
+    ck("short checkpoint at depth boundary + re-feed", ident(&base3, &got3), String::new());
+
+    // 5. zero-copy detach through the end-of-turn `Full` + attach into the *other* slot: every Short dies,
+    // the state rides `dstate`, and decoding on the new slot must match the old slot's stream exactly
+    let pt = p3 + 64;
+    kv.checkpoint(&e.borrow(), s)?; // Full checkpoint at pt (the rollback target after cross-slot attach)
+    let ref4 = decode(&mut e.borrow_mut(), &mut kv, s, 64, 0xd4)?;
+    kv.checkpoint(&e.borrow(), s)?; // end-of-turn Full at pt + 64: the detach must reuse it (dstate, no DMA)
+    anyhow::ensure!(kv.detach_slot(&e.borrow(), s)?, "detach refused");
+    anyhow::ensure!(kv.seq(s).dstate.is_some(), "detach lost the state");
+    anyhow::ensure!(!kv.seq(s).ckpts.iter().any(|c| !c.kind.is_full()), "a Short survived the detach");
+    kv.attach(&e.borrow(), s, 1)?;
+    anyhow::ensure!(kv.rollback(&e.borrow(), s, pt)? == pt, "rollback must land on pt={pt}"); // Full restore into the *other* slot
+    let got4 = decode(&mut e.borrow_mut(), &mut kv, s, 64, 0xd4)?;
+    if !ident(&ref4, &got4) {
+        report_diff("detach-attach", &ref4, &got4);
+    }
+    ck("zero-copy detach + cross-slot attach + re-feed", ident(&ref4, &got4), format!(" (state {} KiB)", e.borrow().state_bytes() / 1024));
+    if fails > 0 {
+        bail!("ckpt: {fails} parity failure(s)");
+    }
+    Ok(())
+}
+
 pub fn bench(model: &std::path::Path, device: &str, ctxs: &str) -> Result<()> {
     // one engine for all context sizes (device memory is not reliably returned between Engine instances)
     let e = Rc::new(RefCell::new(Engine::new(model, device, 2, None)?));

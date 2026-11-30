@@ -726,15 +726,23 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
             let last_rows = batches.last().map_or(nrows, |b| b.rows.len());
             e.borrow_mut().spec_note_pass_batch(nrows, last_rows);
         }
-        // checkpoints at turn starts and at the end of the prompt
+        // checkpoints at turn starts and at the end of the prompt (hybrid-cache overhaul): always the cheap
+        // `Short` (conv + sealed + QSA hidden tail: 3.66-4.8 MiB, sub-ms, instant same-slot rewind), plus a
+        // `Full` trimmed-state checkpoint at the end of the prompt and at least 2048 positions apart
         for w in &works {
             let a = &active[w.act];
             let at = w.pos + w.toks.len();
             let is_ck = [a.job.prev_turn_start, a.job.turn_start].contains(&Some(at)) || (at == a.job.prompt.len() && a.generated.is_empty());
-            if is_ck {
-                finish_dsnap(&e.borrow(), &mut kv, &mut pending_dsnap)?;
-                let _ = kv.checkpoint(&e.borrow(), a.seq);
+            if !is_ck || at < 64 {
+                continue;
             }
+            finish_dsnap(&e.borrow(), &mut kv, &mut pending_dsnap)?;
+            let deep = at >= 512
+                && (at == a.job.prompt.len() || kv.last_full_pos(a.seq).map_or(true, |p| at - p >= 2048));
+            if deep && kv.checkpoint(&e.borrow(), a.seq).unwrap_or(false) {
+                continue; // a `Full` at this position subsumes the `Short`
+            }
+            let _ = kv.checkpoint_short(&e.borrow(), a.seq);
         }
         // sample
         match &mut logits {
@@ -1068,7 +1076,8 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::res
     let limit = job.prompt.len().saturating_sub(1);
     // 1. an idle conversation this prompt extends: continue it
     let mut cont: Option<(usize, usize)> = None;
-    // 2. a checkpoint (any sequence, busy or not) at a prefix of this prompt: fork from it
+    // 2. a `Full` checkpoint (any sequence, busy or not) at a prefix of this prompt: fork from it
+    // (a `Short` checkpoint never forks - it can only rewind the slot it was saved on)
     let mut fork: Option<(usize, usize)> = None;
     // 3. an idle sequence sharing a prefix: take it over (rolling back)
     let mut take: Option<(usize, usize)> = None;
@@ -1085,17 +1094,25 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::res
                 take = Some((i, l));
             }
         }
-        if let Some(c) = s.ckpts.iter().filter(|c| c.pos <= l && c.pos >= 16).max_by_key(|c| c.pos) {
+        if let Some(c) = s.ckpts.iter().filter(|c| c.kind.is_full() && c.pos <= l && c.pos >= 16).max_by_key(|c| c.pos) {
             if fork.is_none_or(|(_, bp)| c.pos > bp) {
                 fork = Some((i, c.pos));
             }
         }
     }
-    let fork_better = match (cont, fork) {
-        (Some((_, cl)), Some((_, fp))) => fp > cl,
-        (None, Some(_)) => true,
-        _ => false,
-    };
+    // The in-place path reuses up to its best **eligible** rollback - same-slot `Short` rewinds included:
+    // a fork at a shallow checkpoint must never beat an in-place rewind to a deep one (hybrid-cache
+    // overhaul: take-vs-fork on the reuse position, not on the presence of a checkpoint).
+    let take_reuse = take.map(|(i, l)| {
+        let len = kv.seq(i).tokens.len();
+        if l >= len {
+            l
+        } else {
+            kv.best_rewind(&*e, i, l).unwrap_or(0)
+        }
+    });
+    let inplace = cont.map(|(_, cl)| cl).max(take_reuse).unwrap_or(0);
+    let fork_better = fork.is_some_and(|(_, fp)| fp > inplace);
     if fork_better {
         let (src, pos) = fork.unwrap();
         let r = (|| -> Result<usize> {
@@ -1141,7 +1158,12 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::res
             Err(err) => eprintln!("[serve] fork failed ({err:#}), falling back"),
         }
     }
-    let best = cont.or(take);
+    let best = match (cont, take) {
+        // prefer the takeover when its eligible rollback reaches deeper than the plain continuation
+        (Some(c), Some(t)) if take_reuse.is_some_and(|tr| tr > c.1) => Some(t),
+        (Some(c), _) => Some(c),
+        (None, t) => t,
+    };
     let seq = match best {
         Some((i, l)) if l >= 16 => i,
         _ => {
@@ -1192,8 +1214,7 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::res
         if l >= kv.seq(seq).tokens.len() {
             return Ok(l);
         }
-        let ckpt_ok = kv.seq(seq).tokens.is_empty()
-            || kv.seq(seq).ckpts.iter().any(|c| c.pos > 0 && c.pos <= l);
+        let ckpt_ok = kv.seq(seq).tokens.is_empty() || kv.best_rewind(&*e, seq, l).is_some_and(|p| p > 0);
         if ckpt_ok {
             kv.rollback(&*e, seq, l)
         } else {
