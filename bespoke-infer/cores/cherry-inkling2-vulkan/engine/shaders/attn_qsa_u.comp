@@ -96,13 +96,19 @@ void main() {
                 uint crow = key & 127u;
                 uint64_t cb = tl + uint64_t(2048u * kv_nbits(KQ));
                 float ck = f16_at(cb + 768u + crow * 2u);   // Ck[t]: the row's gauge, ONE load
-                for (uint l = 0u; l < 16u; ++l) {
+                // L-040 whole-row code image (identical to attn_qsa.comp): N aligned uvec4s = the row's
+                // N*16 code bytes, read once per key instead of one 4-B load per (l, plane) at a 16*N B
+                // key stride (32-B sector per load, re-fetched after L1 eviction = the ~2.7x
+                // amplification). Same layouts and codes, same dequant, same dot order.
+                uvec4 cw[8];
+                kvn_codes_row(KQ, tl, crow, cw);
+                [[unroll]] for (uint l = 0u; l < 16u; ++l) {
                     vec4 aka, bka, akb, bkb;
                     kvn_kaxes8(KQ, tl, l, aka, bka, akb, bkb);
-                    uint xw;
-                    uvec4 w = kvn_codes8(KQ, tl, crow, l, xw);
+                    uint q[8];
+                    kvn_codes_q_row(KQ, l, cw, q);
                     float v[8];
-                    kvn_unpack8(KQ, tl, crow, l, true, w, xw, aka, bka, akb, bkb, ck, 0.0, 0.0, v);
+                    kvn_apply8(true, aka, bka, akb, bkb, ck, 0.0, 0.0, q, v);
                     vec4 a = vec4(v[0], v[1], v[2], v[3]), bb = vec4(v[4], v[5], v[6], v[7]);
                     for (uint r = 0u; r < nrow; ++r) if (((amask >> r) & 1u) != 0u) {
                         d[r][0] += dot(a, QS[r][0][2u * l]) + dot(bb, QS[r][0][2u * l + 1u]);

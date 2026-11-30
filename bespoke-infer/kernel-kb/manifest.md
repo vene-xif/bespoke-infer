@@ -168,3 +168,13 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 - /tmp harness + logs: `/tmp/attn_pf_opt_test.c`, `/tmp/apf_promote/{parity,classify,verify2,mini}.sh`, `/tmp/apf_promote/*.log`
 - read-only 4k prefill aux audit + harness: `/tmp/prefill_aux_audit.md`, `/tmp/prefill_aux_bench.c`
 - mix_b Opt 1 (exact 9x256 output tiling): `cores/cherry-inkling2-vulkan/engine/shaders/mix_b.comp`, `cores/cherry-inkling2-vulkan/engine/src/engine.rs`, `cores/cherry-inkling2-vulkan/engine/src/selftest.rs`, `cores/cherry-inkling2-vulkan/engine/LOG.md`, this record + index line
+
+## 2026-12-01 attn_qsa KVarN whole-row code image (cherry, gfx1030)
+
+- `records/2026-12-01_attn-qsa-kvarn-code-row_attempt01.md` (new, refine: bit-identical, ~2.7x -> 1.0x per-key code read amplification; GPU A/B pending)
+- `index.md` (+1 line)
+- `cores/cherry-inkling2-vulkan/engine/shaders/kv.glsl` (kvn_codes_row / kvn_img_* / kvn_codes_q_row / kvn_apply8; kvn_unpack8 unchanged in behaviour)
+- `cores/cherry-inkling2-vulkan/engine/shaders/attn_qsa.comp` (phase 1 KVarN branch + header comment)
+- `cores/cherry-inkling2-vulkan/engine/shaders/attn_qsa_u.comp` (phase 1 KVarN branch)
+- `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-040 entry)
+- no `.rs`, no engine wiring, no service change; phase 3 (V) untouched in both shaders

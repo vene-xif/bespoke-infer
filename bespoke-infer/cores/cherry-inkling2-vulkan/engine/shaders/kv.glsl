@@ -276,13 +276,12 @@ void kvn_codes_q(uint f, uint l, uvec4 w, uint xw, out uint q[8]) {
         }
     }
 }
-// dequant of those dims. chan: K tile - aka/akb = Ak, bka/bkb = Bk (from kvn_kaxes8 or LDS staging), cs = the
-// row's Ck[t]. Else V tile: aka/akb = Cv[c] of the 8 dims (a hoisted register vector, kvn_kaxes8's shape),
-// av / bv = the row's Av[t] / Bv[t]. `xw` carries the starting bit offset `d0 * 32u` from kvn_codes8.
-void kvn_unpack8(uint f, uint64_t tile, uint row, uint l, bool chan, uvec4 w, uint xw,
-                 vec4 aka, vec4 bka, vec4 akb, vec4 bkb, float cs, float av, float bv, out float v[8]) {
-    uint q[8];
-    kvn_codes_q(f, l, w, xw, q);
+// dequant of already-decoded codes (L-040: split out of kvn_unpack8 so a gather loop can feed codes
+// fetched once per key from kvn_codes_q_row without re-reading them). chan: K tile - aka/akb = Ak,
+// bka/bkb = Bk (from kvn_kaxes8 or LDS staging), cs = the row's Ck[t]. Else V tile: aka/akb = Cv[c] of
+// the 8 dims (a hoisted register vector, kvn_kaxes8's shape), av / bv = the row's Av[t] / Bv[t].
+void kvn_apply8(bool chan, vec4 aka, vec4 bka, vec4 akb, vec4 bkb, float cs, float av, float bv,
+                uint q[8], out float v[8]) {
     float a0[8] = float[8](aka.x, aka.y, aka.z, aka.w, akb.x, akb.y, akb.z, akb.w);
     float a1[8] = float[8](bka.x, bka.y, bka.z, bka.w, bkb.x, bkb.y, bkb.z, bkb.w);
     for (uint j = 0u; j < 8u; ++j) {
@@ -291,6 +290,74 @@ void kvn_unpack8(uint f, uint64_t tile, uint row, uint l, bool chan, uvec4 w, ui
         } else {
             v[j] = a0[j] * (av * float(q[j]) + bv);              // a0 = Cv
         }
+    }
+}
+// dequant of one 8-dim group from a self-contained code window. chan / cs / av / bv as kvn_apply8;
+// `xw` carries the starting bit offset `d0 * 32u` from kvn_codes8.
+void kvn_unpack8(uint f, uint64_t tile, uint row, uint l, bool chan, uvec4 w, uint xw,
+                 vec4 aka, vec4 bka, vec4 akb, vec4 bkb, float cs, float av, float bv, out float v[8]) {
+    uint q[8];
+    kvn_codes_q(f, l, w, xw, q);
+    kvn_apply8(chan, aka, bka, akb, bkb, cs, av, bv, q, v);
+}
+// Whole-row code image for gather decoders (L-040): a thread that owns ONE key across all 16 dim groups
+// used to call kvn_codes8 per group - one 4-B load per (l, plane) - and in a 256-key-per-wave gather
+// those addresses sit 16*N B apart, so every load fetched a whole 32-B sector and the sectors were
+// re-fetched once the wave's working set (256 x (N*16 code + 768 axis) B, ~220 KB) left L1: the measured
+// ~2.7x per-key code read amplification on the --ram-kv host pool. Load the row's N*16 code bytes ONCE
+// as N aligned uvec4s (exactly the row, no over-read past it; every row start is 16-B aligned because
+// N*16 is), then extract all 16 groups out of registers.
+// w[] is select-indexed through kvn_img_word only (constant indices): a dynamically indexed private
+// array is spilled to scratch memory on gfx803 / gfx1030 (kernel-kb hardware/gfx803/compiler-scratch.md).
+void kvn_codes_row(uint f, uint64_t tile, uint row, out uvec4 w[8]) {
+    uint N = kv_nbits(f);
+    uint64_t rb = tile + uint64_t(row) * uint64_t(16u * N);
+    w[0] = U4(rb).v[0];
+    w[1] = uvec4(0u); w[2] = uvec4(0u); w[3] = uvec4(0u);
+    w[4] = uvec4(0u); w[5] = uvec4(0u); w[6] = uvec4(0u); w[7] = uvec4(0u);
+    if (N > 1u) w[1] = U4(rb + 16ul).v[0];
+    if (N > 2u) w[2] = U4(rb + 32ul).v[0];
+    if (N > 3u) w[3] = U4(rb + 48ul).v[0];
+    if (N > 4u) w[4] = U4(rb + 64ul).v[0];
+    if (N > 5u) w[5] = U4(rb + 80ul).v[0];
+    if (N > 6u) w[6] = U4(rb + 96ul).v[0];
+    if (N > 7u) w[7] = U4(rb + 112ul).v[0];
+}
+// word i of a row image; past the row's N words it is the zero padding kvn_codes_row wrote
+uvec4 kvn_img_word(uvec4 w[8], uint i) {
+    return i == 0u ? w[0] : i == 1u ? w[1] : i == 2u ? w[2] : i == 3u ? w[3]
+         : i == 4u ? w[4] : i == 5u ? w[5] : i == 6u ? w[6] : i == 7u ? w[7] : uvec4(0u);
+}
+uint kvn_img_comp(uvec4 v, uint i) { return i == 0u ? v.x : i == 1u ? v.y : i == 2u ? v.z : v.w; }
+// the dword at byte offset `o` (a multiple of 4) of the row image
+uint kvn_img_dw(uvec4 w[8], uint o) { return kvn_img_comp(kvn_img_word(w, o >> 4u), (o >> 2u) & 3u); }
+// bits [bit, bit + n) of the row's flat code stream (the N = 2, 3, 7 layouts kvn_codes8 windows over)
+uint kvn_img_bits(uvec4 w[8], uint bit, uint n) {
+    uint di = bit >> 5u, s = bit & 31u;
+    uint x = kvn_img_dw(w, 4u * di) >> s;
+    if (s + n > 32u) x |= kvn_img_dw(w, 4u * (di + 1u)) << (32u - s);
+    return x & ((1u << n) - 1u);
+}
+// the 8 raw codes of dims 8l..8l+7 out of the row image; per-format layouts exactly as kvn_codes8 (same
+// nibble / high-bit planes for N = 4, 5, 6, 8, same flat bit window for N = 2, 3, 7), so q[] is identical.
+void kvn_codes_q_row(uint f, uint l, uvec4 w[8], out uint q[8]) {
+    uint N = kv_nbits(f);
+    if (N == 4u) {
+        uint lo = kvn_img_dw(w, 4u * l);
+        for (uint j = 0u; j < 8u; ++j) q[j] = (lo >> (4u * j)) & 15u;
+    } else if (N == 8u) {
+        uint lo = kvn_img_dw(w, 8u * l), hi = kvn_img_dw(w, 8u * l + 4u);
+        for (uint j = 0u; j < 4u; ++j) { q[j] = (lo >> (8u * j)) & 255u; q[4u + j] = (hi >> (8u * j)) & 255u; }
+    } else if (N == 5u) {
+        uint lo = kvn_img_dw(w, 4u * l);
+        uint hb = (kvn_img_dw(w, 64u + 4u * (l >> 2u)) >> (8u * (l & 3u))) & 0xFFu;
+        for (uint j = 0u; j < 8u; ++j) q[j] = ((lo >> (4u * j)) & 15u) | (((hb >> j) & 1u) << 4u);
+    } else if (N == 6u) {
+        uint lo = kvn_img_dw(w, 4u * l);
+        uint hi = (kvn_img_dw(w, 64u + 4u * (l >> 1u)) >> (16u * (l & 1u))) & 0xFFFFu;
+        for (uint j = 0u; j < 8u; ++j) q[j] = ((lo >> (4u * j)) & 15u) | (((hi >> (2u * j)) & 3u) << 4u);
+    } else {
+        for (uint j = 0u; j < 8u; ++j) q[j] = kvn_img_bits(w, (l * 8u + j) * N, N);
     }
 }
 // KVarN row of 8 dims, self-contained (axes fetched inside): the portable loader for the prefill / attn2 /

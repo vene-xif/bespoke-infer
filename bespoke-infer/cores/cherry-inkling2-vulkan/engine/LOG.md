@@ -2911,3 +2911,64 @@ QSA KL arms at 32k/131k byte-comparable to HEAD (the hoists are bit-identical by
 any logit diff is a bug); spec-check ref/long W=0,1,3 with an image-prompt job attached (0
 mismatches, C0 == HEAD stream); then the --ram-kv K=1024 image-turn wall (the trapped turns
 switch to the gather arm, image turns gain the draft rounds).
+
+## L-040 · attn_qsa/_u: whole-row KVarN code image (kills the per-key code read amplification, bit-identical, zero-GPU)
+
+2026-12-01 (UTC). Follow-up to L-039c on the `--qsa --ram-kv` gather
+(`/home/vene/.gemini/antigravity-cli/.../scratch/qsa_ramkv_decode_audit.md` §3/§6.4). No GPU run:
+verification is the compile gates plus bit-parity BY CONSTRUCTION (plus a CPU model of both code
+paths, 64k group compares).
+
+### 1. The amplification
+
+Phase 1 of `attn_qsa` / `attn_qsa_u` gives ONE THREAD one key across all 16 dim groups, so it walks
+the key's whole code row serially: `kvn_codes8` per group issued one dword (N = 4) or two dwords
+(N = 5, 6: nibble plane + high-bit plane), i.e. a 4-B load per (l, plane) with the wave's addresses
+16*N B apart (96 B for 6-bit). Every such load fetches a 32-B sector, and the wave's live working
+set during phase 1 - 64 keys x (N*16 code + 768 axis) B = ~48 KB - evicts L1 between groups, so the
+sectors are re-fetched. That is the audit's measured ~2.7x: 256 B read per 96 B 6-bit row, purely
+from read granularity, not from extra data being needed. Phase 3 (V) never had it: its 16 lanes per
+key read each row's bytes once, sector-exact.
+
+### 2. The fix (kv.glsl + the two gather shaders)
+
+- `kvn_codes_row(f, tile, row, w[8])`: load the row's N*16 code bytes ONCE as N aligned uvec4s
+  (N = `kv_nbits`). Exactly the row: no over-read past it, and every row start is 16-B aligned
+  because the row stride is 16*N. Not a dynamic loop - N conditional loads with constant offsets,
+  so the specialization constant folds them to the row's N loads.
+- `kvn_codes_q_row(f, l, w[8], q[8])`: extract group l's 8 codes from registers, per-format layouts
+  exactly as `kvn_codes8` + `kvn_codes_q` (nibble plane + high-bit plane for 4/5/6/8, flat bit
+  window for 2/3/7). `w[]` is select-indexed through `kvn_img_word` only (constant indices): a
+  dynamically indexed private array goes to scratch on gfx803/gfx1030
+  (kernel-kb `hardware/gfx803/compiler-scratch.md`); the built attn_qsa.spv has no `Private`
+  variable at all.
+- `kvn_apply8`: the dequant arithmetic of `kvn_unpack8` split out verbatim (`kvn_unpack8` is now
+  `kvn_codes_q` + `kvn_apply8`, so attn3 / attn_pf are untouched); the gather feeds it q[] from the
+  image. Phase 1 then marks the 16-group loop `[[unroll]]`.
+- Codes are exact integers and the dequant expression tree is the same one, so every value,
+  multiply and dot order is unchanged - bit-identical, no re-gating. Phase 3 in both shaders is
+  unchanged (already exact, see above).
+
+### 3. Expected effect
+
+Per key per step the 8 full-attention slots' code rows are 16 x (3x6 + 4x5 + 1x4) = 672 B on the
+deployed KVarN recipe; at K=1024 + QW=1024 that is 3.45 MB/visit exact, against ~9.3 MB at the
+audit's 2.7x for 6-bit rows. The win is the transaction count as much as the bytes: scattered 32-B
+PCIe sectors become 16-B vectors that fetch each sector once. Risk to watch in the A/B: the image
+keeps N*4 VGPRs live across the group loop (24 for 6-bit); the SPIR-V has no scratch and the
+kernel is bandwidth-bound, but occupancy is the thing the A/B must show did not move.
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3` + `spirv-val --scalar-block-layout` (attn_qsa, attn_qsa_u) | green |
+| all 85 shaders (cargo build runs glslc on every `.comp`) | green |
+| `cargo build --release -p cherry-inkling2-vulkan` | clean, 0 warnings |
+| `cargo test -p bespoke-cherry-inkling2` | 14 passed, 0 failed |
+| CPU model: `kvn_codes_q_row` vs `kvn_codes8`+`kvn_codes_q`, N=2..8 x 500 random rows x 16 groups | 0 mismatches |
+
+No GPU run (live :8088 in use). GPU gates before promoting: `selftest --filter kv`; QSA KL arms at
+32k/131k byte-comparable to b383011 (bit-identical by construction - any logit diff is a bug);
+spec-check ref/long W=0,1,3 (0 mismatches, C0 == HEAD stream); then the `--ram-kv` K=1024 n=1
+step A/B that L-039c's §4.4 measurement protocol already defines.

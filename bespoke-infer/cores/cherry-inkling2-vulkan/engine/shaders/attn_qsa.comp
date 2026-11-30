@@ -16,8 +16,9 @@
 // Key sources exactly as attn3 (L-020a4: every source attn3 can see - the engine gate qsa_slot_ok
 // and the arming check agree on what this kernel decodes): key < sealed from the pool pages (block
 // formats, or KVarN tiles decoded with the portable per-key loaders - attn3's per-tile LDS axis
-// staging cannot index a scattered sel[] gather; L-039c hoists the per-key/per-tile axis loads,
-// bit-identically, see the phase 1 / phase 3 comments), sealed <= key < base from the bf16 tail ring
+// staging cannot index a scattered sel[] gather; L-039c hoists the per-key/per-tile axis loads and
+// L-040 reads the whole code row once per key, bit-identically, see the phase 1 / phase 3 comments),
+// sealed <= key < base from the bf16 tail ring
 // (exact; the seal frontier is held back by seal_lag <= tail_cap - 640, and every selected key is
 // below the always-exact window kme, so no selected sealed key falls outside the ring), key >= base
 // from the batch planes. The pool pages may be the pinned host arena (L-017 Phase B): Cache.base is
@@ -125,19 +126,25 @@ void main() {
                 // the tile axis base cb and the row's Ck gauge are per-KEY constants - kvn_row8
                 // refetched both inside every iteration of the 16-iteration dim loop (16x the Ck
                 // reads per key). The Ak/Bk slices fetched by kvn_kaxes8 are dim-specific and stay
-                // per-l; the dequant runs through kvn_unpack8 with exactly kvn_row8's arguments,
+                // per-l; the dequant runs through kvn_apply8 with exactly kvn_row8's arguments,
                 // so every value, multiply and accumulation order is unchanged (bit-identical).
                 uint64_t tl = kvn_tile(cc, pt, 0u, key, g);
                 uint crow = key & 127u;
                 uint64_t cb = tl + uint64_t(2048u * kv_nbits(KQ));
                 float ck = f16_at(cb + 768u + crow * 2u);   // Ck[t]: the row's gauge, ONE load
-                for (uint l = 0u; l < 16u; ++l) {
+                // L-040: the row's N*16 code bytes in N aligned uvec4s, once per key. kvn_codes8 per
+                // group issued one 4-B load per (l, plane) at a 16*N B key stride, so each load fetched
+                // a 32-B sector and the sectors were re-fetched after L1 eviction: the ~2.7x per-key
+                // code read amplification. Same layouts, same codes (exact integers), same dequant.
+                uvec4 cw[8];
+                kvn_codes_row(KQ, tl, crow, cw);
+                [[unroll]] for (uint l = 0u; l < 16u; ++l) {
                     vec4 aka, bka, akb, bkb;
                     kvn_kaxes8(KQ, tl, l, aka, bka, akb, bkb);
-                    uint xw;
-                    uvec4 w = kvn_codes8(KQ, tl, crow, l, xw);
+                    uint q[8];
+                    kvn_codes_q_row(KQ, l, cw, q);
                     float v[8];
-                    kvn_unpack8(KQ, tl, crow, l, true, w, xw, aka, bka, akb, bkb, ck, 0.0, 0.0, v);
+                    kvn_apply8(true, aka, bka, akb, bkb, ck, 0.0, 0.0, q, v);
                     vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
                     d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
                     d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
