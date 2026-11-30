@@ -1,0 +1,71 @@
+#version 460
+// P1 wave-rich loop-control post stage (plan "P1 - wave-rich GEMV layouts"): ctrl_post_packed with four lanes per
+// output channel and the ctrl_down_ks8 partials folded into the LDS cgate stage. Grid (D/16, n, 3) = 432 workgroups
+// of 64 threads at D = 2304, i.e. one wave per workgroup and 5.4 waves/CU on 80 CUs, versus ctrl_post_packed's 36
+// workgroups of 128 threads per item (36 of 80 CUs busy). Each row's four lanes own 16 of the 64 cgate values (four
+// vec4 dots of gain and forget) and reduce with two fixed subgroupShuffleXor steps.
+//
+// cgate staging: the S = 8 K-split partials of ctrl_down_ks8 ([batch][S][64] f32 per item) are summed per cgate
+// element in fixed ascending slice order before the barrier, so the staged 64 floats are deterministic and identical
+// for n = 1 and n = 4 (each batch row is independent of the others). The gate application itself, the push-constant
+// block (164 bytes) and the tick-row guard are ctrl_post_packed.comp verbatim.
+#include "common.glsl"
+
+const uint S = 8u;   // K slices; must match ctrl_down_ks8.comp
+
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t gain0, gain1, gain2;
+    uint64_t forget0, forget1, forget2;
+    uint64_t cgate0, cgate1, cgate2;   // partial base [n][S][64] f32
+    uint64_t cur0, cur1, cur2;
+    uint64_t msg0, msg1, msg2;
+    uint64_t dst0, dst1, dst2;
+    uint64_t tick;
+    uint D, ldc, ldm;
+} p;
+shared vec4 XS[16];   // the 64 floats of summed cgate[r]
+
+void main() {
+    uint r = gl_WorkGroupID.y;
+    if (r >= tick_n(p.tick)) return;
+    uint item = gl_WorkGroupID.z;
+    uint64_t w_gain = item == 0u ? p.gain0 : (item == 1u ? p.gain1 : p.gain2);
+    uint64_t w_forget = item == 0u ? p.forget0 : (item == 1u ? p.forget1 : p.forget2);
+    uint64_t cgate = item == 0u ? p.cgate0 : (item == 1u ? p.cgate1 : p.cgate2);
+    uint64_t cur = item == 0u ? p.cur0 : (item == 1u ? p.cur1 : p.cur2);
+    uint64_t msg = item == 0u ? p.msg0 : (item == 1u ? p.msg1 : p.msg2);
+    uint64_t out_ = item == 0u ? p.dst0 : (item == 1u ? p.dst1 : p.dst2);
+    uint t = gl_LocalInvocationID.x;
+    // 16 lanes each own one cgate vec4 and walk the eight partials in ascending slice order (fixed reduction order).
+    if (t < 16u) {
+        vec4 a = V4(cgate + ((uint64_t(r) * S + 0u) * 64u + t * 4u) * 4u).v[0];
+        for (uint s = 1u; s < S; ++s)
+            a += V4(cgate + ((uint64_t(r) * S + s) * 64u + t * 4u) * 4u).v[0];
+        XS[t] = a;
+    }
+    barrier();
+    uint row = gl_WorkGroupID.x * 16u + (t >> 2), ib = t & 3u;
+    float ga = 0.0, fo = 0.0;
+    if (row < p.D) {
+        V4 wg = V4(w_gain + (uint64_t(row) * 64u + ib * 16u) * 4u);
+        V4 wf = V4(w_forget + (uint64_t(row) * 64u + ib * 16u) * 4u);
+        uint xo = ib * 4u;
+        for (uint i = 0u; i < 4u; ++i) {
+            vec4 xv = XS[xo + i];
+            ga += dot(wg.v[i], xv);
+            fo += dot(wf.v[i], xv);
+        }
+    }
+    // fixed order: lanes 0/1 then 2/3 -> ((l0 + l1) + (l2 + l3)) on lane ib == 0
+    ga += subgroupShuffleXor(ga, 1u);
+    ga += subgroupShuffleXor(ga, 2u);
+    fo += subgroupShuffleXor(fo, 1u);
+    fo += subgroupShuffleXor(fo, 2u);
+    if (ib == 0u && row < p.D) {
+        float x = F32(cur + uint64_t(r) * p.ldc * 4u).v[row];
+        float m = F32(msg + uint64_t(r) * p.ldm * 4u).v[row];
+        float y = (x - tanh_s(fo) * x) + tanh_s(ga) * m;
+        F32(out_ + uint64_t(r) * p.ldc * 4u).v[row] = y;
+    }
+}

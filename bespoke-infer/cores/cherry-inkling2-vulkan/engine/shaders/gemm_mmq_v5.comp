@@ -1,6 +1,6 @@
 #version 460
-// v6: v5 numerics and push-constant ABI, byte-packed FP4 tables, and TK=32/64 two-block staging.
-// RM=4,RN=8 is the 64x128 wide tile; RM=8,RN=4 is the 128x64 MoE tile.
+// v7: v5 numerics and push-constant ABI, byte-packed FP4 tables, TK=32/64 staging,
+// 256-entry IQ3 sign-mask LUT, and full-lane A256 (64x64) IQ3 RAW=0 staging.
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_KHR_shader_subgroup_ballot : require
@@ -34,6 +34,8 @@ shared int   Xi[BUF][K4][TN];
 shared float Xs[BUF][NK * TN];
 shared float Xsum[FMT == FMT_Q4_K ? BUF : 1u][FMT == FMT_Q4_K ? NK * TN : 1u];
 shared uint  WT[FMT == FMT_IQ3_XXS ? 384u : 1u];
+// Two pre-expanded byte masks per 8-weight IQ3 sign group.
+shared uint  SM[FMT == FMT_IQ3_XXS ? 256u : 1u];
 // Each table maps byte b to {low-nibble value, high-nibble value} in the low 16 bits.
 // LO indexes the first byte of a pair; HI indexes the second.
 shared int   FP4_LO[FMT == FMT_NVFP4 ? 256u : 1u];
@@ -67,11 +69,13 @@ uint pack4(int a, int b, int c, int d) {
     return (uint(a) & 255u) | ((uint(b) & 255u) << 8u) | ((uint(c) & 255u) << 16u) | ((uint(d) & 255u) << 24u);
 }
 
-int apply_signs4(uint w, uint s4) {
-    uint m = ((s4 & 1u) != 0u ? 0x000000FFu : 0u)
-           | ((s4 & 2u) != 0u ? 0x0000FF00u : 0u)
-           | ((s4 & 4u) != 0u ? 0x00FF0000u : 0u)
-           | ((s4 & 8u) != 0u ? 0xFF000000u : 0u);
+
+uint sign_mask4(uint s4) {
+    uint e = (s4 | (s4 << 7u) | (s4 << 14u) | (s4 << 21u)) & 0x01010101u;
+    return e * 255u;
+}
+
+int apply_sign_mask4(uint w, uint m) {
     return int((w ^ m) + (m & 0x01010101u));
 }
 
@@ -255,51 +259,54 @@ void stage32(uint k0, uint b, uint blk32) {
             Wi[b][8u * blk32 + 4u * h + 3u][r] = fp4_packed4(q1, 1u);
         }
     } else {
-        // Q4_K and IQ3_XXS have two 16-value halves per row. RM=4 leaves half the lanes idle here.
-        uint r = t & (TM - 1u), hh = t / TM;
-        int wp[4] = { 0, 0, 0, 0 };
-        float wsc = 0.0, wmn = 0.0;
-        if (t < 2u * TM && g_m0 + r < p.M) {
-            uint64_t row = g_wbase + uint64_t(g_m0 + r) * p.row_bytes;
-            if (FMT == FMT_Q4_K) {
-                uint g4 = (kb >> 1u) & 3u, hi = kb & 1u;
-                uint64_t blk = row + uint64_t(kb >> 3u) * 144u;
-                float d = f16_at(blk), dmin = f16_at(blk + 2u);
-                float sc, mn;
-                scale_min_k4(2u * g4 + hi, blk + 4u, sc, mn);
-                wsc = d * sc;
-                wmn = -dmin * mn;
-                uint64_t q = blk + 16u + 32u * g4 + 16u * hh;
-                uint sh = 4u * hi;
-                [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4)
-                    wp[k4] = int((U32(q + 4u * k4).v[0] >> sh) & 0x0F0F0F0Fu);
-            } else {
-                uint ib = kb & 7u;
-                uint o = 0u;
-                uint64_t blk = RAW != 0u ? 0ul : row + uint64_t(kb >> 3u) * 98u;
-                float d;
-                uint aux;
-                if (RAW != 0u) {
-                    o = RMIS[r];
-                    d = unpackHalf2x16(rb16(r, o)).x;
-                    aux = rb32(r, o + 66u + 4u * ib);
+        // Every lane owns one 16-value row half. TM=64 uses all 256 lanes; TM=128
+        // keeps the original two-half mapping. This is the A256 RAW=0 TK=64 staging path.
+        [[unroll]] for (uint pass = 0u; pass < (2u * TM + 255u) / 256u; ++pass) {
+            uint slot = pass * 256u + t;
+            if (slot >= 2u * TM) continue;
+            uint r = slot & (TM - 1u), hh = slot / TM;
+            int wp[4] = { 0, 0, 0, 0 };
+            float wsc = 0.0, wmn = 0.0;
+            if (g_m0 + r < p.M) {
+                uint64_t row = g_wbase + uint64_t(g_m0 + r) * p.row_bytes;
+                if (FMT == FMT_Q4_K) {
+                    uint g4 = (kb >> 1u) & 3u, hi = kb & 1u;
+                    uint64_t blk = row + uint64_t(kb >> 3u) * 144u;
+                    float d = f16_at(blk), dmin = f16_at(blk + 2u);
+                    float sc, mn;
+                    scale_min_k4(2u * g4 + hi, blk + 4u, sc, mn);
+                    wsc = d * sc;
+                    wmn = -dmin * mn;
+                    uint64_t q = blk + 16u + 32u * g4 + 16u * hh;
+                    uint sh = 4u * hi;
+                    [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4)
+                        wp[k4] = int((U32(q + 4u * k4).v[0] >> sh) & 0x0F0F0F0Fu);
                 } else {
-                    d = f16_at(blk);
-                    aux = b32h(blk + 66u + 4u * ib);
-                }
-                wsc = d * (0.5 + float(aux >> 28)) * 0.5;
-                [[unroll]] for (uint l2 = 0u; l2 < 2u; ++l2) {
-                    uint l = 2u * hh + l2;
-                    uint qq = RAW != 0u ? rb16(r, o + 2u + 8u * ib + 2u * l)
-                                        : b16(blk + 2u + 8u * ib + 2u * l);
-                    uint signs = WT[256u + ((aux >> (7u * l)) & 127u)];
-                    uint w1 = WT[qq & 255u], w2 = WT[qq >> 8u];
-                    wp[2u * l2] = apply_signs4(w1, signs & 15u);
-                    wp[2u * l2 + 1u] = apply_signs4(w2, (signs >> 4u) & 15u);
+                    uint ib = kb & 7u;
+                    uint o = 0u;
+                    uint64_t blk = RAW != 0u ? 0ul : row + uint64_t(kb >> 3u) * 98u;
+                    float d;
+                    uint aux;
+                    if (RAW != 0u) {
+                        o = RMIS[r];
+                        d = unpackHalf2x16(rb16(r, o)).x;
+                        aux = rb32(r, o + 66u + 4u * ib);
+                    } else {
+                        d = f16_at(blk);
+                        aux = b32h(blk + 66u + 4u * ib);
+                    }
+                    wsc = d * (0.5 + float(aux >> 28)) * 0.5;
+                    [[unroll]] for (uint l2 = 0u; l2 < 2u; ++l2) {
+                        uint l = 2u * hh + l2;
+                        uint qq = RAW != 0u ? rb16(r, o + 2u + 8u * ib + 2u * l)
+                                            : b16(blk + 2u + 8u * ib + 2u * l);
+                        uint si = (aux >> (7u * l)) & 127u;
+                        uint w1 = WT[qq & 255u], w2 = WT[qq >> 8u];
+                        wp[2u * l2] = apply_sign_mask4(w1, SM[2u * si]);
+                        wp[2u * l2 + 1] = apply_sign_mask4(w2, SM[2u * si + 1u]);
+                    }
                 }
             }
-        }
-        if (t < 2u * TM) {
             [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) Wi[b][8u * blk32 + 4u * hh + k4][r] = wp[k4];
             Ws[b][HALF_SCALE ? 2u * blk32 + hh : blk32][r] = wsc;
             if (FMT == FMT_Q4_K && hh == 0u) Wm[b][blk32 * TM + r] = wmn;
@@ -486,6 +493,11 @@ void main() {
     }
     if (FMT == FMT_IQ3_XXS) {
         for (uint i = t; i < 256u; i += 256u) WT[i] = U32(p.tabs).v[T_IQ3XXS + i];
+        if (t < 128u) {
+            uint signs = U32(p.tabs).v[T_KSIGNS + t];
+            SM[2u * t] = sign_mask4(signs & 15u);
+            SM[2u * t + 1u] = sign_mask4((signs >> 4u) & 15u);
+        }
         for (uint i = t; i < 128u; i += 256u) WT[256u + i] = U32(p.tabs).v[T_KSIGNS + i];
     }
     if (FMT == FMT_NVFP4 && t < 256u) {

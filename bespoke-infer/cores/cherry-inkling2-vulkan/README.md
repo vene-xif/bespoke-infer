@@ -12,15 +12,19 @@ Custom Rust + Vulkan compute inference core for **Inkling 2 Mini** (MoE `UD-IQ3_
   `full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16`
 - **Speculative drafter**: **DFlash-2 `IQ4_NL-dyn-lite`** (`/mnt/dura/models/inkling2/dflash2-Inkling-2-Mini-IQ4_NL-dyn-lite.gguf`, **346 MiB**, −156 MiB vs `Q8_0`: 5-layer block-diffusion drafter quantized to `IQ4_NL` with on-policy + VENE `v3+ultrachat` imatrix, keeping the 6 high-outlier tensors `fc.weight`, `selector.hidden.weight`, `blk.0.attn_{q,k,v}.weight`, and `blk.4.ffn_down.weight` in `Q8_0`; fixed 21.9 MiB SWA rings, no 131k ctx ceiling).
 - **Draft width & adaptive gate**: `--draft-max 7` + `CHERRY_ADAPTIVE_W=0.45` (100% lossless; prunes low-confidence tail tokens using DFlash-2's calibrated T=1 cumulative confidence + exact `m`-row target verify). `CHERRY_DFLASH2_TOPK` defaults to 32 (full candidate set).
-- **Measured throughput (RX 6900 XT, 10,240 `T=1.0` tokens across 16×256 + 12×512 prompts, 0 mismatches)**:
-  - Live default `T=1.0` (`top_k=32, top_p=0.95, min_p=0.05`): **101.8 mean / 99.9 geo-mean** on 12×512 (exact parity with `Q8_0`'s `101.4 mean / 100.2 geo-mean`, `6/12` wins, 95% CI `[-3.58, +4.79]`) and **103.8 mean / 101.9 geo-mean** on 16×256 (vs `Q8_0`'s `103.7 / 101.9`), **~12.85 GiB / 16.37 GiB VRAM**.
-  - Greedy `T=0.0` (16×256): **100.9 geo-mean / 102.6 mean / 100.4 median tok/s** (within 1.0% of `Q8_0`'s `102.1`).
+- **Prefill & Decode kernel defaults**: `CHERRY_MMQ=1` (`v_dot4_i32_i8` `gemm_mmq` + `gemm_mmq_v5` with hoisted `Q8_1` `x_quant`, `wave32`, dense `TK=64`, `IQ3` 256-entry sign-mask LUT, packed `NVFP4` LUT) + `CHERRY_ATTN_PF_F16=1` (FlashAttention-2 2-phase block-softmax, trimmed 13.3 KiB LDS, `wave32`); decode `v20` `mmv6` (`UNR=1`/`XLDS=0`/`-situ` tuning), `conv_kv_fused`, `mix_a_conv` (−93 epochs), `attn3`+`kv_commit` grouped indirects (−48 epochs), bit-exact P5 `NVFP4` MoE dedup (`router_dedup`+`mmv6_moe_dedup`), and wave-rich `ctrl_down_ks8`+`ctrl_post_w4`.
+- **Measured throughput (RX 6900 XT, `gfx1030`)**:
+  - **Prefill (`chunk=1024`)**: **`1,600 tok/s`** @ 4,096 tok (`2.56s`, **+79%** vs `4.58s` `gemm2`, `KL = 2.91e-4`, `top1_match=1`) and **`1,481 tok/s`** @ 16,384 tok (`11.06s`, **+66%** vs `18.35s`, `KL = 2.56e-4`).
+  - **Decode & Verify (`depth=0`, `spec-check` 0 mismatches)**: **`11.8 ms/step` (`84.8 tok/s`, +25.3%)** solo `n=1` (all 4 big decode GEMVs at `94.4%–99.7%` of `502 GB/s` DRAM ceiling), **`34.4 ms`** `n=4` verify (+18.6%), **`36.4 ms`** `n=8` verify (+20.4%).
+  - **Live DFlash-2 `T=1.0` (`IQ4_NL-dyn-lite @ 0.45`, pre-Wave-7 baseline)**: 101.8 mean / 99.9 geo-mean tok/s on 12×512 (exact parity with `Q8_0`, −156 MiB VRAM, ~12.85 GiB / 16.37 GiB VRAM).
 
 ### Direct Core Command
 
 ```bash
 CHERRY_KV="full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16" \
 CHERRY_ADAPTIVE_W="0.45" \
+CHERRY_MMQ="1" \
+CHERRY_ATTN_PF_F16="1" \
 CHERRY_RESERVE_MIB="384" \
 /mnt/dura/inkling/bin/cherry-inkling2-vulkan \
   --model /mnt/dura/models/inkling2/Inkling-2-Mini-UD-IQ3_XXS.mainline.gguf \

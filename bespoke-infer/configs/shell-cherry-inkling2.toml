@@ -36,6 +36,8 @@ load_timeout_s = 600
 [core.env]
 CHERRY_KV = "full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16"
 CHERRY_ADAPTIVE_W = "0.45"
+CHERRY_MMQ = "1"
+CHERRY_ATTN_PF_F16 = "1"
 RUST_LIB_BACKTRACE = "1"
 # 384 MiB pool-sizing reserve: QSA (301 MiB) + Intuit drafter (276 MiB) + bf16 rings leave < 1024
 # pages at 768; with --ram-kv the pool lives in host RAM, so real VRAM free stays > 3 GiB.

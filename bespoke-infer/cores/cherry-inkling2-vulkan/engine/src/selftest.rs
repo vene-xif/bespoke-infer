@@ -43,10 +43,14 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
         }
         ((num / den.max(1e-12)).sqrt(), bad)
     };
-    for (fmt, expert, raw, rn) in [(2u32, false, 0u32, 8u32), (5, false, 0, 8), (3, false, 0, 8), (9, true, 1, 4), (9, true, 0, 4), (11, true, 0, 4), (9, true, 1, 8)] {
+    // rm_v5: gemm_mmq_v5 runs when != 0 (the RM spec constant); 4 + RAW = 0 + TK = 64 is the wave 7 A256 tile
+    for (fmt, expert, raw, rn, rm_v5) in [(2u32, false, 0u32, 8u32, 4u32), (5, false, 0, 8, 4), (3, false, 0, 8, 4), (9, true, 1, 4, 0), (9, true, 0, 4, 0), (9, true, 0, 4, 4), (11, true, 0, 4, 8), (9, true, 1, 8, 0)] {
         // v5 coverage (wave 5/6): dense RM = 4 on Q8_0 / Q6_K / Q4_K, MoE RM = 8 RN = 4 on NVFP4 (packed-FP4).
         // v6: IQ3_XXS MoE routes to gemm_mmq v4+LUT (the plain gemm_mmq push covers it), not to v5.
-        let v5 = !expert || (fmt == 11 && rn == 4);
+        // wave 7: the second IQ3_XXS MoE row (rm_v5 = 4) is the A256 tile (RM = 4 -> TM = 64, RN = 4,
+        // TK = 64, RAW = 0) - the shipped gemm_gate_up shape, grid x = rows / 64.
+        let v5 = rm_v5 != 0;
+        let a256 = expert && rm_v5 == 4;
         let tn = (rn * 16) as usize;   // tile width: the MoE item split
         let mut candidates: Vec<(String, usize)> = model.gguf.tensors.iter()
             .filter(|(name, info)| {
@@ -118,15 +122,28 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
                 }
             }
             it[0] = ni as u32;
-            it[1] = 1;
+            it[1] = if a256 { (rows.div_ceil(64)) as u32 } else { 1 }; // A256: TM = 64-row tiles
             it[2] = ni as u32;
             it[3] = 1;
         }
         items.write(0, &it);
+        // A256 (TM = 64) needs grid.x = rows / 64 in the indirect list; the 128-row pipes of the same case
+        // (gemm2 / v4 twins) keep grid.x = 1 -> a second list for the shipped-shape reference
+        let items_ref = if a256 {
+            let mut ita = it.clone();
+            ita[1] = 1;
+            let s = arena.alloc(g, 4096)?;
+            s.write(0, &ita);
+            Some(s)
+        } else {
+            None
+        };
         let mut rec = Rec::new(g, false)?;
         // v6: dense v5 runs TK = 64 (two-block staging); wave32 twins for every mmq config. TK = 32 in MoE:
         // v4+LUT IQ3 and packed-FP4 NVFP4 both dispatch at one quant block per step.
-        let tk_v5: u32 = if !expert && k % 64 == 0 { 64 } else { 32 };
+        // A256 stages two 32-weight blocks per step: TK = 64 (gate_up k = 2304 % 64 == 0)
+        ensure!(!a256 || k % 64 == 0, "gemm_mmq A256: k {k} not a multiple of 64");
+        let tk_v5: u32 = if (a256 || !expert) && k % 64 == 0 { 64 } else { 32 };
         let w32 = g.supports_w32();
         let mut pipes: Vec<(&'static str, u64, bool, u32)> = vec![("gemm2", y_ref.addr, false, 16), ("gemm_mmq", y_got.addr, false, 32)];
         if v5 {
@@ -151,9 +168,9 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
             // gemm_mmq_v5: the same + RM (constant_id 10): dense RM = 4 (64 x 128), MoE RM = 8 (128 x TN); gemm2: the shipped spec
             let spec = if pipe == "gemm_mmq_v5" {
                 if expert {
-                    vec![fmt, 1, 16, rn, tk, 1, 1, raw, 0, 1, 8]
+                    vec![fmt, 1, 16, rn, tk, 1, 1, raw, 0, 1, rm_v5]
                 } else {
-                    vec![fmt, 0, 16, rn, tk, 1, 1, raw, 0, 1, 4]
+                    vec![fmt, 0, 16, rn, tk, 1, 1, raw, 0, 1, rm_v5]
                 }
             } else if pipe == "gemm_mmq" {
                 vec![fmt, if expert { 1 } else { 0 }, 16, rn, tk, 1, 1, raw, 0, 1]
@@ -171,7 +188,11 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
                 .u(k as u32).u(rows as u32).u(if expert { eb as u32 } else { 0u32 })
                 .u(1).u(0);
             if expert {
-                rec.dispatch_indirect(g, &p, &push, &items.sub(4, 12));
+                let its = match (&items_ref, pipe == "gemm_mmq_v5") {
+                    (Some(s), false) => s,
+                    _ => &items,
+                };
+                rec.dispatch_indirect(g, &p, &push, &its.sub(4, 12));
             } else {
                 let gx = rows.div_ceil(if pipe == "gemm_mmq_v5" { 64 } else { 128 }) as u32;
                 let gy = nb.div_ceil(128) as u32;
@@ -195,7 +216,18 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
             let ok = bad == 0 && rel <= 1.0e-2;
             fails += !ok as usize;
             eprintln!("gemm_mmq_v5 fmt {fmt:2} {name:34} ({} RM={} TK={tk_v5}) rows {rows} k {k}: rel L2 {rel:.3e} nonfinite {bad} {}",
-                if expert { "MoE" } else { "dense" }, if expert { 8 } else { 4 }, if ok { "ok" } else { "FAIL" });
+                if expert { "MoE" } else { "dense" }, rm_v5, if ok { "ok" } else { "FAIL" });
+        }
+        if a256 {
+            // wave 7 A256 (RM = 4, RN = 4, TK = 64, RAW = 0) reproduces the v4+LUT numerics: gate against the
+            // v4 twin of this case (0 bit-diffs measured on the 6900 XT, ceiling 1.0e-2, 0 nonfinite)
+            let a = y_v5.read::<f32>(0, yr);
+            let b = y_got.read::<f32>(0, yr);
+            let (rel, bad) = rel_l2(&a, &b);
+            let diffs = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            let ok = bad == 0 && rel <= 1.0e-2;
+            fails += !ok as usize;
+            eprintln!("gemm_mmq_v5 A256 {name:34} (MoE RM=4 RN=4 TK=64 RAW=0) rows {rows} k {k}: rel L2 {rel:.3e} vs v4, bit-diffs {diffs} nonfinite {bad} {}", if ok { "ok" } else { "FAIL" });
         }
         if w32 {
             // v6: the wave32 pipelines differ from their wave64 twin only in the subgroup reduction tree
@@ -210,7 +242,7 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
                 let ok = bad == 0 && rel <= 1.0e-2;
                 fails += !ok as usize;
                 eprintln!("gemm_mmq_v5 w32 fmt {fmt:2} {name:34} ({} RM={} TK={tk_v5}) rows {rows} k {k}: rel L2 {rel:.3e} nonfinite {bad} {}",
-                    if expert { "MoE" } else { "dense" }, if expert { 8 } else { 4 }, if ok { "ok" } else { "FAIL" });
+                    if expert { "MoE" } else { "dense" }, rm_v5, if ok { "ok" } else { "FAIL" });
             }
         }
     }
@@ -868,6 +900,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter.is_empty() || filter == "conv_kv_fused" {
         fails += conv_kv_fused_check(&g, &mut arena)?;
     }
+    // Fused conv + depth-mix phase 1 vs the conv + mix_a pair, bitwise (decode P0): filter mix_a_conv
+    if filter.is_empty() || filter == "mix_a_conv" {
+        fails += mix_a_conv_check(&g, &mut arena)?;
+    }
     // Wave32 depth mix vs the wave64 pair (decode P2.3): filter mix32
     if filter.is_empty() || filter == "mix32" {
         fails += mix32_check(&g, &mut arena)?;
@@ -893,6 +929,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     }
     if filter.is_empty() || filter == "l027" {
         fails += l027_card_cases(model, &g, &mut arena)?;
+    }
+    // P1 wave-rich controls: ctrl_down_ks8 + ctrl_post_w4 vs the mmv + ctrl_post triple (filter: ctrl_ks8)
+    if filter.is_empty() || filter == "ctrl_ks8" {
+        fails += ctrl_ks8_check(model, &g, &mut arena)?;
     }
     ensure!(fails == 0, "{fails} kernel checks failed");
     Ok(())
@@ -1504,6 +1544,119 @@ fn conv_kv_fused_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         let ok = bad == 0;
         fails += !ok as usize;
         eprintln!("conv_kv_fused hd {hd} mode 2 ({} streams): {}", CH, if ok { "ok" } else { "FAIL" });
+    }
+    Ok(fails)
+}
+
+/// Decode P0: the fused conv + depth-mix phase 1 (`mix_a_conv`, grid 1 x 9) vs the `conv` (mode 2) +
+/// `mix_a` pair, BITWISE on the residual (`y`), the conv state, the L-006 history and all n * 9 * 60
+/// partials. Both engine shapes x both fused batches: post-attn (flags 1, plain input + residual, the
+/// FFN mix: nq 1) and post-FFN (flags 3, routed-expert combine, the attention-input mix: nq 3) at n = 1
+/// (decode) and n = 4 (single-run verify: one sequence of 4 rows, as the engine's `runs1` gate).
+/// filter: mix_a_conv.
+fn mix_a_conv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    use crate::engine::{D, CONV_C};
+    const TOTC: usize = CONV_C; // one (sequence, slot) state row: K/V [0, 2048), attn [2048, 4352), ffn [4352, 6656)
+    const NS: usize = 5; // four blocks + the residual: the LAST state is the conv output at `cy`
+    const KE: usize = 8; // top_k of the routed combine
+    let slices = D.div_ceil(256); // 9
+    let mut fails = 0usize;
+    let mut seed = 0xda7a_0c07u64;
+    for &(n, nq, flags, comb, coff) in &[
+        (1usize, 1usize, 1u32, false, 2048usize), // post-attn, decode row
+        (1, 3, 3, true, 2048 + D),                // post-FFN combine, verify width 0
+        (4, 1, 1, false, 2048),                   // post-attn, single run of 4
+        (4, 3, 3, true, 2048 + D),                // post-FFN combine, single run of 4
+    ] {
+        let norm = 1.0f32 / 5f32.sqrt();
+        let xs: Vec<f32> = (0..n * D).map(|_| lcg(&mut seed) * 2.0).collect();
+        let y0: Vec<f32> = (0..n * D).map(|_| lcg(&mut seed)).collect(); // residual (flags bit 0)
+        let ws: Vec<f32> = (0..D * 4).map(|_| lcg(&mut seed)).collect();
+        let blocks: Vec<Vec<f32>> = (0..NS - 1).map(|_| (0..n * D).map(|_| lcg(&mut seed)).collect()).collect();
+        let qs: Vec<f32> = (0..nq * D).map(|_| lcg(&mut seed)).collect();
+        let dns: Vec<f32> = (0..n * KE * D).map(|_| lcg(&mut seed) * 2.0).collect();
+        let rws: Vec<f32> = (0..n * KE).map(|_| lcg(&mut seed)).collect();
+        let state0: Vec<f32> = (0..3 * TOTC).map(|_| lcg(&mut seed)).collect(); // one sequence per case
+        let mut up = |v: &[f32]| -> Result<gpu::Slice> {
+            let s = arena.alloc(g, v.len() * 4)?;
+            s.write(0, v);
+            Ok(s)
+        };
+        let x = up(&xs)?;
+        let w = up(&ws)?;
+        let blk: Vec<gpu::Slice> = blocks.iter().map(|b| up(b)).collect::<Result<Vec<_>>>()?;
+        let q = up(&qs)?;
+        let dn = up(&dns)?;
+        let rw = up(&rws)?;
+        let mut tickw = vec![0u32; 16 + 12 * n];
+        tickw[0] = n as u32; // tick_n
+        tickw[16 + 0] = 0; // row_seq(0)
+        tickw[16 + 3] = 0; // row_r0
+        tickw[16 + 4] = n as u32; // row_nseq: one run covers all rows (the runs1 / n == 1 shape)
+        let tick = arena.alloc(g, tickw.len() * 4)?;
+        tick.write(0, &tickw);
+        // the conv's x / dn / rw mirror conv_mode: the unused slots carry the x address
+        let (cx, cdn, crw, kk) = if comb { (dn.addr, dn.addr, rw.addr, KE as u32) } else { (x.addr, x.addr, x.addr, 0u32) };
+        // one run = the conv + mix_a pair (fused = false) or the single mix_a_conv dispatch (true), fresh outputs
+        let mut run = |fused: bool| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let ys = arena.alloc(g, n * D * 4)?;
+            let stt = arena.alloc(g, 3 * TOTC * 4)?;
+            let hi = arena.alloc(g, 11 * TOTC * 4)?;
+            let pt = arena.alloc(g, n * slices * 60 * 4)?;
+            ys.write(0, &y0);
+            stt.write(0, &state0); // the arena does not zero: seed both runs with the SAME state / residual
+            hi.write(0, &vec![0f32; 11 * TOTC]);
+            pt.write(0, &vec![0f32; n * slices * 60]);
+            // the mix state list: the blocks, then the conv output y (== cy, the fused state slot)
+            let st: Vec<u64> = blk.iter().map(|s| s.addr).chain([ys.addr]).collect();
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            if fused {
+                let push = Push::new()
+                    .p(st[0]).p(st[1]).p(st[2]).p(st[3]).p(st[4]).p(st[0]) // pad to 6 as K::mixes does
+                    .p(q.addr).p(pt.addr).p(tick.addr)
+                    .u(NS as u32).u(nq as u32).u(D as u32)
+                    .p(cx).p(ys.addr).p(w.addr).p(stt.addr).p(cdn).p(crw)
+                    .u(D as u32).u(coff as u32).u((3 * TOTC) as u32).u(D as u32)
+                    .f(norm).u(flags).u(kk)
+                    .p(hi.addr);
+                assert_eq!(push.0.len(), 176, "mix_a_conv push layout");
+                let p = g.pipe("mix_a_conv", &[])?;
+                rec.dispatch(g, &p, &push, (1, slices as u32, 1));
+            } else {
+                let pc = g.pipe("conv", &[])?;
+                let push = Push::new()
+                    .p(cx).p(ys.addr).p(w.addr).p(cx).p(stt.addr).p(tick.addr)
+                    .u(D as u32).u(coff as u32).u((3 * TOTC) as u32).u(D as u32).u(32).u(0).u(2).f(norm)
+                    .p(cdn).p(crw).u(flags).u(kk)
+                    .p(hi.addr);
+                rec.dispatch(g, &pc, &push, (slices as u32, n as u32, 1));
+                let mut pa = Push::new();
+                for a in st.iter().chain(st.iter().take(1)) {
+                    pa = pa.p(*a); // pad to 6 as K::mixes does
+                }
+                let pa = pa.p(q.addr).p(pt.addr).p(tick.addr).u(NS as u32).u(nq as u32).u(D as u32);
+                let pm = g.pipe("mix_a", &[])?;
+                rec.dispatch(g, &pm, &pa, (n as u32, slices as u32, 1));
+            }
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe { g.device.destroy_fence(f, None) };
+            Ok((ys.read(0, n * D), stt.read(0, 3 * TOTC), hi.read(0, 11 * TOTC), pt.read(0, n * slices * 60)))
+        };
+        let (ya, sa, ha, pa) = run(false)?;
+        let (yb, sb, hb, pb) = run(true)?;
+        let mut bad = 0usize;
+        for (name, a, b) in [("y", &ya, &yb), ("state", &sa, &sb), ("hist", &ha, &hb), ("part", &pa, &pb)] {
+            let d = a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            bad += d;
+            eprintln!("mix_a_conv n {n} flags {flags} {name}: {d} bit diffs");
+        }
+        let ok = bad == 0;
+        fails += !ok as usize;
+        eprintln!("mix_a_conv n {n} flags {flags} coff {coff} nq {nq} ({}): {}", if comb { "routed combine" } else { "conv input" }, if ok { "ok" } else { "FAIL" });
     }
     Ok(fails)
 }
@@ -4470,6 +4623,118 @@ fn l027_card_cases(model: &Model, g: &Gpu, arena: &mut Arena) -> Result<usize> {
             }
             fails += (bad > 0) as usize;
             eprintln!("ctrl_packed n={n}: mismatched words {bad} {}", if bad == 0 { "ok" } else { "FAIL" });
+        }
+    }
+    Ok(fails)
+}
+
+/// P1 wave-rich controls (filter: ctrl_ks8): `ctrl_down_ks8` (K axis split over 8 grid.y slices,
+/// per-slice cgate partials) + `ctrl_post_w4` (partials summed in the LDS cgate stage, four lanes per
+/// channel) vs the baseline mmv + ctrl_post triple, on the real blk.8 F32 loop-control weights. The
+/// split changes only the summation order inside each dot product (measured rel L2 3.4e-7): gate
+/// rel L2 < 1.0e-5 and 0 nonfinite vs the baseline; ctrl_post_w4 sums the slices in fixed ascending
+/// order before the barrier, so row 0 of the n = 4 outputs must be bit-identical to the n = 1 run.
+fn ctrl_ks8_check(model: &Model, g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    let mut fails = 0usize;
+    let submit = |rec: Rec| -> Result<()> {
+        let mut r = rec;
+        r.end(g)?;
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, r.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        unsafe { g.device.destroy_fence(f, None); g.device.free_command_buffers(g.pool, &[r.cb]) };
+        Ok(())
+    };
+    let id_zero = arena.alloc(g, 64)?;
+    id_zero.write(0, &[0u32; 16]);
+    let tab_zero = arena.alloc(g, 256)?;
+    tab_zero.write(0, &[0u32; 64]);
+    let dn = model.gguf.info("blk.8.loop_q_ctrl_down.weight")?.clone();
+    let (kdim, m, rb) = (dn.dims[0], dn.dims[1], dn.row_bytes());
+    ensure!(fmt_of(dn.ty).is_ok_and(|f| f == 0) && rb == kdim * 4 && m == 64, "ctrl_ks8: needs the F32 [64 x 2D] ctrl_down weight");
+    let wdown = arena.alloc(g, rb * m)?;
+    wdown.write(0, model.gguf.bytes("blk.8.loop_q_ctrl_down.weight")?);
+    let wg = arena.alloc(g, rb * m)?;
+    wg.write(0, model.gguf.bytes("blk.8.loop_q_ctrl_gain.weight")?);
+    let wf = arena.alloc(g, rb * m)?;
+    wf.write(0, model.gguf.bytes("blk.8.loop_q_ctrl_forget.weight")?);
+    let d = crate::engine::D;
+    let mut row0: Vec<Vec<f32>> = Vec::new(); // the ks8 outputs (row 0 per item) of the n = 1 run
+    for n in [1usize, 4] {
+        let nb = n.next_power_of_two() as u32;
+        let rnd = |sd0: u64, len: usize| -> Vec<f32> { let mut sd = sd0; (0..len).map(|_| lcg(&mut sd)).collect() };
+        let cg: Vec<_> = (0..3).map(|i| { let s = arena.alloc(g, n * kdim * 4).unwrap(); s.write(0, &rnd(41 + i as u64, n * kdim)); s }).collect();
+        let cur: Vec<_> = (0..3).map(|i| { let s = arena.alloc(g, n * d * 4).unwrap(); s.write(0, &rnd(7 + i as u64, n * d)); s }).collect();
+        let msg: Vec<_> = (0..3).map(|i| { let s = arena.alloc(g, n * d * 4).unwrap(); s.write(0, &rnd(71 + i as u64, n * d)); s }).collect();
+        let gate0: Vec<_> = (0..3).map(|_| arena.alloc(g, n * 64 * 4).unwrap()).collect();
+        let gate1: Vec<_> = (0..3).map(|_| arena.alloc(g, n * 64 * 8 * 4).unwrap()).collect(); // [n][S = 8][64] partials
+        let out0: Vec<_> = (0..3).map(|_| arena.alloc(g, n * d * 4).unwrap()).collect();
+        let out1: Vec<_> = (0..3).map(|_| arena.alloc(g, n * d * 4).unwrap()).collect();
+        let tick = arena.alloc(g, 256)?;
+        let mut tw = vec![0u32; 64];
+        tw[0] = n as u32;
+        tw[2] = n as u32;
+        tick.write(0, &tw);
+        // baseline: 3 ctrl_down mmv + 3 ctrl_post, one dispatch per item
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        for i in 0..3 {
+            let push = Push::new().p(wdown.addr).p(cg[i].addr).p(gate0[i].addr).p(tick.addr).p(id_zero.addr).p(id_zero.addr)
+                .u(rb as u32).u(kdim as u32).u(m as u32).u(n as u32).u(kdim as u32).u(m as u32).u(1).u(0).u(0).u(0).f(1.0).u(1).p(tab_zero.addr);
+            let pp = g.pipe("mmv", &[0, nb, 0, 0])?;
+            rec.dispatch(g, &pp, &push, (m as u32, 1, 1));
+            let push = Push::new().p(wg.addr).p(wf.addr).p(gate0[i].addr).p(cur[i].addr).p(msg[i].addr).p(out0[i].addr).p(tick.addr)
+                .u(d as u32).u(d as u32).u(d as u32);
+            let pp = g.pipe("ctrl_post", &[])?;
+            rec.dispatch(g, &pp, &push, (d.div_ceil(64) as u32, n as u32, 1));
+        }
+        submit(rec)?;
+        // ks8: one ctrl_down_ks8 (partials) + one ctrl_post_w4 (sums them, applies gain / forget / gate)
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let push = Push::new().p(wdown.addr).p(wdown.addr).p(wdown.addr)
+            .p(cg[0].addr).p(cg[1].addr).p(cg[2].addr).p(gate1[0].addr).p(gate1[1].addr).p(gate1[2].addr)
+            .p(tick.addr).p(tab_zero.addr)
+            .u(rb as u32).u(kdim as u32).u(m as u32).u(n as u32).u(kdim as u32).u(m as u32).u(0).u(0).f(1.0).u(1);
+        ensure!(push.0.len() == 128, "ctrl_down_ks8 push layout");
+        let pp = g.pipe("ctrl_down_ks8", &[nb])?;
+        rec.dispatch(g, &pp, &push, (m as u32, 8, 3));
+        let push = Push::new()
+            .p(wg.addr).p(wg.addr).p(wg.addr).p(wf.addr).p(wf.addr).p(wf.addr)
+            .p(gate1[0].addr).p(gate1[1].addr).p(gate1[2].addr)
+            .p(cur[0].addr).p(cur[1].addr).p(cur[2].addr).p(msg[0].addr).p(msg[1].addr).p(msg[2].addr)
+            .p(out1[0].addr).p(out1[1].addr).p(out1[2].addr).p(tick.addr)
+            .u(d as u32).u(d as u32).u(d as u32);
+        ensure!(push.0.len() == 164, "ctrl_post_w4 push layout");
+        let pp = g.pipe("ctrl_post_w4", &[])?;
+        rec.dispatch(g, &pp, &push, (d.div_ceil(16) as u32, n as u32, 3));
+        submit(rec)?;
+        let (mut num, mut den, mut bad) = (0f64, 0f64, 0usize);
+        for i in 0..3 {
+            let a = out0[i].read::<f32>(0, n * d);
+            let b = out1[i].read::<f32>(0, n * d);
+            for (&x, &y) in a.iter().zip(&b) {
+                if !x.is_finite() || !y.is_finite() { bad += 1; continue; }
+                num += ((x - y) as f64).powi(2);
+                den += (y as f64).powi(2);
+            }
+        }
+        let rel = (num / den.max(1e-12)).sqrt();
+        let ok = bad == 0 && rel < 1.0e-5;
+        fails += !ok as usize;
+        eprintln!("ctrl_ks8 n={n}: rel L2 {rel:.3e} vs mmv + ctrl_post, nonfinite {bad} {}", if ok { "ok" } else { "FAIL" });
+        if n == 1 {
+            row0 = (0..3).map(|i| out1[i].read::<f32>(0, d)).collect();
+        } else {
+            // fixed ascending slice order: the summed cgate is batch-row independent, row 0 is bit-identical
+            let mut bit = 0usize;
+            for i in 0..3 {
+                let a = out1[i].read::<f32>(0, n * d);
+                bit += a[..d].iter().zip(&row0[i]).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            }
+            let ok = bit == 0;
+            fails += !ok as usize;
+            eprintln!("ctrl_ks8 n=4 row 0 vs n=1 run: bit-mismatched words {bit} {}", if ok { "ok" } else { "FAIL" });
         }
     }
     Ok(fails)

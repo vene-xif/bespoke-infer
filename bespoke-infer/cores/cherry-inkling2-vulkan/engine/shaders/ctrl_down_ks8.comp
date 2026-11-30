@@ -1,0 +1,67 @@
+#version 460
+// P1 wave-rich loop-control down GEMV (plan "P1 - wave-rich GEMV layouts"): ctrl_down_packed with the K axis split
+// across 8 workgroup-y slices. Grid (rows, 8, 3) = 1536 workgroups of 64 threads for the three [64 x 4608] F32
+// controls, instead of ctrl_down_packed's (64, 1, 3) where each wave walks its row's 576 eight-value units 9 at a
+// time. Here a slice owns 1/8 of the row: lane t loads units t, t + 64 of its slice, so nearly every lane issues a
+// single independent 32 B load (no loop-carried dependency), and 1536 waves over 80 CUs give ~19 waves/CU.
+//
+// Output is per-slice partials, not the cgate vector: cg_partials[batch][S][64] f32 per item, i.e. the host grows
+// Ctl::cgate from n * 64 to n * 64 * S. The paired ctrl_post_w4.comp sums the eight slices in fixed ascending slice
+// order while it stages cgate in LDS, so the final cgate is deterministic and independent of batch row count.
+//
+// Push-constant block and batch handling are ctrl_down_packed.comp verbatim (NB register tile, p.b0 chunk, alpha,
+// F32 weight path); only the summation order inside a dot product changes, never the row mapping. y always receives
+// freshly computed partials, so p.acc is not applied (the packed arm is dispatched with acc = 0).
+#include "dq.glsl"
+
+const uint S = 8u;   // K slices; must match ctrl_post_w4.comp
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint NB = 1u;
+layout(push_constant, scalar) uniform P {
+    uint64_t w0, w1, w2;
+    uint64_t x0, x1, x2;
+    uint64_t y0, y1, y2;   // partial base [n][S][64] f32 (Ctl::cgate, n * 64 * S floats)
+    uint64_t tick, tabs;
+    uint row_bytes, kdim, m, n, ldx, ldy, b0, acc;
+    float alpha;
+    uint nmul;
+} p;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    if (row >= p.m) return;
+    uint item = gl_WorkGroupID.z;
+    uint64_t w = item == 0u ? p.w0 : (item == 1u ? p.w1 : p.w2);
+    uint64_t x = item == 0u ? p.x0 : (item == 1u ? p.x1 : p.x2);
+    uint64_t y = item == 0u ? p.y0 : (item == 1u ? p.y1 : p.y2);
+    uint nr = tick_n(p.tick);
+    uint nb = min(NB, nr - p.b0);
+    uint units = p.kdim >> 3;
+    // contiguous, gap-free slice ranges [s * units / S, (s + 1) * units / S)
+    uint u0 = (s * units) / S;
+    uint u1 = ((s + 1u) * units) / S;
+    uint64_t wr = w + uint64_t(row) * uint64_t(p.row_bytes);
+    float ac[NB];
+    for (uint b = 0u; b < NB; ++b) ac[b] = 0.0;
+    for (uint u = u0 + t; u < u1; u += 64u) {
+        V4 wv = V4(wr + uint64_t(u) * 32u);
+        vec4 wa = wv.v[0], wb = wv.v[1];
+        for (uint b = 0u; b < NB; ++b) {
+            if (b < nb) {
+                V4 xv = V4(x + uint64_t(p.b0 + b) * uint64_t(p.ldx) * 4u + uint64_t(u) * 32u);
+                vec4 a = xv.v[0], c = xv.v[1];
+                ac[b] += wa.x * a.x + wa.y * a.y + wa.z * a.z + wa.w * a.w + wb.x * c.x + wb.y * c.y + wb.z * c.z + wb.w * c.w;
+            }
+        }
+    }
+    for (uint b = 0u; b < NB; ++b) {
+        float v = p.alpha * wg_sum(ac[b]);
+        if (t == 0u && b < nb) {
+            uint64_t ya = y + (((uint64_t(p.b0 + b) * S + s) * uint64_t(p.ldy)) + row) * 4u;
+            F32(ya).v[0] = v;
+        }
+    }
+}

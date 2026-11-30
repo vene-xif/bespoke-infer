@@ -927,7 +927,15 @@ impl Rec {
             d.cmd_push_constants(self.cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
             d.cmd_dispatch_indirect(self.cb, args.buf, args.off as u64);
         }
-        self.barrier(g);
+        // P2 3a: same rule as dispatch/copy_at: inside a group consecutive independent commands
+        // share the barrier at group_end. The only in-group indirect is the attention L1152 group
+        // (attn3 / attn2-fallback ∥ kv_commit: attention reads cache cells < base + the batch
+        // planes, the commit writes cells >= base). Every other dispatch_indirect site runs
+        // outside a group (audit: dspark.rs and selftest.rs record with no groups; the qsa_union
+        // consumer at engine.rs keeps its explicit rec.barrier for the qargs INDIRECT_COMMAND_READ).
+        if !self.grouped || self.step.is_some() {
+            self.barrier(g);
+        }
         self.stamp(g, p.name);
         self.dispatches += 1;
     }
