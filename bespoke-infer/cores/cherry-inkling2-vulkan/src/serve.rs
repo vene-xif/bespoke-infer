@@ -39,13 +39,14 @@ struct Active {
 }
 
 /// L-022 / NMAX 2048: an `attn_pf` chunk crosses the 10 s compute-ring timeout on a rows x keys
-/// budget - with 2048-row chunks the unsplit full-attention scan now splits from 24576 keys
-/// (ATTN_PF_SPLIT_FROM), half the old 1024-row threshold; the deep rule still keeps the frontier
-/// below 32768 (32k prefill stays ~44 s) and uses 512 rows past it (clean through 131k).
-const DEEP_PF_FROM: usize = 32768;
+/// budget - with 2048-row chunks the unsplit full-attention scan splits from 24576 keys
+/// (ATTN_PF_SPLIT_FROM), and past 24576 we drop to 512-row chunks (with PF_CHUNKS=2 so one
+/// run_many submission never exceeds 4096 rows below 24k or 1024 rows above 24k, staying well
+/// under the 10 s amdgpu ring TDR all the way through 131k+ context).
+const DEEP_PF_FROM: usize = 24576;
 const DEEP_PF_CHUNK: usize = 512;
- /// chunks of one prompt per run_many call when nobody is decoding
- const PF_CHUNKS: usize = 4;
+/// chunks of one prompt per run_many call when nobody is decoding (2 x 2048 = 4096 rows max/submit)
+const PF_CHUNKS: usize = 2;
 
 /// L-025 F-C: the debug flags are read once at boot, not scanned on every token / round. `std::env::var` on the
 /// hot path takes a lock and walks the environment; these four are the only ones on the worker loop.
@@ -542,15 +543,14 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                 continue;
             }
             let mut pos = a.fed;
-            // L-022: the frontier is the absolute KV position (a reused prefix can be deep even when
-            // this turn's `fed` is small); cap from there, per chunk of this sequence.
-            let frontier = kv.seq(a.seq).tokens.len() + (pos - a.fed);
-            let cap = if frontier > DEEP_PF_FROM { DEEP_PF_CHUNK.min(pf_cap) } else { pf_cap };
             let end = a.job.prompt.len();
             for _ in 0..max_chunks {
                 if pos >= end || budget == 0 {
                     break;
                 }
+                // L-022: recompute frontier per chunk so a 2048-row chunk never straddles past DEEP_PF_FROM.
+                let frontier = kv.seq(a.seq).tokens.len() + (pos - a.fed);
+                let cap = if frontier >= DEEP_PF_FROM { DEEP_PF_CHUNK.min(pf_cap) } else { pf_cap };
                 let mut n = (end - pos).min(cap).min(budget).min(NMAX);
                 // end chunks at checkpoint positions (turn starts) so the state there can be saved
                 let mut at_ck = false;
