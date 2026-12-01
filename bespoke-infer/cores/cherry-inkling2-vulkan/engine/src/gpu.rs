@@ -960,6 +960,9 @@ impl Rec {
         }
         self.stamp(g, p.name);
         self.dispatches += 1;
+        // L-041b: step/debug mode must observe this dispatch too (the new qsa_cache_fill site
+        // relies on it exactly like dispatch / copy_at).
+        self.maybe_step(g, p.name);
     }
 
     pub fn copy(&mut self, g: &Gpu, src: &Slice, dst: &Slice, bytes: usize) {

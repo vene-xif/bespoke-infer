@@ -3126,15 +3126,19 @@ fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::
     tickw[16 + 4] = 1;
     tickw[16 + 7] = 0;
     tickw[16 + 8] = 1; // the cache epoch, as Engine::write_tick writes it
+    tickw[16 + 9] = 7; // L-041b: the per-visit LRU clock (RowDesc word 9)
     let tick = arena.alloc(g, tickw.len() * 4)?;
     tick.write(0, &tickw);
     let mut tickw2 = tickw.clone();
     tickw2[16 + 8] = 2; // bumped epoch (host-side lifecycle bump between ticks)
+    tickw2[16 + 9] = 8; // an epoch bump also advances the clock, just like Engine::write_tick
     let tick2 = arena.alloc(g, tickw2.len() * 4)?;
     tick2.write(0, &tickw2);
-    let mut sealw = vec![0u32; 8];
+    // sealed[res*8 + slot]: the multi-row fixture puts row 1 on res 1 (word 9), row 0 on res 0.
+    let mut sealw = vec![0u32; 16];
     sealw[slot] = f.sealed as u32;
-    let seal_s = arena.alloc(g, 32)?;
+    sealw[8 + slot] = f.sealed as u32;
+    let seal_s = arena.alloc(g, 64)?;
     seal_s.write(0, &sealw);
 
     // KVarN: seal tile 1 from the f16 tail ring and rebuild the reference (identical to qsa_case)
@@ -3173,6 +3177,18 @@ fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::
     let head = arena.alloc(g, (SETS * 4) as usize)?;
     let stats = arena.alloc(g, 64)?;
     stats.write(0, &[0u32; 16]);
+    // L-041b: one ctl block per fixture engine (wcnt, args{x,y,z}, compact dirty-set worklist).
+    let ctl = arena.alloc(g, 32 + SETS as usize * 4)?;
+    let reset_ctl = |rec: &mut Rec| {
+        rec.fill(g, &ctl, ctl.bytes, 0);
+        unsafe { g.device.cmd_fill_buffer(rec.cb, ctl.buf, (ctl.off + 20) as u64, 8, 1) }; // y=z=1
+    };
+    let rest = |tag: &str| -> bool {
+        let w = ctl.read::<u32>(0, 8 + SETS as usize);
+        let ok = w[0] == 0 && w[4] == 0 && w[5] == 1 && w[6] == 1;
+        if !ok { eprintln!("  qsa_cache {tag}: ctl rest state = {:?}", &w[..7]); }
+        ok
+    };
     let stat = move |w: usize| -> u64 {
         let v = stats.read::<u32>(0, 16);
         (v[2 * w] as u64) | ((v[2 * w + 1] as u64) << 32)
@@ -3190,6 +3206,25 @@ fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::
         (vec![], vec![])
     };
     let (selx, sely): (&[i32], &[i32]) = if collide { (&xl, &yl) } else { (&full, &full) };
+    // cacheable candidates (the tile-0 exclusion is the only b-dependent filter after ncand)
+    let cacheable: Vec<u32> = (0..ncand as u32).filter(|&b| !kvarn || b >= 32).collect();
+    let cc = cacheable.len() as u64;
+    // A bounded cacheable list: at most 8 blocks per set, so a fresh cache holds ALL of them.
+    // The full candidate list has buckets > 8 on (2,2); a warm visit over that list would really
+    // miss those blocks and launch fill WGs, which would make Case D's zero-WG proof vacuous.
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); SETS as usize];
+    for &b in &cacheable {
+        buckets[(crate::qsa::qc_hash(slot_id, b) % SETS) as usize].push(b);
+    }
+    let cached: Vec<u32> = buckets.iter().flat_map(|v| v.iter().take(8).copied()).collect();
+    let cached_list: Vec<i32> = cached.iter().map(|&b| b as i32).collect();
+    let cached_cc = cached.len() as u64;
+    let cached_refill_evictions: u64 = buckets.iter().map(|v| {
+        let c = v.len().min(8);
+        c.saturating_sub(8 - c) as u64
+    }).sum();
+    let sel_cached = arena.alloc(g, 8 * cached_list.len() * 4)?;
+    sel_cached.write(slot * cached_list.len(), &cached_list);
 
     let sel_x = arena.alloc(g, 8 * selx.len() * 4)?;
     let sel_y = arena.alloc(g, 8 * sely.len() * 4)?;
@@ -3200,25 +3235,30 @@ fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::
 
     let part_a = arena.alloc(g, 8 * 3 * 392 * 4)?;
     let nch_of = |nsel: usize| (4 * nsel + (pos + 1 - kme)).div_ceil(512);
-    let part_b = arena.alloc(g, 8 * nch_of(selx.len()) * 392 * 4)?;
+    let part_bytes = 8 * nch_of(selx.len()) * 392 * 4;
+    let cached_words = 8 * nch_of(cached_list.len()) * 392; // only the words attn writes for the bounded sel list
+    let part_b = arena.alloc(g, part_bytes)?;
+    let part_d = arena.alloc(g, part_bytes)?;
+    let part_f = arena.alloc(g, part_bytes)?;
+    let part_r = arena.alloc(g, part_bytes)?;
     let part_c = arena.alloc(g, 8 * 3 * 392 * 4)?;
-
-    // one cache pass: the visit's sel walk enqueued, then every set's chain filled (the dispatch
-    // barriers inside the rec order sel -> enq -> fill exactly like the engine's visit)
-    let qvisit = |rec: &mut Rec, sel_s: &crate::gpu::Slice, nsel: usize| -> Result<()> {
+    // one cache pass: enq turns these sel entries into per-set chains, fill consumes the compact
+    // dirty-set worklist through dispatch_indirect (ZERO WGs when every request was a tag hit).
+    // `nrow` mirrors Engine::write_tick's row count; multi-row fixtures use two distinct res slots.
+    let qvisit = |rec: &mut Rec, sel_s: &crate::gpu::Slice, nsel: usize, nrow: u32, tk: &crate::gpu::Slice| -> Result<()> {
         let pe = g.pipe("qsa_cache_enq", &[1, QW, kvarn as u32])?;
         let push = Push::new()
-            .p(sel_s.addr).p(req.addr).p(head.addr).p(tick.addr).p(seal_s.addr)
-            .u(nblk_g as u32).u(nsel as u32).u(nsel as u32).u(slot as u32).u(1).u(SETS);
-        assert_eq!(push.0.len(), 64, "qsa_cache_enq push layout");
-        rec.dispatch(g, &pe, &push, (nsel.div_ceil(256).max(1) as u32, 1, 1));
+            .p(sel_s.addr).p(req.addr).p(head.addr).p(ctl.addr).p(qcm.addr).p(tk.addr).p(seal_s.addr).p(stats.addr)
+            .u(nblk_g as u32).u(nsel as u32).u(nsel as u32).u(slot as u32).u(nrow).u(SETS);
+        assert_eq!(push.0.len(), 88, "qsa_cache_enq push layout");
+        rec.dispatch(g, &pe, &push, (((nrow as usize * nsel).div_ceil(256)).max(1) as u32, 1, 1));
         let pfill = g.pipe("qsa_cache_fill", &[f.kf, f.vf, f.kbf, f.vbf])?;
         let pushf = Push::new()
-            .p(req.addr).p(head.addr).p(qcm.addr).p(qcd.addr).p(tick.addr).p(seal_s.addr)
+            .p(req.addr).p(head.addr).p(qcm.addr).p(qcd.addr).p(ctl.addr).p(tk.addr).p(seal_s.addr)
             .p(pool_s.addr).p(f.page_bytes as u64).p(f.slot_off as u64).p(stats.addr)
             .u(SETS).u(nblk_g as u32).u(slot as u32);
-        assert_eq!(pushf.0.len(), 92, "qsa_cache_fill push layout");
-        rec.dispatch(g, &pfill, &pushf, (SETS, 1, 1));
+        assert_eq!(pushf.0.len(), 100, "qsa_cache_fill push layout");
+        rec.dispatch_indirect(g, &pfill, &pushf, &ctl.sub(16, 12));
         Ok(())
     };
     let attn_run = |rec: &mut Rec, part: &crate::gpu::Slice, sel_s: &crate::gpu::Slice, nsel: usize, tk: &crate::gpu::Slice, qc: u32| -> Result<()> {
@@ -3307,6 +3347,20 @@ fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::
         Ok(bad)
     };
 
+    let snap = || (0..8).map(stat).collect::<Vec<u64>>();
+    let deltas = |a: &[u64], b: &[u64], want: [u64; 8], tag: &str| -> bool {
+        let got: Vec<i64> = (0..8).map(|i| b[i] as i64 - a[i] as i64).collect();
+        let ok = got.iter().zip(want.iter()).all(|(g, w)| *g == *w as i64);
+        if !ok { eprintln!("  qsa_cache {tag}: counter deltas {got:?}, want {want:?}"); }
+        ok
+    };
+    let mut per_set = vec![0usize; SETS as usize];
+    for &b in &cacheable {
+        per_set[(crate::qsa::qc_hash(slot_id, b) % SETS) as usize] += 1;
+    }
+    let fills: u64 = per_set.iter().map(|&c| c.min(8) as u64).sum();
+    let over: u64 = per_set.iter().map(|&c| c.saturating_sub(8) as u64).sum();
+
     let mut bad = 0usize;
     // run A (miss mode only): QCACHE = 0 with the REAL addresses pushed - dead-strip must be inert
     if !collide {
@@ -3314,6 +3368,7 @@ fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::
         rec.begin(g, false)?;
         rec.fill(g, &head, head.bytes, 0);
         rec.fill(g, &qcm, qcm.bytes, 0);
+        reset_ctl(&mut rec);
         attn_run(&mut rec, &part_a, &sel_x, selx.len(), &tick, 0)?;
         qsa_submit(g, &mut rec)?;
         for w in 0..8 {
@@ -3322,6 +3377,7 @@ fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::
                 eprintln!("  qsa_cache A: QCACHE=0 touched counter {w} = {}", stat(w));
             }
         }
+        if !rest("A") { bad += 1; }
     }
 
     // run B / visit 1: the first cache pass over `selx`
@@ -3331,8 +3387,9 @@ fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::
         if collide {
             rec.fill(g, &head, head.bytes, 0);
             rec.fill(g, &qcm, qcm.bytes, 0);
+            reset_ctl(&mut rec);
         }
-        qvisit(&mut rec, &sel_x, selx.len())?;
+        qvisit(&mut rec, &sel_x, selx.len(), 1, &tick)?;
         attn_run(&mut rec, &part_b, &sel_x, selx.len(), &tick, 1)?;
         qsa_submit(g, &mut rec)?;
         bad += cmp_part(&part_b.read::<f32>(0, 8 * nch_of(selx.len()) * 392), nch_of(selx.len()), selx, if collide { "X1" } else { "B" })?;
@@ -3344,47 +3401,43 @@ fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::
             }
         } else {
             // the CPU-emulated first-visit totals: per-set ascending order fills <= 8, drops the rest
-            let cacheable: Vec<u32> = (0..ncand as u32).filter(|&b| !kvarn || b >= 32).collect();
-            let mut per_set = vec![0usize; SETS as usize];
-            for &b in &cacheable {
-                per_set[(crate::qsa::qc_hash(slot_id, b) % SETS) as usize] += 1;
-            }
-            let fills: u64 = per_set.iter().map(|&c| c.min(8) as u64).sum();
-            let over: u64 = per_set.iter().map(|&c| c.saturating_sub(8) as u64).sum();
-            let cc = cacheable.len() as u64;
             if stat(0) != 1 || stat(1) != cc || stat(4) != fills || stat(6) != over || stat(2) + stat(3) != 4 * cc || stat(2) != 4 * (cc - over) || stat(5) != 0 {
                 bad += 1;
                 eprintln!("  qsa_cache B counters: {:?}, want visits 1 enq {cc} hits {} misses {} fills {fills} evict 0 overflow {over}",
                           (0..8).map(stat).collect::<Vec<_>>(), 4 * (cc - over), 4 * over);
             }
         }
+        if stat(7) != 0 { bad += 1; eprintln!("  qsa_cache B/{}: enq-side hits {} on a full-miss visit", if collide { "X1" } else { "B" }, stat(7)); }
+        if !rest(if collide { "collide v1" } else { "B" }) { bad += 1; }
     }
 
     if collide {
         // visit 2 (Y): eight other set-0 blocks -> every fill evicts the stalest X line
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
-        qvisit(&mut rec, &sel_y, sely.len())?;
+        qvisit(&mut rec, &sel_y, sely.len(), 1, &tick)?;
         attn_run(&mut rec, &part_c, &sel_y, sely.len(), &tick, 1)?;
         qsa_submit(g, &mut rec)?;
-        if (stat(0), stat(1), stat(2), stat(3), stat(4), stat(5), stat(6)) != (2, 17, 64, 4, 16, 8, 1) {
+        if (stat(0), stat(1), stat(2), stat(3), stat(4), stat(5), stat(6), stat(7)) != (2, 17, 36, 32, 16, 8, 1, 0) {
             bad += 1;
             eprintln!("  qsa_cache collide v2 counters: {:?}", (0..8).map(stat).collect::<Vec<_>>());
         }
-        // visit 3 (X again): evicted -> refill (ascending -> the same way assignment, 8 evictions)
+        if !rest("collide v2") { bad += 1; }
+        // visit 3 (X again): with the visit clock ALL v1/v2 stamps tie at 7, so the victim walk
+        // keeps reusing the lowest way id (way 0) during Y; seven X lines survive and resolve as
+        // enq-side hits, only two X requests re-link (one cached miss + the 9th overflow).
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
-        qvisit(&mut rec, &sel_x2, selx.len())?;
+        qvisit(&mut rec, &sel_x2, selx.len(), 1, &tick)?;
         attn_run(&mut rec, &part_a, &sel_x2, selx.len(), &tick, 1)?;
         qsa_submit(g, &mut rec)?;
-        if (stat(0), stat(1), stat(2), stat(3), stat(4), stat(5), stat(6)) != (3, 26, 96, 8, 24, 16, 2) {
+        if (stat(0), stat(1), stat(2), stat(3), stat(4), stat(5), stat(6), stat(7)) != (3, 19, 68, 36, 18, 10, 1, 7) {
             bad += 1;
             eprintln!("  qsa_cache collide v3 counters: {:?}", (0..8).map(stat).collect::<Vec<_>>());
         }
+        if !rest("collide v3") { bad += 1; }
     } else {
         // run C: the epoch bump must silence every tag - bit-identical to run A, misses_keys += 4C
-        let cacheable: Vec<u32> = (0..ncand as u32).filter(|&b| !kvarn || b >= 32).collect();
-        let cc = cacheable.len() as u64;
         let (h0, m0) = (stat(2), stat(3));
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
@@ -3401,6 +3454,238 @@ fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::
             let first = pa.iter().zip(pc.iter()).position(|(a, b)| a.to_bits() != b.to_bits()).unwrap_or(0);
             eprintln!("  qsa_cache C: epoch bump changed partial word {first} (A {:e} vs C {:e})", pa[first], pc[first]);
         }
+        if !rest("C") { bad += 1; }
+
+        // Cold reference for the bounded list: the full candidate list has sets with > 8 blocks,
+        // so reuse of part_b from Case B would make D's bit-identity check compare different sel
+        // lists (and D would really miss those overflow blocks). Re-fill a fresh cache with only
+        // the bounded list and overwrite part_b with its cold trunc16 partials.
+        let s0 = snap();
+        {
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            rec.fill(g, &qcm, qcm.bytes, 0);
+            rec.fill(g, &head, head.bytes, 0);
+            reset_ctl(&mut rec);
+            qvisit(&mut rec, &sel_cached, cached_list.len(), 1, &tick)?;
+            attn_run(&mut rec, &part_b, &sel_cached, cached_list.len(), &tick, 1)?;
+            qsa_submit(g, &mut rec)?;
+        }
+        let s1 = snap();
+        if !deltas(&s0, &s1, [1, cached_cc, 4 * cached_cc, 0, cached_cc, 0, 0, 0], "D cold ref") { bad += 1; }
+        if !rest("D cold ref") { bad += 1; }
+
+        // run D: warm zero-miss visit. Every enq request is an epoch-1 tag hit, so no chain, no
+        // worklist slot and ZERO launched fill WGs: stat0 (visits) must NOT move, unlike stat7.
+        let s0 = snap();
+        {
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            qvisit(&mut rec, &sel_cached, cached_list.len(), 1, &tick)?;
+            attn_run(&mut rec, &part_d, &sel_cached, cached_list.len(), &tick, 1)?;
+            qsa_submit(g, &mut rec)?;
+        }
+        let s1 = snap();
+        if !deltas(&s0, &s1, [0, 0, 4 * cached_cc, 0, 0, 0, 0, cached_cc], "D warm") { bad += 1; }
+        if !rest("D warm") { bad += 1; }
+        let pb = part_b.read::<f32>(0, cached_words);
+        let pd = part_d.read::<f32>(0, cached_words);
+        if pd.iter().zip(pb.iter()).any(|(a, b)| a.to_bits() != b.to_bits()) {
+            bad += 1;
+            let first = pd.iter().zip(pb.iter()).position(|(a, b)| a.to_bits() != b.to_bits()).unwrap_or(0);
+            eprintln!("  qsa_cache D: warm cache changed partial word {first} (B {:e} vs D {:e})", pb[first], pd[first]);
+        }
+
+        // run F: epoch invalidation on a warm cache. The enq tag filter misses every line even
+        // though the payload is intact, so all requests re-link and fill again at epoch 2.
+        let s0 = snap();
+        {
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            qvisit(&mut rec, &sel_cached, cached_list.len(), 1, &tick2)?;
+            attn_run(&mut rec, &part_f, &sel_cached, cached_list.len(), &tick2, 1)?;
+            qsa_submit(g, &mut rec)?;
+        }
+        let s1 = snap();
+        if !deltas(&s0, &s1, [1, cached_cc, 4 * cached_cc, 0, cached_cc, cached_refill_evictions, 0, 0], "F epoch") { bad += 1; }
+        if !rest("F epoch") { bad += 1; }
+        bad += cmp_part(&part_f.read::<f32>(0, cached_words), nch_of(cached_list.len()), &cached_list, "F epoch")?;
+
+        // run E: genuine partial misses. Split the cacheable candidates into two DISJOINT halves
+        // (one block per set warm, the rest of that set cold); do NOT assume there are unselected
+        // blocks below ncand when the fixture's sel list already spans all of it. The warm pass
+        // fills only `warm`, then the mixed visit hits those and misses / fills `cold`.
+        let warm: Vec<u32> = buckets.iter().filter_map(|v| v.first().copied()).collect();
+        let cold: Vec<u32> = buckets.iter().flat_map(|v| v.iter().skip(1).take(7).copied()).collect(); // <= 8 per set total
+        assert!(!warm.is_empty() && !cold.is_empty(), "partial-miss fixture needs both halves (warm {}, cold {})", warm.len(), cold.len());
+        let warm_list: Vec<i32> = warm.iter().map(|&b| b as i32).collect();
+        let mut e_list = warm_list.clone();
+        e_list.extend(cold.iter().map(|&b| b as i32));
+        let sel_half = arena.alloc(g, 8 * warm_list.len() * 4)?;
+        sel_half.write(slot * warm_list.len(), &warm_list);
+        let sel_e = arena.alloc(g, 8 * e_list.len() * 4)?;
+        sel_e.write(slot * e_list.len(), &e_list);
+        let wn = warm.len() as u64;
+        let cn = cold.len() as u64;
+        let s0 = snap();
+        {
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            rec.fill(g, &qcm, qcm.bytes, 0);
+            rec.fill(g, &head, head.bytes, 0);
+            reset_ctl(&mut rec);
+            qvisit(&mut rec, &sel_half, warm_list.len(), 1, &tick)?;
+            qsa_submit(g, &mut rec)?;
+        }
+        let s1 = snap();
+        if !deltas(&s0, &s1, [1, wn, 0, 0, wn, 0, 0, 0], "E warmup") { bad += 1; }
+        if !rest("E warmup") { bad += 1; }
+        {
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            qvisit(&mut rec, &sel_e, e_list.len(), 1, &tick)?;
+            qsa_submit(g, &mut rec)?;
+        }
+        let s2 = snap();
+        if !deltas(&s1, &s2, [1, cn, 0, 0, cn, 0, 0, wn], "E partial") { bad += 1; }
+        if !rest("E partial") { bad += 1; }
+
+        // multi-row: two rows with the SAME block ids but different res slots (0 and 1), so the
+        // shared set space and shared worklist slots are exercised with row 0 hitting (cached at
+        // res 0) and row 1 missing (cold at res 1). on_step reads ctl right after enq to pin the
+        // compact count / dense slot set that the subsequent indirect fill consumes.
+        let mut tickw3 = vec![0u32; 16 + 12 * 2];
+        tickw3[0] = 2;
+        tickw3[1] = 2;
+        tickw3[2] = 1;
+        for r in 0..2usize {
+            let o = 16 + r * 12;
+            tickw3[o] = r as u32;                        // res slot: 0 for row 0, 1 for row 1
+            tickw3[o + 1] = pos as u32;
+            tickw3[o + 2] = f.base as u32;
+            tickw3[o + 3] = r as u32;
+            tickw3[o + 4] = 1;
+            tickw3[o + 5] = pt.addr as u32;
+            tickw3[o + 6] = (pt.addr >> 32) as u32;
+            tickw3[o + 7] = r as u32;
+            tickw3[o + 8] = 1;
+            tickw3[o + 9] = 11;                          // this visit's clock
+        }
+        let tick3 = arena.alloc(g, tickw3.len() * 4)?;
+        tick3.write(0, &tickw3);
+        let sel_mr = arena.alloc(g, 8 * 2 * warm_list.len() * 4)?;
+        sel_mr.write((0 * 8 + slot) * warm_list.len(), &warm_list);
+        sel_mr.write((1 * 8 + slot) * warm_list.len(), &warm_list);
+        let s0 = snap();
+        {
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            rec.fill(g, &qcm, qcm.bytes, 0);
+            rec.fill(g, &head, head.bytes, 0);
+            reset_ctl(&mut rec);
+            qvisit(&mut rec, &sel_half, warm_list.len(), 1, &tick)?;
+            qsa_submit(g, &mut rec)?;
+        }
+        let s1 = snap();
+        if !deltas(&s0, &s1, [1, wn, 0, 0, wn, 0, 0, 0], "multi-row warmup") { bad += 1; }
+        // Row 1 (res = 1 -> slot_id = 8 + slot_id) may map several of its duplicate blocks to the
+        // same set: the worklist is per DIRTY SET, not per request (unlike stat1).
+        let dirty = warm.iter().map(|&b| crate::qsa::qc_hash(8 + slot_id, b) % SETS).collect::<std::collections::HashSet<_>>().len() as u32;
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Vec<u32>>::new()));
+        {
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let sink = seen.clone();
+            rec.on_step = Some(Box::new(move |name| {
+                if name == "qsa_cache_enq" {
+                    sink.borrow_mut().push(ctl.read::<u32>(0, 8 + SETS as usize));
+                }
+                Ok(())
+            }));
+            let sf = g.fence()?;
+            rec.step = Some((g.cq, sf));
+            qvisit(&mut rec, &sel_mr, warm_list.len(), 2, &tick3)?;
+            qsa_submit(g, &mut rec)?;
+            unsafe { g.device.destroy_fence(sf, None) };
+        }
+        let s2 = snap();
+        if !deltas(&s1, &s2, [1, wn, 0, 0, wn, 0, 0, wn], "multi-row") { bad += 1; }
+        if !rest("multi-row") { bad += 1; }
+        {
+            let seen = seen.borrow();
+            if seen.len() != 1 {
+                bad += 1;
+                eprintln!("  qsa_cache multi-row: {} enq step snapshots, want 1", seen.len());
+            } else {
+                let w = &seen[0];
+                if w[0] != dirty || w[4] != dirty || w[5] != 1 || w[6] != 1 {
+                    bad += 1;
+                    eprintln!("  qsa_cache multi-row: enq ctl {:?}, want wcnt/args.x {dirty} (distinct row-1 sets, {} requests)", &w[..7], warm.len());
+                }
+                if w[8..8 + SETS as usize].iter().take(dirty as usize).any(|&s| s >= SETS) {
+                    bad += 1;
+                    eprintln!("  qsa_cache multi-row: bad worklist set {:?}", &w[8..]);
+                }
+            }
+        }
+
+        // recorded-CB replay: the SAME command buffer is submitted three times while the host
+        // rewrites only the tick block (word 9 clock, then word 8 epoch + clock). No push constant
+        // or CPU-visible grid rides the CB; a clock-only rewrite must stay a warm hit, an epoch
+        // rewrite must invalidate every tag. The recorded indirect args are rebuilt by enq each
+        // replay and the fill self-reset leaves ctl at rest after each submit.
+        // The multi-row visit shares this tiny 8-set pool and may have evicted some res-0 lines.
+        // Clear tags / heads / ctl first so phase 1 is a genuine cold prime of ALL bounded blocks
+        // at epoch 2; only then does the clock-only phase 2 have to hit every one of them.
+        {
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            rec.fill(g, &qcm, qcm.bytes, 0);
+            rec.fill(g, &head, head.bytes, 0);
+            reset_ctl(&mut rec);
+            qsa_submit(g, &mut rec)?;
+        }
+        if !rest("replay clear") { bad += 1; }
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        qvisit(&mut rec, &sel_cached, cached_list.len(), 1, &tick2)?;
+        attn_run(&mut rec, &part_r, &sel_cached, cached_list.len(), &tick2, 1)?;
+        rec.end(g)?;
+        let replay_cb = rec.cb;
+        let replay = || -> Result<()> {
+            let fl = g.fence()?;
+            gpu::submit(g, g.cq, replay_cb, fl)?;
+            gpu::wait(g, fl, 0)?;
+            unsafe { g.device.destroy_fence(fl, None) };
+            Ok(())
+        };
+        let rpre = snap();
+        replay()?;
+        bad += cmp_part(&part_r.read::<f32>(0, cached_words), nch_of(cached_list.len()), &cached_list, "replay cold")?;
+        if stat(7) != rpre[7] || !rest("replay cold") { bad += 1; }
+        let r1 = part_r.read::<f32>(0, cached_words);
+        let rbase = snap();
+        // Only the tick block changes between submissions of the SAME recorded command buffer.
+        tick2.write(16 + 9, &[9]);
+        replay()?;
+        let s0 = snap();
+        if !deltas(&rbase, &s0, [0, 0, 4 * cached_cc, 0, 0, 0, 0, cached_cc], "replay clock") { bad += 1; }
+        let r2 = part_r.read::<f32>(0, cached_words);
+        if r2.iter().zip(r1.iter()).any(|(a, b)| a.to_bits() != b.to_bits()) {
+            bad += 1;
+            let first = r2.iter().zip(r1.iter()).position(|(a, b)| a.to_bits() != b.to_bits()).unwrap_or(0);
+            eprintln!("  qsa_cache replay clock rewrote partial word {first} ({} vs {})", r1[first], r2[first]);
+        }
+        if !rest("replay clock") { bad += 1; }
+        tick2.write(16 + 8, &[3]);
+        tick2.write(16 + 9, &[10]);
+        replay()?;
+        let s1 = snap();
+        if s1[0] != s0[0] + 1 || s1[1] != s0[1] + cached_cc || s1[7] != s0[7] || s1[2] != s0[2] + 4 * cached_cc || s1[3] != s0[3] {
+            bad += 1;
+            eprintln!("  qsa_cache replay epoch counters {:?} -> {:?}, want visits +1, enq +{cached_cc}, hits_keys +{cached_cc}*4, enq hits unchanged", s0, s1);
+        }
+        if !rest("replay epoch") { bad += 1; }
     }
     Ok(bad)
 }

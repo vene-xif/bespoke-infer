@@ -14,6 +14,9 @@
 // memoryBarrierBuffer, and only then linked into the per-set chain by the release-mode
 // atomicExchange on the coherent GU32 head (the router_fused RMW pattern). Correctness across the
 // chain rests on the full device barrier Rec::dispatch emits between enq and fill - never group them.
+// L-041b: a tag hit resolves here (deterministic row-clock stamp bump, no link, no fill work); only
+// real misses link a chain, and the first miss of each set reserves one compact worklist slot plus
+// the indirect grid word. The fill reads that worklist, not a static one-WG-per-set grid.
 // scoped release RMW on the chain heads (router_fused.comp's pattern; the extension must precede
 // the includes, which carry declarations)
 #extension GL_KHR_memory_scope_semantics : require
@@ -23,7 +26,7 @@ layout(local_size_x = 256) in;
 struct QcReq { uint block; uint row_sel; uint next; };   // row_sel = (r << 24) | j; next = chain link (0 = end)
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer QCREQ { QcReq v[]; };
 layout(push_constant, scalar) uniform P {
-    uint64_t sel, req, head, tick, sealed;
+    uint64_t sel, req, head, ctl, meta, tick, sealed, stats;
     uint nblk, kstride, nsel, slot, ncap, sets;
 } p;
 // window exclusion / exact window, identical to qsa_score / qsa_sel / attn_qsa (no kv.glsl include:
@@ -51,8 +54,25 @@ void main() {
     if (4u * uint(b) + 3u >= sealed_eff) return;              // not fully sealed (tiles are 128-aligned)
     if (KVN != 0u && uint(b) < 32u) return;                   // tile 0: the pool cells hold garbage
     const uint set = qc_hash(res * 8u + p.slot, uint(b)) % p.sets;
-    QCREQ(p.req).v[i] = QcReq(uint(b), (r << 24) | j, 0u);    // entry i is this thread's alone
-    memoryBarrierBuffer();                                    // payload visible before the link
+    // A line already carrying this row's epoch is a warm hit: bump its LRU stamp with the visit
+    // clock (identical for every row of this submit, so concurrent bumps are benign) and skip the
+    // link. The fill never sees this request; a zero-miss visit launches ZERO fill workgroups.
+    const uint epoch = row_epoch(p.tick, r);
+    const int hit = qc_lookup(p.meta, set, epoch, qc_tag_lo(res * 8u + p.slot, uint(b)));
+    if (hit >= 0) {
+        GU32(p.meta).v[((set * QC_WAYS + uint(hit)) * 4u) + 2u] = row_clock(p.tick, r);
+        qc_stat(p.stats, 7u, 1u);                           // enq-side hit skips
+        return;
+    }
+    QCREQ(p.req).v[i] = QcReq(uint(b), (r << 24) | j, 0u);  // entry i is this thread's alone
+    memoryBarrierBuffer();                                  // payload visible before the link
     const uint prev = atomicExchange(GU32(p.head).v[set], i + 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
-    QCREQ(p.req).v[i].next = prev;                            // 0 = end of chain; head value is idx + 1
+    QCREQ(p.req).v[i].next = prev;                          // 0 = end of chain; head value is idx + 1
+    if (prev == 0u) {                                       // first link of this set this visit (I3)
+        // glslc requires zero storage semantics for a relaxed RMW; this is device-scope relaxed,
+        // and the enq -> fill dispatch barrier publishes both values (I3/I4).
+        const uint s = atomicAdd(GU32(p.ctl).v[QC_WCNT], 1u, gl_ScopeDevice, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+        GU32(p.ctl).v[QC_WL + s] = set;                     // published by the enq -> fill dispatch barrier (I4)
+        atomicMax(GU32(p.ctl).v[QC_ARGS], s + 1u, gl_ScopeDevice, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+    }
 }

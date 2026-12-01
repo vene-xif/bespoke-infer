@@ -1073,6 +1073,9 @@ pub(crate) const SPARSE_ROWS: usize = 8;
 pub struct QsaEpoch {
     v: Vec<std::cell::Cell<u32>>,
     wrap: std::cell::Cell<bool>,
+    /// L-041b: monotone per-visit LRU-stamp clock written into RowDesc word 9. Stamps are a
+    /// heuristic, so a wrap merely restarts at 1 (no tag-pool zeroing is needed for it).
+    clock: std::cell::Cell<u32>,
 }
 
 impl QsaEpoch {
@@ -1089,6 +1092,14 @@ impl QsaEpoch {
 
     pub fn get(&self, res: usize) -> u32 {
         self.v[res].get()
+    }
+
+    /// Advance once per tick write; the stamp never stores boot 0 or the wrap sentinel.
+    pub fn advance(&self) -> u32 {
+        let c = self.clock.get();
+        let n = if c >= 0xFFFF_FFFE { 1 } else { c + 1 };
+        self.clock.set(n);
+        n
     }
 }
 
@@ -1702,7 +1713,7 @@ impl Card {
         let tune = std::cell::RefCell::new(crate::tune::Tune::load(&g.pci));
         // L-041: epochs count from 1 with the cache on (a 0 epoch matches nothing: tag words are
         // zero-invalid at boot); absent = off, RowDesc word 8 stays a declared-unused 0.
-        let qepoch = qsa.as_ref().and_then(|q| q.qcache.as_ref()).map(|_| std::rc::Rc::new(QsaEpoch { v: (0..nres).map(|_| std::cell::Cell::new(1)).collect(), wrap: std::cell::Cell::new(false) }));
+        let qepoch = qsa.as_ref().and_then(|q| q.qcache.as_ref()).map(|_| std::rc::Rc::new(QsaEpoch { v: (0..nres).map(|_| std::cell::Cell::new(1)).collect(), wrap: std::cell::Cell::new(false), clock: std::cell::Cell::new(0) }));
         Ok(Card { kvf, page_bytes, slot_off, tail, tail_cap, sealed, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default(), draft, tap_dump: None, tap_dump_on: std::cell::Cell::new(false), dcache: Default::default(), sparse, sparse_on: std::cell::Cell::new(sp_on), sparse_ctx,
             qsa, qsa_on: std::cell::Cell::new(true), ram: std::cell::Cell::new(if ram_kv { pool.addr } else { 0 }), ram_host: Default::default(), qsa_frontier: (0..nres).map(|_| std::cell::Cell::new(0)).collect(), qsa_disarmed: (0..nres).map(|_| std::cell::Cell::new(false)).collect(), qepoch,
             vision, emb_tab: None, embarena: None, cb_retire: vec![], emb_row_bytes: 0 })
@@ -2906,6 +2917,9 @@ impl Engine {
                 }
             }
         }
+        // L-041b: RowDesc word 9 is the visit clock: ONE value per tick (identical for all rows),
+        // so the enq-side hit bump is deterministic and recorded CBs read it live from the tick.
+        let clk = self.card.qepoch.as_ref().map_or(0, |q| q.advance());
         let mut w = vec![0u32; TICK_WORDS];
         w[0] = n as u32;
         w[2] = b.outs.len() as u32;
@@ -2937,6 +2951,7 @@ impl Engine {
                 // per-visit value must come from the tick block (recorded CBs replay frozen pushes),
                 // and the recorded enq / fill / attn_qsa / attn_qsa_u dispatches read it there.
                 w[o + 8] = self.card.qepoch.as_ref().map_or(0, |q| q.get(res));
+                w[o + 9] = clk; // L-041b: per-visit LRU stamp clock (enq hit bumps + fill)
             }
             i = j;
         }
@@ -3403,14 +3418,16 @@ impl Engine {
                 let push = Push::new().p(sco).p(qs.sel.addr).p(k.tick).u(qs.nblk).u(ki).u(qs.cfg.kblk).u(i as u32).u(ncap);
                 assert_eq!(push.0.len(), 44, "qsa_sel push layout");
                 rec.dispatch(g, &pl, &push, (k.n as u32, 1, 1));
-                // L-041: the block-cache pass for this visit (qsa_cache.glsl). enq turns the sel[]
-                // entries the two attention kernels are about to walk into per-set request chains
-                // (payload store, memoryBarrierBuffer, release exchange - Rev-1 finding 8); fill
-                // consumes the chains - one workgroup per set, the sole writer of its tags / stamps
-                // / payload this dispatch - and repacks the blocks as trunc16-f16 behind epoch tags.
-                // Both sit OUTSIDE any group, so Rec::dispatch puts a full device barrier on each:
-                // sel -> enq read, enq payload -> fill read, fill payload/tag -> attn tag lookup.
-                // Never group them with each other or with the attn dispatches (device scope).
+                // L-041b: the block-cache pass for this visit (qsa_cache.glsl). enq resolves tag hits in
+                // place (row-clock stamp bump, no chain) and links only real misses; for the first miss of
+                // each set it reserves one slot in the compact dirty-set worklist and lifts ctl.args.x.
+                // fill is a dispatch_indirect on that worklist: ONE WG per dirty set, ZERO WGs on a warm
+                // visit, and WG 0 restores the ctl rest state for the next visit. Both dispatches sit
+                // OUTSIDE any group, so Rec::dispatch / dispatch_indirect put a full device barrier on
+                // each: sel -> enq read, enq worklist / payload -> fill read and indirect-args fetch
+                // (INDIRECT_COMMAND_READ / DRAW_INDIRECT are covered by Rec::sync, no extra rec.barrier
+                // unlike the grouped qsa_union site), fill payload / tag -> attn tag lookup. Never group
+                // them with each other or with the attn dispatches (device scope).
                 if let Some(qc) = qs.qcache.as_ref() {
                     // tile-0 exclusion (spec 5.1): if EITHER plane of this visit's full slot is
                     // KVarN, tile 0 of the pair is tail-pinned and its pool cells were never
@@ -3423,15 +3440,18 @@ impl Engine {
                         .p(qs.sel.addr)
                         .p(qc.req.addr)
                         .p(qc.head.addr)
+                        .p(qc.ctl.addr)
+                        .p(qc.meta.addr)
                         .p(k.tick)
                         .p(c.sealed.addr)
+                        .p(qc.stats.addr)
                         .u(qs.nblk)
                         .u(qs.cfg.kblk)
                         .u(ki)
                         .u(i as u32)
                         .u(ncap)
                         .u(qc.sets);
-                    assert_eq!(pushq.0.len(), 64, "qsa_cache_enq push layout");
+                    assert_eq!(pushq.0.len(), 88, "qsa_cache_enq push layout");
                     rec.dispatch(g, &pqc, &pushq, (((k.n as u32) * ki).div_ceil(256), 1, 1));
                     let pcf = g.pipe("qsa_cache_fill", &sp)?;
                     let pushf = Push::new()
@@ -3439,6 +3459,7 @@ impl Engine {
                         .p(qc.head.addr)
                         .p(qc.meta.addr)
                         .p(qc.data.addr)
+                        .p(qc.ctl.addr)
                         .p(k.tick)
                         .p(c.sealed.addr)
                         .p(base)
@@ -3448,8 +3469,8 @@ impl Engine {
                         .u(qc.sets)
                         .u(qs.nblk)
                         .u(i as u32);
-                    assert_eq!(pushf.0.len(), 92, "qsa_cache_fill push layout");
-                    rec.dispatch(g, &pcf, &pushf, (qc.sets, 1, 1));
+                    assert_eq!(pushf.0.len(), 100, "qsa_cache_fill push layout");
+                    rec.dispatch_indirect(g, &pcf, &pushf, &qc.args);
                 }
                 qsel = qs.sel.addr;
                 qs_uhead = qs.uhead.addr;

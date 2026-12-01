@@ -91,6 +91,10 @@ pub struct QCache {
     pub req: Slice,
     /// per-set chain heads: stored value = req index + 1, 0 = empty (boot-zeroed)
     pub head: Slice,
+    /// L-041b ctl block: wcnt@0, indirect args {x,1,1}@16, worklist@32 (qsa_cache.glsl QC_*)
+    pub ctl: Slice,
+    /// dispatch_indirect args window = ctl[16..28] (12 B)
+    pub args: Slice,
     /// BAR probe counters: 8 x u64 {visits, enq, hits_keys, misses_keys, fills, evictions, overflow_nodes, aux}
     pub stats: Slice,
 }
@@ -103,6 +107,13 @@ pub fn qc_geometry(mib: usize) -> Option<(u32, usize, usize)> {
     }
     let sets = (mib << 20) / 16_400 / 8;
     Some((sets as u32, sets * 8 * 16_384, sets * 8 * 16))
+}
+
+/// L-041b: bytes of the per-engine ctl block (wcnt 0..16, args 16..28, worklist 32..).
+/// `wl_cap = min(8 * kblk, sets)`: enq is guarded to `nrow * nsel <= 8 * kblk` requests, and
+/// distinct sets cannot exceed `sets`, so one slot per dirty set always fits.
+pub fn qc_ctl_bytes(sets: u32, kblk: u32) -> usize {
+    32 + 4 * (8usize * kblk as usize).min(sets as usize)
 }
 
 /// CPU mirror of `qc_hash` in qsa_cache.glsl (the selftest collide fixture picks forced-collision
@@ -228,6 +239,10 @@ impl Qsa {
                 let head = s.alloc(g, (sets as usize) * 4)?;
                 let data = s.alloc(g, data_bytes)?;
                 let meta = s.alloc(g, meta_bytes)?;
+                // L-041b: one ctl block per engine (all visits serialized on cq), scratch arena
+                // like head/req; every arena buffer carries INDIRECT_BUFFER usage (gpu.rs).
+                let ctl = s.alloc(g, qc_ctl_bytes(sets, cfg.kblk))?;
+                debug_assert_eq!(ctl.off % 16, 0, "qsa cache indirect args alignment");
                 // boot-zero meta + heads (never silent: scratch bytes are undefined at boot, and a
                 // garbage {epoch == 1, tag} pair could match a first-visit key and silently serve the
                 // wrong bytes). A zero tag is invalid by construction (epoch counts from 1); a zero
@@ -237,6 +252,9 @@ impl Qsa {
                 unsafe {
                     g.device.cmd_fill_buffer(rec.cb, meta.buf, meta.off as u64, meta.bytes as u64, 0);
                     g.device.cmd_fill_buffer(rec.cb, head.buf, head.off as u64, head.bytes as u64, 0);
+                    g.device.cmd_fill_buffer(rec.cb, ctl.buf, ctl.off as u64, ctl.bytes as u64, 0);
+                    // args = {x=0, y=1, z=1} at rest (vkCmdFillBuffer writes a u32 pattern).
+                    g.device.cmd_fill_buffer(rec.cb, ctl.buf, ctl.off as u64 + 20, 8, 1);
                 }
                 rec.end(g)?;
                 let f = g.fence()?;
@@ -247,7 +265,7 @@ impl Qsa {
                     g.device.free_command_buffers(g.pool, &[rec.cb]);
                 }
                 stats.write(0, &[0u32; 16]);
-                Some(QCache { sets, data, meta, req, head, stats })
+                Some(QCache { sets, data, meta, req, head, ctl, args: ctl.sub(16, 12), stats })
             }
         };
         Ok(Qsa { cfg, nblk, warena, w, kc, kt, qi, score, sel, kps, uhead, qargs, qcache })
@@ -265,6 +283,9 @@ impl Qsa {
             + uhead_bytes(cfg.kblk)   // uhead: one buffer, same formula as the Qsa::new alloc (was 8x over-count)
             + 12
             + nres * QSA_NFULL * 64 * 8 * QSA_DIDX * 4
+        // L-041b: qcache.ctl is deliberately NOT added here: cache_bytes excludes ALL qcache
+        // buffers (data / meta / req / head / ctl) by design; the cache is budgeted via cache_mib
+        // in the pool-fit arithmetic. Counting just ctl would make this figure inconsistent.
     }
 }
 
@@ -420,6 +441,10 @@ mod tests {
             assert_eq!((s, data, meta), (sets, sets as usize * 8 * 16_384, sets as usize * 8 * 16), "{mib} MiB");
             assert!(data + meta <= (mib << 20), "{mib} MiB budget");
         }
+        // L-041b: compact dirty-set worklist capacity (one slot per dirty set, dense).
+        assert_eq!(qc_ctl_bytes(2046, 512), 32 + 4 * 2046);
+        assert_eq!(qc_ctl_bytes(8, 512), 32 + 32);
+        assert_eq!(qc_ctl_bytes(8, 0), 32);
     }
 
     /// L-041 tag packing + hash mirror (qsa_cache.glsl must keep this exact arithmetic): non-zero

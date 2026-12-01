@@ -1,10 +1,12 @@
 #version 460
-// L-041 QSA block VRAM cache, set fill (spec 5.3): ONE WORKGROUP PER SET (grid = sets, mostly
-// idle: the per-layer enqueue load is <= 0.5 requests/set at single-row K=1024 decode). The owning
-// workgroup is the SINGLE writer of that set's tags / stamps / payload this dispatch - no cross-WG
-// CAS anywhere - which is what makes the whole pass race-free: enq linked the chains (release RMW,
-// coherent heads), the Rec device barrier between the dispatches orders everything, and the two
-// attention readers never write.
+// L-041b QSA block VRAM cache, set fill (spec 5.3): ONE WORKGROUP PER DIRTY SET. The grid is
+// ctl.args.x, accumulated by qsa_cache_enq from first-miss worklist reservations; WG g reads
+// set = ctl.worklist[g] instead of gl_WorkGroupID.x. A warm visit (every request a tag hit) has
+// no links, no worklist slots and therefore launches ZERO workgroups - the indirect dispatch is a
+// no-op. The owning workgroup is the SINGLE writer of that set's tags / stamps / payload this
+// dispatch - no cross-WG CAS anywhere - which is what makes the whole pass race-free: enq linked
+// the chains (release RMW, coherent heads), the Rec device barrier between the dispatches orders
+// everything, and the two attention readers never write.
 //
 // Walk the set's chain into LDS (bounded chunk, thread 0), insertion-sort the request indices
 // ASCENDING (D-DET: chain order is an atomic-exchange race; the sorted order makes the victim
@@ -16,8 +18,9 @@
 //                           the same representation family as the f16 tail / KVarN batch cells);
 //   9th distinct miss    -> this node and the tail are DROPPED (stats.overflow) and stay on the
 //                           exact host / tail / batch path in the attn kernels (fail-open 1.8).
-// The LRU clock is DEVICE-LOCAL (per-set max(stamp) + 1): a pushed stamp would freeze into every
-// replayed command buffer (Rev-1 finding 4 - replay rule 1.2).
+// The LRU stamp is the host-written per-visit tick clock (RowDesc word 9): it is identical for
+// every row of a submit, so the enq-side hit bump and this fill can both write it race-free, and
+// no per-visit value is ever frozen into a recorded push constant (Rev-1 finding 4).
 //
 // Dequant mapping (256 units per node, spec 5.3) - the KVarN path MUST use the hoisted axis loads
 // (a naive per-key kvn_row8 loop re-reads the axes ~16x per node and can make a miss pass cost
@@ -39,22 +42,29 @@ struct QcReq { uint block; uint row_sel; uint next; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer QCREQ { QcReq v[]; };  // written by the enq dispatch (GI32/sel read precedent)
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer QC16 { uvec4 v[]; };
 layout(push_constant, scalar) uniform P {
-    uint64_t req, head, meta, data, tick, sealed, base, page_bytes, slot_off, stats;
+    uint64_t req, head, meta, data, ctl, tick, sealed, base, page_bytes, slot_off, stats;
     uint sets, nblk, slot;
 } p;
 // KQ / VQ / KVB / VVB (constant_id 0..3) from kv.glsl, exactly as in attn_qsa: the fill dequantizes
 // with the SAME per-slot formats the attention kernels read.
 #define QCAP 256u
 shared uint sq[QCAP];                          // collected request indices (ascending after the sort)
-shared uint sqn, slost, sclk, snew;
+shared uint sqn, slost, snew;
 shared uint s_hi[QC_WAYS], s_lo[QC_WAYS], s_st[QC_WAYS];
 shared uint s_act, s_b, s_r, s_w, s_epoch, s_lo_tag, s_ev;
 
 void main() {
-    const uint set = gl_WorkGroupID.x;
-    if (set >= p.sets) return;
+    const uint g = gl_WorkGroupID.x;                       // worklist index, NOT a set id
     const uint t = gl_LocalInvocationID.x;
-    if (set == 0u && t == 0u) qc_stat(p.stats, 0u, 1u);       // visits (once per fill dispatch)
+    if (g == 0u && t == 0u) {
+        qc_stat(p.stats, 0u, 1u);                          // visits: once per *executed* fill
+        // ctl self-reset for the next visit (I2): the only other consumers are the NEXT visit's
+        // enq (ordered after this dispatch by the Rec barrier) and this dispatch's own indirect
+        // args fetch (RADV parses the args before dispatching any WG - see spec 7.3).
+        GU32(p.ctl).v[QC_WCNT] = 0u;
+        GU32(p.ctl).v[QC_ARGS] = 0u;
+    }
+    const uint set = GU32(p.ctl).v[QC_WL + g];             // enq wrote it before this dispatch (I4)
     for (uint w = t; w < QC_WAYS; w += 256u) {
         const uint mw = (set * QC_WAYS + w) * 4u;
         s_hi[w] = GU32(p.meta).v[mw];
@@ -73,7 +83,6 @@ void main() {
             if (n < QCAP) { sq[n] = idx - 1u; ++n; } else { ++lost; }
             idx = nx;
         }
-        sqn = n; slost = lost; snew = 0u;
         // insertion sort, ascending req index: deterministic victim order (D-DET)
         for (uint a = 1u; a < n; ++a) {
             const uint v = sq[a];
@@ -81,9 +90,7 @@ void main() {
             while (c > 0u && sq[c - 1u] > v) { sq[c] = sq[c - 1u]; --c; }
             sq[c] = v;
         }
-        uint m = 0u;
-        for (uint w = 0u; w < QC_WAYS; ++w) m = max(m, s_st[w]);
-        sclk = m;                                             // device-local LRU clock
+        sqn = n; slost = lost; snew = 0u;
     }
     barrier();
     if (t == 0u) {
@@ -129,9 +136,9 @@ void main() {
         }
         if (s_act == 1u) {
             if (t == 0u) {
-                sclk += 1u;
-                s_st[s_w] = sclk;
-                GU32(p.meta).v[(set * QC_WAYS + s_w) * 4u + 2u] = sclk;
+                const uint clk = row_clock(p.tick, s_r);
+                s_st[s_w] = clk;
+                GU32(p.meta).v[(set * QC_WAYS + s_w) * 4u + 2u] = clk;
                 GU32(p.meta).v[(set * QC_WAYS + s_w) * 4u + 3u] = sq[a];
             }
             ++a;
@@ -196,14 +203,14 @@ void main() {
         barrier();
         if (t == 0u) {
             const uint mw = (set * QC_WAYS + s_w) * 4u;
-            sclk += 1u;
+            const uint clk = row_clock(p.tick, s_r);
             GU32(p.meta).v[mw] = s_epoch;
             GU32(p.meta).v[mw + 1u] = s_lo_tag;
-            GU32(p.meta).v[mw + 2u] = sclk;
+            GU32(p.meta).v[mw + 2u] = clk;
             GU32(p.meta).v[mw + 3u] = sq[a];
             s_hi[s_w] = s_epoch;
             s_lo[s_w] = s_lo_tag;
-            s_st[s_w] = sclk;
+            s_st[s_w] = clk;
             snew += 1u;
             qc_stat(p.stats, 4u, 1u);                         // fills
             if (s_ev != 0u) qc_stat(p.stats, 5u, 1u);         // evictions

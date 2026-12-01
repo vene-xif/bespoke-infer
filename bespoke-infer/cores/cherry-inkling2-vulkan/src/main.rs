@@ -1223,9 +1223,9 @@ fn main() -> Result<()> {
                         let tot = qc[2] + qc[3];
                         let kb = e.qsa_cache_key_bytes().unwrap_or(0);
                         eprintln!(
-                            "  qsa-cache: key hit {:.1}% ({} hits / {} misses), enq {} fills {} evictions {} overflow {} | host MiB not read {:.1}",
+                            "  qsa-cache: key hit {:.1}% ({} hits / {} misses), enq-misses {} enq-hits {} fills {} evictions {} overflow {} | host MiB not read {:.1}",
                             if tot > 0 { 100.0 * qc[2] as f64 / tot as f64 } else { 0.0 },
-                            qc[2], qc[3], qc[1], qc[4], qc[5], qc[6],
+                            qc[2], qc[3], qc[1], qc[7], qc[4], qc[5], qc[6],
                             qc[2] as f64 * kb as f64 / (1u64 << 20) as f64
                         );
                     }
