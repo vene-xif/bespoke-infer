@@ -23,6 +23,8 @@ const uint TY = 256u / TX;
 const uint TM = RM * TX;
 const uint TN = RN * TY;
 const bool HALF_SCALE = (FMT == FMT_Q6_K) || (FMT == FMT_NVFP4);
+// Q4_K and Q5_K both carry a per-32 min term (-dmin*mn*xsum); Q5_K keeps ONE scale per 32 values.
+const bool MIN_TERM = FMT == FMT_Q4_K || FMT == FMT_Q5_K;
 const uint NK = TK / 32u;
 const uint K4 = 8u * NK;
 // TK=64 RAW needs one buffer to stay below 32 KiB; dense formats keep stage/dot overlap.
@@ -30,10 +32,10 @@ const uint BUF = RAW != 0u ? (RN > 4u ? 1u : (TK > 32u ? 1u : 2u)) : 2u;
 
 shared int   Wi[BUF][K4][TM];
 shared float Ws[BUF][HALF_SCALE ? 2u * NK : NK][TM];
-shared float Wm[FMT == FMT_Q4_K ? BUF : 1u][FMT == FMT_Q4_K ? NK * TM : 1u];
+shared float Wm[MIN_TERM ? BUF : 1u][MIN_TERM ? NK * TM : 1u];
 shared int   Xi[BUF][K4][TN];
 shared float Xs[BUF][NK * TN];
-shared float Xsum[FMT == FMT_Q4_K ? BUF : 1u][FMT == FMT_Q4_K ? NK * TN : 1u];
+shared float Xsum[MIN_TERM ? BUF : 1u][MIN_TERM ? NK * TN : 1u];
 shared uint  WT[FMT == FMT_IQ3_XXS ? 384u : 1u];
 // Two pre-expanded byte masks per 8-weight IQ3 sign group.
 shared uint  SM[FMT == FMT_IQ3_XXS ? 256u : 1u];
@@ -169,7 +171,7 @@ void stage_x_q(uint k0, uint b, uint q) {
             Xi[b][8u * q + 4u * h + 3u][tok] = int(v1.y);
             if (h == 0u) {
                 Xs[b][xo + tok] = ok ? F32(xbase + uint64_t(kb) * 40ul + 32ul).v[0] : 0.0;
-                if (FMT == FMT_Q4_K) Xsum[b][xo + tok] = 0.0;
+                if (MIN_TERM) Xsum[b][xo + tok] = 0.0;
             }
         }
         return;
@@ -183,7 +185,7 @@ void stage_x_q(uint k0, uint b, uint q) {
         Xi[b][8u * q + 2u * part + 1u][tok] = int(xv.y);
         if (part == 0u) {
             Xs[b][xo + tok] = g_xok[pass] ? F32(xb + 32ul).v[0] : 0.0;
-            if (FMT == FMT_Q4_K) Xsum[b][xo + tok] = g_xok[pass] ? F32(xb + 36ul).v[0] : 0.0;
+            if (MIN_TERM) Xsum[b][xo + tok] = g_xok[pass] ? F32(xb + 36ul).v[0] : 0.0;
         }
     }
 }
@@ -219,7 +221,7 @@ void stage_x(uint k0, uint b, uint q) {
         Xi[b][8u * q + 2u * part][tok] = int(xv.x);
         Xi[b][8u * q + 2u * part + 1u][tok] = int(xv.y);
         Xs[b][xo + tok] = dx;
-        if (FMT == FMT_Q4_K) Xsum[b][xo + tok] = g_xok[pass] ? sum : 0.0;
+        if (MIN_TERM) Xsum[b][xo + tok] = g_xok[pass] ? sum : 0.0;
     }
 }
 
@@ -299,6 +301,24 @@ void stage32(uint k0, uint b, uint blk32) {
                     uint sh = 4u * hi;
                     [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4)
                         wp[k4] = int((U32(q + 4u * k4).v[0] >> sh) & 0x0F0F0F0Fu);
+                } else if (FMT == FMT_Q5_K && RAW == 0u) {
+                    // 176-B block: d/dmin + 6-bit sc/mn + 16-B high-bit plane + 128-B low nibbles.
+                    // This lane owns values 16*hh..16*hh+15 of group c = kb&7 (j = c>>1, hi = c&1).
+                    uint c = kb & 7u, j = c >> 1u, hi = c & 1u;
+                    uint64_t blk = row + uint64_t(kb >> 3u) * 176u;
+                    float d = f16_at(blk), dmin = f16_at(blk + 2u);
+                    float sc, mn;
+                    scale_min_k4(c, blk + 4u, sc, mn);
+                    wsc = d * sc;
+                    wmn = -dmin * mn;
+                    uint64_t ql = blk + 48u + 32u * j + 16u * hh;
+                    uint64_t qh = blk + 16u + 16u * hh;
+                    [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) {
+                        uint lo = U32(ql + 4u * k4).v[0];
+                        uint hb = U32(qh + 4u * k4).v[0];
+                        wp[k4] = int(((lo >> (4u * hi)) & 0x0F0F0F0Fu)
+                                   | (((hb >> c) & 0x01010101u) << 4u));
+                    }
                 } else {
                     uint ib = kb & 7u;
                     uint o = 0u;
@@ -339,7 +359,7 @@ void stage32(uint k0, uint b, uint blk32) {
             }
             [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) Wi[b][8u * blk32 + 4u * hh + k4][r] = wp[k4];
             Ws[b][HALF_SCALE ? 2u * blk32 + hh : blk32][r] = wsc;
-            if (FMT == FMT_Q4_K && hh == 0u) Wm[b][blk32 * TM + r] = wmn;
+            if (MIN_TERM && hh == 0u) Wm[b][blk32 * TM + r] = wmn;
         }
     }
     stage_x(k0, b, blk32);
@@ -397,7 +417,7 @@ void dots_jg(uint b, uint jg, uint blk32) {
         float xs[4], xsum[4];
         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
             xs[j] = Xs[b][xo + tbase + j];
-            if (FMT == FMT_Q4_K) xsum[j] = Xsum[b][xo + tbase + j];
+            if (MIN_TERM) xsum[j] = Xsum[b][xo + tbase + j];
         }
         if (HALF_SCALE) {
             [[unroll]] for (uint h = 0u; h < 2u; ++h) {
@@ -471,7 +491,7 @@ void dots_jg(uint b, uint jg, uint blk32) {
             [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j)
                 g_acc[i][4u * jg + j] += float(iacc[i][j]) * (ws[i] * xs[j]);
         }
-        if (FMT == FMT_Q4_K) {
+        if (MIN_TERM) {
             float wm[RM];
             [[unroll]] for (uint i = 0u; i < RM; ++i) wm[i] = Wm[b][blk32 * TM + tile_row(tx, i)];
             [[unroll]] for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < 4u; ++j)

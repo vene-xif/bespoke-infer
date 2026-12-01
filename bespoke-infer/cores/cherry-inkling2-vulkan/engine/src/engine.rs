@@ -601,7 +601,8 @@ static MMQ_SUPPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub fn set_mmq_support(ok: bool) {
     MMQ_SUPPORT.store(ok, std::sync::atomic::Ordering::Relaxed);
 }
-/// Formats whose expanded weights fit signed i8 exactly (playbook §8.16); IQ4_NL / Q5_K stay on gemm2.
+/// Formats whose expanded weights fit signed i8 exactly (playbook §8.16); IQ4_NL stays on gemm2,
+/// while canonical Q5_K routes to the CHERRY_MMQ_Q5K v5 dot4 arm and is absent from this list.
 /// NVFP4 joins the set in v2: 2 * E2M1 is an exact signed i8 ([-12, 12]), the ue4m3 sub-block scale halves.
 pub fn mmq_fmt(fmt: u32) -> bool {
     matches!(fmt, 2 | 3 | 5 | 9 | 11)
@@ -620,6 +621,35 @@ pub fn mmq_on(fmt: u32) -> bool {
 /// inverted - the default ran XQ = 0 and the "NO_XQ" switch enabled XQ = 1.
 fn mmq_xq() -> bool {
     !std::env::var("CHERRY_MMQ_NO_XQ").is_ok_and(|v| v != "0")
+}
+/// Strict 0/1 boot-time toggles. Unset uses `default`; "0"/"1" (trimmed) override; anything else
+/// fails the boot instead of silently selecting an unmeasured arm. Cached per call site with LazyLock
+/// so dispatch and the replay key can never disagree mid-process.
+fn cfg01_default(name: &str, default: bool) -> bool {
+    std::env::var(name).map_or(default, |v| match v.trim() {
+        "0" => false,
+        "1" => true,
+        other => panic!("{name} must be 0 or 1 (got {other})"),
+    })
+}
+fn cfg01(name: &str) -> bool {
+    cfg01_default(name, false)
+}
+/// Dense v5: force TK=32 where K and the split slice allow it, replay bit 12.
+fn dense_tk32() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01("CHERRY_DENSE_TK32"));
+    *ON
+}
+/// Dense v5: RN=4 (TN=64) instead of RN=8, replay bit 13.
+fn dense_rn4() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01("CHERRY_DENSE_RN4"));
+    *ON
+}
+/// Dense fmt 4: the Q5_K dot4 arm is the default (SLAM-DUNK in Batch 3A); `CHERRY_MMQ_Q5K=0` opts
+/// out to the gemm2 contract path, replay bit 14.
+fn mmq_q5k() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_MMQ_Q5K", true));
+    *ON
 }
 
 /// mmv7_q8_dot4.comp (L-037): dense Q8_0 x Q8_1 batched mat-vec on v_dot4_i32_i8 - 8 packed-byte
@@ -748,6 +778,11 @@ const ARM_QKVR_4ROW: u16 = 1 << 8;
 const ARM_PF_NO_KVQ: u16 = 1 << 9;
 /// Prefill ROI #8: `qsa_k` QKB==1 stages the block mean in LDS (bit 10).
 const ARM_QSAK_LDS: u16 = 1 << 10;
+/// Batch 3A: prefill-only replay bits. Bit 11 freed by the reverted IQ3 RAW128 attempt; TK32/RN4
+/// stay clean opt-ins at 0, Q5_K dot4 is default-on and gated by its opt-out at bit 14.
+const ARM_DENSE_TK32: u16 = 1 << 12;
+const ARM_DENSE_RN4: u16 = 1 << 13;
+const ARM_MMQ_Q5K: u16 = 1 << 14;
 
 /// ROI #17b: emit `o`'s Q8_1 input in attn_merge's epilogue (H[128] 16-lane / 4-XOR-shuffle).
 /// Verified on RX 6900 XT: 32/32 Q8_1 byte-compare ok, 32k spec-check 0/64 mismatches, paired
@@ -2636,7 +2671,10 @@ impl K<'_> {
     fn gemm_inner(&self, rec: &mut Rec, t: &Tensor, x: u64, xq_pre: Option<u64>, y: u64, label: &'static str) -> Result<()> {
         let ks = split_k(t.rows(), t.k());
         ensure!(ks == 1 || ks * NMAX * t.rows() * 4 <= self.c.bufs.gsplit.bytes, "split-K buffer too small");
-        let mmq = mmq_on(t.fmt);
+        // Q5_K is deliberately absent from mmq_fmt(): v4 gemm_mmq has no Q5_K arm. Canonical XQ
+        // fmt 4 routes to the v5 dot4 arm by default; CHERRY_MMQ_Q5K=0 restores the gemm2 path.
+        let q5k = t.fmt == 4 && t.soa.is_none() && mmq_active() && mmq_v5() && mmq_xq() && mmq_q5k();
+        let mmq = mmq_on(t.fmt) || q5k;
         let xq = mmq && mmq_xq();
         let v5 = mmq && mmq_v5();
         let ko: u32 = std::env::var("AUX_GEMM_KO").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -2649,12 +2687,22 @@ impl K<'_> {
             self.x_quant(rec, x, self.c.bufs.xq.addr, t.k(), t.k(), self.n as u32, 1, "x_quant")?;
             self.c.bufs.xq.addr
         };
+        let rn: u32 = if dense_rn4() { 4 } else { 8 };
+        let tn: u32 = rn * 16;   // TY = 256 / TX = 16: RN=8 -> TN=128, RN=4 -> TN=64
         let p = if v5 {
-            // v5 + v6: RM = 4 -> TM = 64 x TN = 128 (128 VGPRs / 8 subgroups per SIMD); spec appends RM;
-            // KS/KS>1 split-K identical to v4. v6 TK = 64 two-block staging when K and the split-K slice
-            // are both multiples of 64 (all dense K = 2304 / 3072 are); TK = 32 keeps v5 behaviour.
-            let tk: u32 = if t.k() % 64 == 0 && (t.k() / ks) % 64 == 0 { 64 } else { 32 };
-            self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 0, 16, 8, tk, ks as u32, wskip(), 0, ko, xq as u32, 4])?
+            // v5 + v6: RM = 4 -> TM = 64 x TN = rn*16; spec appends RM (constant_id 10).
+            // v6 TK = 64 two-block staging when K and the split-K slice are both multiples of 64;
+            // CHERRY_DENSE_TK32=1 forces 32 only when K and the slice are divisible by 32.
+            let want32 = dense_tk32();
+            let div32 = t.k() % 32 == 0 && (t.k() / ks) % 32 == 0;
+            if want32 && !div32 {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| eprintln!(
+                    "CHERRY_DENSE_TK32=1: K {} / split {} not divisible by 32; keeping auto TK", t.k(), ks));
+            }
+            let tk: u32 = if want32 && div32 { 32 }
+                          else if t.k() % 64 == 0 && (t.k() / ks) % 64 == 0 { 64 } else { 32 };
+            self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 0, 16, rn, tk, ks as u32, wskip(), 0, ko, xq as u32, 4])?
         } else if mmq {
             // v3: RN = 8 (TM=128 x TN=128, the gemm2 tile); spec: [fmt, moe, tx, rn, tk, ks, wskip, raw, ko, xq]
             self.mmq_pipe("gemm_mmq", &[t.fmt, 0, 16, 8, 32, ks as u32, wskip(), 0, ko, xq as u32])?
@@ -2685,7 +2733,7 @@ impl K<'_> {
             .u(0);
         rec.tag = Some(label);
         let (gx, gy) = if mmq {
-            (t.rows().div_ceil(if v5 { 64 } else { 128 }), self.n.div_ceil(128))
+            (t.rows().div_ceil(if v5 { 64 } else { 128 }), self.n.div_ceil(if v5 { tn as usize } else { 128 }))
         } else {
             let s = gemm2_swizzle(false) as usize;
             (
@@ -2842,6 +2890,8 @@ impl K<'_> {
                 self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, 8, t.soa_flag()])?
             }
         } else if mmq {
+            // v3: no IQ3 gate_up alternative here (the 128-K RAW128 attempt was refuted on hardware);
+            // keep the shipped 11-word spec and 256-K record layout for every caller.
             self.mmq_pipe("gemm_mmq", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, t.soa_flag()])?
         } else {
             self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk, 1, raw as u32, ko, rm, wskip(), gemm2_f16(), gemm2_swizzle(true), t.soa_flag()])?
@@ -5179,6 +5229,12 @@ impl Engine {
         if qsa_k_lds() && k.qsa && !qsa_k_sliced(k.n) {
             a |= ARM_QSAK_LDS;
         }
+        // Batch 3A: process-static arm bits; a CB recorded under any of these pipelines must never
+        // replay across a toggle flip. Decode and spec=2 verify stay untouched.
+        let pf_arm = k.pf() && k.spec != 2;
+        if pf_arm && dense_tk32() { a |= ARM_DENSE_TK32; }
+        if pf_arm && dense_rn4() { a |= ARM_DENSE_RN4; }
+        if pf_arm && mmq_q5k() && mmq_active() && mmq_v5() && mmq_xq() { a |= ARM_MMQ_Q5K; }
         Ok(a)
     }
     fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool, qsa_chain: bool, qsa_union: bool, qsa_union8: bool, runs1: bool, nrun: u16, dev: bool, has_img: bool) -> Result<vk::CommandBuffer> {

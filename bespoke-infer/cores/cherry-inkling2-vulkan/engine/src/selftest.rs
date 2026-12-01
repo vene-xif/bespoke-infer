@@ -21,19 +21,20 @@ fn mmv6_dense_ok(fmt: u32, k: usize) -> bool {
 }
 
 /// dot4 GEMM parity (playbook P2): gemm_mmq vs the shipped gemm2 on the same weight bytes / activations.
-/// Q8_0 / Q6_K / Q4_K dense (RN = 8, 128 x 128 tile) and IQ3_XXS / NVFP4 grouped (MoE, RAW = 1 / 0, RN = 4
-/// TN=64 and RN = 8 TN=128 tiles); v3: the activations go through x_quant.comp first (XQ = 1, the Q8_1
-/// pre-quantized path). i8 activations allow ~0.5-1% relative L2, the gate is 2.5% and no nonfinite outputs.
-/// v5 (prefill wave 5): the same cases also run gemm_mmq_v5 (dense RM = 4 / 64 x 128 tile, MoE RM = 8 /
-/// 128 x 64 tile), which must be bit-identical to v4, so the v5 gate is tighter: rel L2 <= 1.0e-2, 0 nonfinite.
-/// v6 (prefill wave 6): dense v5 runs with TK = 64 two-block staging (all dense K = 2304 / 3072 are
-/// multiples of 64), and every mmq config additionally runs through the wave32 pipelines (`Gpu::pipe_w32`,
-/// gated on `Gpu::supports_w32`). wave32 differs from wave64 only in the subgroup reduction tree, so the
-/// gate is against the wave64 twin: rel L2 <= 1.0e-2, 0 nonfinite. IQ3_XXS (v4+LUT) and NVFP4 (packed-FP4
-/// v5) MoE stay covered by the gemm_mmq / gemm_mmq_v5 pushes. Dispatched directly, independent of CHERRY_MMQ.
+/// Dense v5 runs the TK in {64,32} x RN in {8,4} matrix (fmt 2/3/5, plus fmt 4 when the model has
+/// Q5_K tensors; the synthetic q5k_dot4 fixture always covers fmt 4). The INT8 Q8_1 vs FP32 gemm2
+/// gate is rel L2 + 0 nonfinite - bit equality is impossible there; bit-diffs == 0 is reserved for
+/// TK32 vs the TK64/RN8 control and wave32 vs wave64 twins of the same pipeline. MoE keeps RAW=1/0,
+/// RN=4/8. Dispatched directly, independent of CHERRY_MMQ and the Batch 3A toggles.
 fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Result<usize> {
     let mut seed = 991u64;
     let mut fails = 0;
+    let mut v5_control: std::collections::HashMap<u32, Vec<f32>> = std::collections::HashMap::new();
+    let mut tk32_seen = false;
+    let mut rn4_seen = false;
+    // One input per tensor: all four dense (tk, rn) tiles must read identical xs/xq bytes when
+    // compared against the (64, 8) control, not freshly drawn random activations.
+    let mut x_cache: std::collections::HashMap<(u32, String), Vec<f32>> = std::collections::HashMap::new();
     let nb = 80usize;   // one TN=128 token tile (RN = 8) in dense mode
     let rel_l2 = |got: &[f32], want: &[f32]| -> (f64, usize) {
         let (mut num, mut den, mut bad) = (0f64, 0f64, 0usize);
@@ -45,14 +46,24 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
         ((num / den.max(1e-12)).sqrt(), bad)
     };
     // rm_v5: gemm_mmq_v5 runs when != 0 (the RM spec constant); 4 + RAW = 0 + TK = 64 is the wave 7 A256 tile
-    for (fmt, expert, raw, rn, rm_v5) in [(2u32, false, 0u32, 8u32, 4u32), (5, false, 0, 8, 4), (3, false, 0, 8, 4), (9, true, 1, 4, 0), (9, true, 0, 4, 0), (9, true, 0, 4, 4), (11, true, 0, 4, 8), (9, true, 1, 8, 0)] {
-        // v5 coverage (wave 5/6): dense RM = 4 on Q8_0 / Q6_K / Q4_K, MoE RM = 8 RN = 4 on NVFP4 (packed-FP4).
-        // v6: IQ3_XXS MoE routes to gemm_mmq v4+LUT (the plain gemm_mmq push covers it), not to v5.
-        // wave 7: the second IQ3_XXS MoE row (rm_v5 = 4) is the A256 tile (RM = 4 -> TM = 64, RN = 4,
-        // TK = 64, RAW = 0) - the shipped gemm_gate_up shape, grid x = rows / 64.
+    for (fmt, expert, raw, rn, tk, rm_v5) in [
+        (2u32, false, 0u32, 8u32, 64u32, 4u32), (2, false, 0, 8, 32, 4),
+        (2, false, 0, 4, 64, 4), (2, false, 0, 4, 32, 4),
+        (5, false, 0, 8, 64, 4), (5, false, 0, 8, 32, 4),
+        (5, false, 0, 4, 64, 4), (5, false, 0, 4, 32, 4),
+        (3, false, 0, 8, 64, 4), (3, false, 0, 8, 32, 4),
+        (3, false, 0, 4, 64, 4), (3, false, 0, 4, 32, 4),
+        (4, false, 0, 8, 64, 4), (4, false, 0, 8, 32, 4),
+        (4, false, 0, 4, 64, 4), (4, false, 0, 4, 32, 4),
+        (9, true, 1, 4, 32, 0), (9, true, 0, 4, 32, 0),
+        (9, true, 0, 4, 32, 4), (11, true, 0, 4, 32, 8), (9, true, 1, 8, 32, 0),
+    ] {
+        // v5: dense RM=4, all four TK/RN tiles; MoE RM=8 RN=4 on NVFP4, RM=4 RN=4 A256 (TK=64,
+        // RAW=0), and the IQ3 RAW=1 v4+LUT tiles. fmt 4 has no v4 arm: only gemm2 + v5 are dispatched.
         let v5 = rm_v5 != 0;
         let a256 = expert && rm_v5 == 4;
         let tn = (rn * 16) as usize;   // tile width: the MoE item split
+        let is_dense = !expert;
         let mut candidates: Vec<(String, usize)> = model.gguf.tensors.iter()
             .filter(|(name, info)| {
                 let ok = fmt_of(info.ty).is_ok_and(|f| f == fmt)
@@ -63,6 +74,10 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
             .map(|(n, i)| (n.clone(), i.dims[1]))
             .collect();
         candidates.sort();
+        if fmt == 4 && candidates.is_empty() {
+            eprintln!("gemm_mmq fmt 4: no dense Q5_K tensor in this model (synthetic q5k_dot4 covers fmt 4)");
+            continue;
+        }
         ensure!(!candidates.is_empty(), "gemm_mmq: no {} tensor in the model", fmt);
         let name = &candidates[0].0;
         let total_rows = candidates[0].1;
@@ -76,9 +91,13 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
         let all = model.gguf.bytes(name)?;
         let w = arena.alloc(g, wbytes + 64)?;
         w.write(0, &all[..wbytes]);
-        let x: Vec<f32> = (0..nb * k).map(|_| lcg(&mut seed)).collect();
+        let xkey = (fmt, name.clone());
+        if !x_cache.contains_key(&xkey) {
+            x_cache.insert(xkey.clone(), (0..nb * k).map(|_| lcg(&mut seed)).collect());
+        }
+        let x = &x_cache[&xkey];
         let xs = arena.alloc(g, x.len() * 4)?;
-        xs.write(0, &x);
+        xs.write(0, x);
         // XQ = 1: x_quant.comp pre-quantizes xs into Q8_1 blocks (gemm_mmq reads these instead of xs)
         let xq = arena.alloc(g, nb * (k / 32) * 40 + 64)?;
         let yr = rows * nb;
@@ -140,21 +159,19 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
             None
         };
         let mut rec = Rec::new(g, false)?;
-        // v6: dense v5 runs TK = 64 (two-block staging); wave32 twins for every mmq config. TK = 32 in MoE:
-        // v4+LUT IQ3 and packed-FP4 NVFP4 both dispatch at one quant block per step.
-        // A256 stages two 32-weight blocks per step: TK = 64 (gate_up k = 2304 % 64 == 0)
+        // Dense v5 covers TK=64/32 x RN=8/4 from the case tuple; A256 keeps TK=64, MoE keeps TK=32.
+        ensure!(!(!expert && k % 32 != 0), "gemm_mmq dense v5: k {k} not divisible by 32");
         ensure!(!a256 || k % 64 == 0, "gemm_mmq A256: k {k} not a multiple of 64");
-        let tk_v5: u32 = if (a256 || !expert) && k % 64 == 0 { 64 } else { 32 };
         let w32 = g.supports_w32();
-        let mut pipes: Vec<(&'static str, u64, bool, u32)> = vec![("gemm2", y_ref.addr, false, 16), ("gemm_mmq", y_got.addr, false, 32)];
-        if v5 {
-            pipes.push(("gemm_mmq_v5", y_v5.addr, false, tk_v5));
-        }
+        // fmt 4 has no v4 arm. Dense RN=4 is skipped too: v4's grid is gy = nb/128, so it would
+        // write only half the tokens; RN=8 / TK=64 is its only dense control case.
+        let v4_dense_ok = !is_dense || rn == 8;
+        let mut pipes: Vec<(&'static str, u64, bool, u32)> = vec![("gemm2", y_ref.addr, false, 16)];
+        if fmt != 4 && v4_dense_ok { pipes.push(("gemm_mmq", y_got.addr, false, 32)); }
+        if v5 { pipes.push(("gemm_mmq_v5", y_v5.addr, false, tk)); }
         if w32 {
-            pipes.push(("gemm_mmq", y_w32.addr, true, 32));
-            if v5 {
-                pipes.push(("gemm_mmq_v5", y_v5w.addr, true, tk_v5));
-            }
+            if fmt != 4 && v4_dense_ok { pipes.push(("gemm_mmq", y_w32.addr, true, 32)); }
+            if v5 { pipes.push(("gemm_mmq_v5", y_v5w.addr, true, tk)); }
         }
         for (pipe, out, w32, tk) in pipes {
             let mmq_pipe = pipe != "gemm2";
@@ -168,11 +185,8 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
             // gemm_mmq: [fmt, moe, tx, rn, tk, ks, wskip, raw, ko, xq] (dense RN = 8; MoE RN = 4 / 8);
             // gemm_mmq_v5: the same + RM (constant_id 10): dense RM = 4 (64 x 128), MoE RM = 8 (128 x TN); gemm2: the shipped spec
             let spec = if pipe == "gemm_mmq_v5" {
-                if expert {
-                    vec![fmt, 1, 16, rn, tk, 1, 1, raw, 0, 1, rm_v5]
-                } else {
-                    vec![fmt, 0, 16, rn, tk, 1, 1, raw, 0, 1, rm_v5]
-                }
+                if expert { vec![fmt, 1, 16, rn, tk, 1, 1, raw, 0, 1, rm_v5] }
+                else { vec![fmt, 0, 16, rn, tk, 1, 1, raw, 0, 1, rm_v5] }
             } else if pipe == "gemm_mmq" {
                 vec![fmt, if expert { 1 } else { 0 }, 16, rn, tk, 1, 1, raw, 0, 1]
             } else if expert {
@@ -196,7 +210,7 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
                 rec.dispatch_indirect(g, &p, &push, &its.sub(4, 12));
             } else {
                 let gx = rows.div_ceil(if pipe == "gemm_mmq_v5" { 64 } else { 128 }) as u32;
-                let gy = nb.div_ceil(128) as u32;
+                let gy = nb.div_ceil(if pipe == "gemm_mmq_v5" { rn as usize * 16 } else { 128 }) as u32;
                 rec.dispatch(g, &p, &push, (gx, gy, 1));
             }
             rec.end(g)?;
@@ -206,22 +220,34 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
             unsafe { g.device.destroy_fence(f, None) };
         }
         let want = y_ref.read::<f32>(0, yr);
-        let (rel, bad) = rel_l2(&y_got.read::<f32>(0, yr), &want);
-        let ok = bad == 0 && rel < 0.025;
-        fails += !ok as usize;
-        eprintln!("gemm_mmq fmt {fmt:2} {name:34} ({} RN={rn}) rows {rows} k {k}: rel L2 {rel:.3e} nonfinite {bad} {}",
-            if expert { "MoE" } else { "dense" }, if ok { "ok" } else { "FAIL" });
-        if v5 {
-            // v5 must be bit-identical to v4, so the gemm2 gap is pure quantization noise: gate 1.0e-2
-            let (rel, bad) = rel_l2(&y_v5.read::<f32>(0, yr), &want);
-            let ok = bad == 0 && rel <= 1.0e-2;
+        if fmt != 4 && v4_dense_ok {
+            let (rel, bad) = rel_l2(&y_got.read::<f32>(0, yr), &want);
+            let ok = bad == 0 && rel < 0.025;
             fails += !ok as usize;
-            eprintln!("gemm_mmq_v5 fmt {fmt:2} {name:34} ({} RM={} TK={tk_v5}) rows {rows} k {k}: rel L2 {rel:.3e} nonfinite {bad} {}",
-                if expert { "MoE" } else { "dense" }, rm_v5, if ok { "ok" } else { "FAIL" });
+            eprintln!("gemm_mmq fmt {fmt:2} {name:34} ({} RN={rn}) rows {rows} k {k}: rel L2 {rel:.3e} nonfinite {bad} {}",
+                if expert { "MoE" } else { "dense" }, if ok { "ok" } else { "FAIL" });
+        }
+        if v5 {
+            let got = y_v5.read::<f32>(0, yr);
+            if !expert {
+                tk32_seen |= tk == 32;
+                rn4_seen |= rn == 4;
+                if tk == 64 && rn == 8 { v5_control.insert(fmt, got.clone()); }
+            }
+            // INT8 Q8_1 vs FP32 gemm2: rel L2 + nonfinite only; bit equality is impossible there.
+            let (rel, bad) = rel_l2(&got, &want);
+            let tile_diffs = if !expert && !(tk == 64 && rn == 8) {
+                let ctrl = v5_control.get(&fmt).expect("dense v5 control TK64/RN8 must run first");
+                got.iter().zip(ctrl).filter(|(a, b)| a.to_bits() != b.to_bits()).count()
+            } else { 0 };
+            let ok = bad == 0 && rel <= 1.0e-2 && tile_diffs == 0;
+            fails += !ok as usize;
+            eprintln!("gemm_mmq_v5 fmt {fmt:2} {name:34} ({} RM={} TK={} RN={}) rows {rows} k {k}: rel L2 {rel:.3e} vs gemm2, nonfinite {bad}, {tile_diffs} TK64/RN8 bit-diffs {}",
+                if expert { "MoE" } else { "dense" }, rm_v5, tk, rn, if ok { "ok" } else { "FAIL" });
         }
         if a256 {
-            // wave 7 A256 (RM = 4, RN = 4, TK = 64, RAW = 0) reproduces the v4+LUT numerics: gate against the
-            // v4 twin of this case (0 bit-diffs measured on the 6900 XT, ceiling 1.0e-2, 0 nonfinite)
+            // wave 7 A256 (RM = 4, RN = 4, TK = 64, RAW = 0) reproduces the v4+LUT numerics:
+            // rel L2 + 0 nonfinite against the v4 twin; bit diffs are diagnostic only.
             let a = y_v5.read::<f32>(0, yr);
             let b = y_got.read::<f32>(0, yr);
             let (rel, bad) = rel_l2(&a, &b);
@@ -232,21 +258,30 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
         }
         if w32 {
             // v6: the wave32 pipelines differ from their wave64 twin only in the subgroup reduction tree
-            // (0 bit-diffs expected), so the gate runs against the wave64 output: rel L2 <= 1.0e-2, 0 nonfinite
-            let (rel, bad) = rel_l2(&y_w32.read::<f32>(0, yr), &y_got.read::<f32>(0, yr));
-            let ok = bad == 0 && rel <= 1.0e-2;
-            fails += !ok as usize;
-            eprintln!("gemm_mmq w32 fmt {fmt:2} {name:34} ({} RN={rn}) rows {rows} k {k}: rel L2 {rel:.3e} nonfinite {bad} {}",
-                if expert { "MoE" } else { "dense" }, if ok { "ok" } else { "FAIL" });
-            if v5 {
-                let (rel, bad) = rel_l2(&y_v5w.read::<f32>(0, yr), &y_v5.read::<f32>(0, yr));
-                let ok = bad == 0 && rel <= 1.0e-2;
+            // (0 bit-diffs expected), so the gate runs against the wave64 output of the same case.
+            if fmt != 4 {
+                let a = y_w32.read::<f32>(0, yr);
+                let b = y_got.read::<f32>(0, yr);
+                let (rel, bad) = rel_l2(&a, &b);
+                let diffs = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                let ok = bad == 0 && rel <= 1.0e-2 && diffs == 0;
                 fails += !ok as usize;
-                eprintln!("gemm_mmq_v5 w32 fmt {fmt:2} {name:34} ({} RM={} TK={tk_v5}) rows {rows} k {k}: rel L2 {rel:.3e} nonfinite {bad} {}",
-                    if expert { "MoE" } else { "dense" }, rm_v5, if ok { "ok" } else { "FAIL" });
+                eprintln!("gemm_mmq w32 fmt {fmt:2} {name:34} ({} RN={rn}) rows {rows} k {k}: rel L2 {rel:.3e} bit-diffs {diffs} nonfinite {bad} {}",
+                    if expert { "MoE" } else { "dense" }, if ok { "ok" } else { "FAIL" });
+            }
+            if v5 {
+                let a = y_v5w.read::<f32>(0, yr);
+                let b = y_v5.read::<f32>(0, yr);
+                let (rel, bad) = rel_l2(&a, &b);
+                let diffs = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                let ok = bad == 0 && rel <= 1.0e-2 && diffs == 0;
+                fails += !ok as usize;
+                eprintln!("gemm_mmq_v5 w32 fmt {fmt:2} {name:34} ({} RM={} TK={} RN={}) rows {rows} k {k}: rel L2 {rel:.3e} bit-diffs {diffs} nonfinite {bad} {}",
+                    if expert { "MoE" } else { "dense" }, rm_v5, tk, rn, if ok { "ok" } else { "FAIL" });
             }
         }
     }
+    ensure!(tk32_seen && rn4_seen, "gemm_mmq dense v5 matrix collapsed: TK32 seen {tk32_seen}, RN4 seen {rn4_seen}");
     Ok(fails)
 }
 
@@ -1134,6 +1169,182 @@ fn q4_dot4_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     Ok(fails)
 }
 
+/// Exact CPU mirror of the v5 FMT=4 staging: 176-B block, one 6-bit sc/mn per 32 values,
+/// low nibble at +48+32*j+v (hi selects the nibble of the paired group), high bit at +16+v bit c.
+/// `q = nibble | high<<4` is an exact i8 in 0..31; Q8_1 x is signed i8 with f32 dx / sum(x).
+fn q5k_dot4_ref(row: &[u8], k: usize, qx: &[i8], dx: &[f32], xsum: &[f32]) -> f64 {
+    let mut out = 0f64;
+    for g in 0..k / 32 {
+        let c = g & 7;
+        let j = c >> 1;
+        let hi = c & 1;
+        let off = (g >> 3) * 176;
+        let blk = &row[off..off + 176];
+        let d = half::f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
+        let dmin = half::f16::from_bits(u16::from_le_bytes([blk[2], blk[3]])).to_f32();
+        let (sc, mn) = q4k_scale_min(blk, c);   // identical 6-bit sc/mn plane as Q4_K
+        let (d1, m1) = ((d * sc) as f64, (dmin * mn) as f64);
+        let mut dsum = 0i64;
+        for k4 in 0..8usize {
+            let l0 = 4 * (k4 & 3) + 16 * (k4 >> 2);
+            let wl = u32::from_le_bytes(blk[48 + 32 * j + l0..52 + 32 * j + l0].try_into().unwrap());
+            let wh = u32::from_le_bytes(blk[16 + l0..20 + l0].try_into().unwrap());
+            let w = ((wl >> (4 * hi)) & 0x0F0F0F0F) | (((wh >> c) & 0x01010101) << 4);
+            for i in 0..4 {
+                dsum += ((w >> (8 * i)) & 255) as i64 * qx[g * 32 + l0 + i] as i64;
+            }
+        }
+        out += dsum as f64 * d1 * dx[g] as f64 - m1 * xsum[g] as f64;
+    }
+    out
+}
+
+/// Batch 3A W3: dense Q5_K fmt 4 dot4 arm on synthetic 176-B blocks, K x M =
+/// 2304x3072, 2304x2304, 3072x1024, 2304x512. CPU decode is checked against
+/// gguf_dequant(GgmlType::Q5_K) at 1e-6; the v5 GEMM (TK=64 and TK=32 twins) must match the
+/// CPU mirror at relL2 < 1e-6 with 0 nonfinite and be bit-identical across TK. No GPU toggle needed.
+fn q5k_dot4_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice) -> Result<usize> {
+    let mut seed = 0x1357_9BDF_2468_ACE0u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
+    let mut fails = 0usize;
+    let nb = 64usize;   // one RN=8 / TN=128 token tile
+    for (k, m) in [(2304usize, 3072usize), (2304, 2304), (3072, 1024), (2304, 512)] {
+        ensure!(k % 256 == 0 && m >= 512, "q5k_dot4 fixture needs K % 256 == 0 and M >= 512");
+        let rb = k / 256 * 176;
+        let mut wb = vec![0u8; m * rb];
+        for row in 0..m {
+            for blk in 0..k / 256 {
+                let o = row * rb + blk * 176;
+                let d = 0.125 + (blk % 4) as f32 * 0.0625;
+                let dmin = 0.03125 + (blk % 3) as f32 * 0.015625;
+                wb[o..o + 2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+                wb[o + 2..o + 4].copy_from_slice(&half::f16::from_f32(dmin).to_bits().to_le_bytes());
+                for cc in 0..8 {
+                    let sc = 2 + (next() % 14) as u8;
+                    let mn = 1 + (next() % 4) as u8;
+                    if cc < 4 {
+                        wb[o + 4 + cc] = sc;
+                        wb[o + 8 + cc] = mn;
+                    } else {
+                        wb[o + 8 + cc] = (sc & 15) | ((mn as u8) << 4);
+                        wb[o + cc] |= ((sc >> 4) as u8) << 6;
+                        wb[o + 4 + cc] |= ((mn >> 4) as u8) << 6;
+                    }
+                }
+                // One byte per value in the 32-byte chunk of the group pair; the paired group
+                // takes the other nibble, and bit c of the matched bit-plane byte is the high bit.
+                for c in 0..8usize {
+                    let qbase = o + 48 + 32 * (c >> 1);
+                    for v in 0..32usize {
+                        wb[qbase + v] |= ((next() % 16) as u8) << (4 * (c & 1));
+                        wb[o + 16 + v] |= ((next() & 1) as u8) << c;
+                    }
+                }
+            }
+        }
+        // Offline oracle: the CPU decode of the first 32 weights must be gguf_dequant's.
+        let mut oracle = vec![0f32; k];
+        gguf_dequant::dequant(GgmlType::Q5_K, &wb[..rb], &mut oracle)?;
+        let d0 = half::f16::from_bits(u16::from_le_bytes([wb[0], wb[1]])).to_f32();
+        let dm0 = half::f16::from_bits(u16::from_le_bytes([wb[2], wb[3]])).to_f32();
+        let (sc0, mn0) = q4k_scale_min(&wb[..rb], 0);
+        for v in 0..32 {
+            let q = (wb[48 + v] & 15) as f32 + if wb[16 + v] & 1 != 0 { 16.0 } else { 0.0 };
+            let want = d0 * sc0 * q - dm0 * mn0;
+            ensure!((oracle[v] - want).abs() <= 1e-6, "q5k_dot4 fixture disagrees with gguf_dequant at {v}");
+        }
+        let ws = arena.alloc(g, wb.len())?;
+        ws.write(0, &wb);
+        let blocks = k / 32;
+        let mut xq = vec![0u8; nb * blocks * 40];
+        let mut qx = vec![0i8; nb * k];
+        let mut dxs = vec![0f32; nb * blocks];
+        let mut sums = vec![0f32; nb * blocks];
+        for b in 0..nb {
+            for bl in 0..blocks {
+                let mut xs = [0f32; 32];
+                let (mut mx, mut sum) = (0f32, 0f32);
+                for x in xs.iter_mut() {
+                    let v = next();
+                    *x = 0.125 + ((v >> 40) as f32 / (1u64 << 24) as f32) * 0.5;
+                    mx = mx.max(*x);
+                    sum += *x;
+                }
+                let dx = mx / 127.0;
+                let off = (b * blocks + bl) * 40;
+                for i in 0..32 {
+                    let q = (xs[i] / dx).round().clamp(-127.0, 127.0) as i8;
+                    xq[off + i] = q as u8;
+                    qx[b * k + bl * 32 + i] = q;
+                }
+                xq[off + 32..off + 36].copy_from_slice(&dx.to_le_bytes());
+                xq[off + 36..off + 40].copy_from_slice(&sum.to_le_bytes());
+                dxs[b * blocks + bl] = dx;
+                sums[b * blocks + bl] = sum;
+            }
+        }
+        let xqs = arena.alloc(g, xq.len())?;
+        xqs.write(0, &xq);
+        let y64 = arena.alloc(g, nb * m * 4)?;
+        let y32 = arena.alloc(g, nb * m * 4)?;
+        y64.write(0, &vec![0f32; nb * m]);
+        y32.write(0, &vec![0f32; nb * m]);
+        let tick = arena.alloc(g, 256)?;
+        tick.write(0, &[nb as u32, 1, nb as u32, 0]);
+        let ones = arena.alloc(g, 128)?;
+        ones.write(0, &vec![1f32; 32]);
+        let plist = arena.alloc(g, 64)?;
+        let items = arena.alloc(g, 64)?;
+        let check_rows: Vec<usize> = if m > 64 { (0..32).chain(m - 32..m).collect() } else { (0..m).collect() };
+        let mut got64: Vec<f32> = Vec::new();
+        for (tk, out) in [(64u32, &y64), (32u32, &y32)] {
+            let spec = vec![4u32, 0, 16, 8, tk, 1, 1, 0, 0, 1, 4];
+            let p = g.pipe("gemm_mmq_v5", &spec)?;
+            let push = Push::new()
+                .p(ws.addr).p(xqs.addr).p(out.addr).p(tick.addr).p(plist.addr).p(items.addr)
+                .p(ones.addr).p(tabs.addr)
+                .u(rb as u32).u(k as u32).u(m as u32).u(nb as u32)
+                .u(k as u32).u(m as u32).u(0).u(1).u(0);
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            rec.dispatch(g, &p, &push, (m.div_ceil(64) as u32, nb.div_ceil(128) as u32, 1));
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe { g.device.destroy_fence(f, None) };
+            let got = out.read::<f32>(0, nb * m);
+            let (mut num, mut den, mut bad) = (0f64, 0f64, 0usize);
+            for b in 0..nb {
+                for &r in &check_rows {
+                    let want = q5k_dot4_ref(&wb[r * rb..(r + 1) * rb], k,
+                        &qx[b * k..(b + 1) * k], &dxs[b * blocks..(b + 1) * blocks],
+                        &sums[b * blocks..(b + 1) * blocks]);
+                    let gv = got[b * m + r] as f64;
+                    if !gv.is_finite() || !want.is_finite() {
+                        bad += 1;
+                        continue;
+                    }
+                    num += (gv - want).powi(2);
+                    den += want.powi(2);
+                }
+            }
+            let rel = (num / den.max(1e-12)).sqrt();
+            let bit_diffs = if tk == 32 {
+                got.iter().zip(&got64).filter(|(a, b)| a.to_bits() != b.to_bits()).count()
+            } else { 0 };
+            let ok = rel < 1e-6 && bad == 0 && bit_diffs == 0;
+            fails += !ok as usize;
+            eprintln!("q5k_dot4 {k:4}x{m:4} TK={tk:2} nb{nb} relL2 {rel:.2e} {bad} nonfinite, {bit_diffs} TK64 bit-diffs {}", if ok { "ok" } else { "FAIL" });
+            if tk == 64 { got64 = got; }
+        }
+    }
+    Ok(fails)
+}
+
 pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Option<&std::path::Path>, filter: &str) -> Result<()> {
     if filter == "ckpt" {
         // engine-level checkpoint parity (hybrid-cache overhaul): own engine boot, no kernel cases
@@ -1452,6 +1663,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     // ROI #18: Q4_K FMT=3 dot4 arm vs the CPU dequant twin (filters q4_dot4 / mmv7_q4_dot4).
     if filter.is_empty() || filter == "q4_dot4" || filter == "mmv7_q4_dot4" {
         fails += q4_dot4_check(&g, &mut arena)?;
+    }
+    // Batch 3A W3: Q5_K dot4 CPU mirror + dense v5 TK64/TK32 oracle (filter q5k_dot4).
+    if filter.is_empty() || filter == "q5k_dot4" {
+        fails += q5k_dot4_check(&g, &mut arena, &tabs)?;
     }
     // ROI #20 Task C: attn3 QB=1/TAB=1 vs qkvr + reltab + attn3 QB=0/TAB=0, bit-exact.
     if filter.is_empty() || filter == "attn3_qb" {
