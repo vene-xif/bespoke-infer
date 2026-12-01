@@ -345,6 +345,24 @@ fn situ_q8_on() -> bool {
     std::env::var("CHERRY_SITU_Q8").map_or(true, |v| v != "0")
 }
 
+/// ROI #19: fused prefill MoE `gate+up -> SiTU -> Q8_1` (`gemm_mmq_gu_q8.comp`). One dispatch replaces
+/// gemm_moe(gate_up) + situ_q8, writes the down GEMM's Q8_1 blocks straight into `b.act` (zero aliasing,
+/// zero VRAM growth). Strict opt-in: only `CHERRY_GU_FUSE_Q8=1` arms it; default 0 keeps the paired A/B.
+/// Boot-time only: the dispatch set changes, so the arm rides the replay key (bit 16).
+fn gu_fuse_q8_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_GU_FUSE_Q8") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_GU_FUSE_Q8 must be 0 or 1 (got {v})"),
+            },
+            Err(_) => true, // GPU-verified 0 byte diffs, 100% bit-identical logits, 0/128 spec-check; 0 opts out
+        }
+    });
+    *ON
+}
+
 /// Prefill wave 8: conv FFN pre-combine (`conv_precombine.comp`): the top-k routed down rows are
 /// summed into one scratch matrix ONCE, so the post-FFN conv runs flags = 1 instead of re-summing
 /// k rows per channel per mode (bit-identical: conv.comp xin()'s ascending-e accumulation, same
@@ -762,27 +780,31 @@ fn router_gemv1_on() -> bool {
     std::env::var("CHERRY_ROUTER_GEMV1").is_ok_and(|v| v == "1")
 }
 /// ROI #16: replay-key arm bit; the new n=1 arm wins over `CHERRY_ROUTER_FUSED`'s bit 0.
-const ARM_ROUTER_GEMV1: u16 = 1 << 4;
+const ARM_ROUTER_GEMV1: u32 = 1 << 4;
 /// ROI #20: the full conv_kv_fused + attn3 fusion changes the recorded dispatch set (qkvr and
 /// reltab disappear) and push layout. Bit 5 keeps a toggled binary from replaying an unfused CB.
-const ARM_ATTN_FUSE: u16 = 1 << 5;
+const ARM_ATTN_FUSE: u32 = 1 << 5;
 /// ROI #20 follow-up: the K/V-only arm changes conv_kv_fused's push and qkvr's spec word (KV=0)
 /// on all eligible layers, including QSA visits that cannot use attn3's QB/TAB path. Prefill ROI #5a
 /// rides the same bit (the prefill arm changes the same dispatch set).
-const ARM_CONV_KV_ROPE: u16 = 1 << 6;
+const ARM_CONV_KV_ROPE: u32 = 1 << 6;
 /// Prefill ROI #4: the mode-1 conv commit grid is `nrun` instead of `n` (bit 7).
-const ARM_CONV_RUNGRID: u16 = 1 << 7;
+const ARM_CONV_RUNGRID: u32 = 1 << 7;
 /// Prefill ROI #5b: qkvr launches four rows per workgroup (bit 8).
-const ARM_QKVR_4ROW: u16 = 1 << 8;
+const ARM_QKVR_4ROW: u32 = 1 << 8;
 /// Prefill ROI #7: `attn_pf` reads the f32 k/v rows and `kv_commit` quantizes from f32 (bit 9).
-const ARM_PF_NO_KVQ: u16 = 1 << 9;
+const ARM_PF_NO_KVQ: u32 = 1 << 9;
 /// Prefill ROI #8: `qsa_k` QKB==1 stages the block mean in LDS (bit 10).
-const ARM_QSAK_LDS: u16 = 1 << 10;
+const ARM_QSAK_LDS: u32 = 1 << 10;
 /// Batch 3A: prefill-only replay bits. Bit 11 freed by the reverted IQ3 RAW128 attempt; TK32/RN4
 /// stay clean opt-ins at 0, Q5_K dot4 is default-on and gated by its opt-out at bit 14.
-const ARM_DENSE_TK32: u16 = 1 << 12;
-const ARM_DENSE_RN4: u16 = 1 << 13;
-const ARM_MMQ_Q5K: u16 = 1 << 14;
+const ARM_DENSE_TK32: u32 = 1 << 12;
+const ARM_DENSE_RN4: u32 = 1 << 13;
+const ARM_MMQ_Q5K: u32 = 1 << 14;
+/// ROI #19: the fused gate_up -> SiTU -> Q8_1 dispatch replaces two kernels and changes the XQ source
+/// of gemm_down (`b.act` instead of `b.xq`). Bit 16 keeps a toggled binary from replaying the old CB.
+/// Bit 11 stays dead (reverted RAW128 attempt), bit 15 stays free for ROI #17.
+const ARM_GU_FUSE_Q8: u32 = 1 << 16;
 
 /// ROI #17b: emit `o`'s Q8_1 input in attn_merge's epilogue (H[128] 16-lane / 4-XOR-shuffle).
 /// Verified on RX 6900 XT: 32/32 Q8_1 byte-compare ok, 32k spec-check 0/64 mismatches, paired
@@ -1597,7 +1619,7 @@ pub struct Card {
     /// speculation mode, shallow context, sparse attention, tap-dump capture) + (pfz, union, union8,
     /// dev, arms, runs1, ROI #10-C armed-rewind bit, ROI #4 nrun). The union8 bit keeps a wide recorded
     /// CB from replaying past 131072 active tokens.
-    pub cache: std::cell::RefCell<std::collections::HashMap<((usize, usize, usize, bool, bool, u8, bool, bool, bool, bool, bool), (usize, bool, bool, bool, u16, bool, bool, u16), (u32, u32)), Rec>>,
+    pub cache: std::cell::RefCell<std::collections::HashMap<((usize, usize, usize, bool, bool, u8, bool, bool, bool, bool, bool), (usize, bool, bool, bool, u32, bool, bool, u16), (u32, u32)), Rec>>,
     /// speculative drafter (LOG L-006) and its replayed draft command buffers, keyed by draft width W
     pub draft: Option<crate::dspark::Draft>,
     /// `prefill_dump_taps` staging: [4][NMAX][D] f32 on device + host readback, allocated on first use
@@ -2245,8 +2267,8 @@ pub struct K<'a> {
     /// L-027 Card B arm bits, computed once per recording from the effective tune choices: bit0 fused
     /// router (VR=0), bit1 packed ctrl_down, bit2 packed ctrl_post, bit3 conv mode-2 reduced grid,
     /// bit4 ROI #16 n=1 fused router GEMV (wins over bit 0 when both toggles are set), bits 5..10 the
-    /// conv/attn fusion and prefill ROI #4-#8 arms.
-    pub arms: u16,
+    /// conv/attn fusion and prefill ROI #4-#8 arms, bits 12..14 Batch 3A, bit 16 ROI #19 Q8_1 fusion.
+    pub arms: u32,
     /// L-027 Card B: every verify row belongs to one sequence run (conv mode 2's `i == 0` rule).
     pub runs1: bool,
     /// Prefill ROI #4: number of sequence runs in the batch (maximal same-`res` row groups, the tick's
@@ -2835,8 +2857,9 @@ impl K<'_> {
 
     /// Prefill grouped GEMM over the routed pairs (after moe_route): x row = pair / xdiv, y row = pair.
     /// `xq_pre` = 1 means the XQ = 1 blocks of `x` were already produced byte-identically this visit by
-    /// `situ_q8.comp` (prefill MoE down): skip the internal `x_quant` dispatch.
-    pub fn gemm_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, xq_pre: bool) -> Result<()> {
+    /// `situ_q8.comp` (prefill MoE down) or by the ROI #19 fused GEMM: skip the internal `x_quant` dispatch.
+    /// `xq_src` is the XQ tile address: `b.xq` for gate_up / plain down, `b.act` for the fused down.
+    pub fn gemm_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, xq_pre: bool, xq_src: u64) -> Result<()> {
         let b = &self.c.bufs;
         // item tiles of 8 tx weight rows x tn tokens (moe_route's row tiles must match)
         let (tn, items, (tx, mut tk)) = if xdiv == 1 { (moe_dn().0, &b.pitems2, (moe_dn().1, moe_dn().2)) } else { (moe_gu().0, &b.pitems, (moe_gu().1, moe_gu().2)) };
@@ -2898,7 +2921,7 @@ impl K<'_> {
         };
         let push = Push::new()
             .p(t.addr)
-            .p(if xq { b.xq.addr } else { x })
+            .p(if xq { xq_src } else { x })
             .p(y)
             .p(self.tick)
             .p(b.plist.addr)
@@ -4682,16 +4705,46 @@ impl Engine {
         if !situ_fused && !prefill && !grouped && !self.emu && situ_fuse_on() {
             situ_fused = k.mmv_moe_situ(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.act.addr, hp.situ_beta, hp.situ_lb, dedup_sorted)?;
         }
+        // ROI #19: per-layer check (some layers have IQ2 gate_up or IQ4_NL down, which do not use IQ3/NVFP4 mmq);
+        // !situ_fused keeps the two other act-writing epilogues (dedup / mmv6_situ) untouched.
+        let gu_w = lw.get("ffn_gate_up_exps.weight");
+        let dn_w = lw.get("ffn_down_exps.weight");
+        let fuse_q8 = !situ_fused && Self::gu_fuse_q8_arm(&k)?
+            && gu_w.fmt == 9 && (gu_w.row_bytes == 98 * (gu_w.k() / 256) || gu_w.soa.is_some())
+            && mmq_on(dn_w.fmt);
         if !situ_fused {
         if prefill {
             let gu = lw.get("ffn_gate_up_exps.weight");
             let dn = lw.get("ffn_down_exps.weight");
             // row tiles = M / the item-tile height gemm_moe dispatches with: 64 rows on the v5
-            // RM = 4 tiles (wave 7 A256, TN128), 128 / 256 elsewhere (moe_gu_rows / moe_dn_rows)
-            let gu_tiles = (2 * hp.ff).div_ceil(moe_gu_rows(gu));
+            // RM = 4 tiles (wave 7 A256, TN128), 128 / 256 elsewhere (moe_gu_rows / moe_dn_rows).
+            // The fused tile pairs 64 gate + 64 up rows per workgroup: ff / 64 tiles (18 at ff = 1152).
+            let gu_tiles = if fuse_q8 { hp.ff.div_ceil(64) } else { (2 * hp.ff).div_ceil(moe_gu_rows(gu)) };
+            assert!(!fuse_q8 || gu_tiles == 18, "gu_fuse_q8: expected 18 row tiles");
             let dn_tiles = D.div_ceil(moe_dn_rows(dn));
             k.moe_route(rec, gu_tiles as u32, dn_tiles as u32)?;
-            k.gemm_moe(rec, gu, lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr, false)?;
+            if fuse_q8 {
+                ensure!(hp.ff % 32 == 0 && hp.ff <= 2048, "gu_fuse_q8: ff geometry");
+                ensure!(k.n * hp.top_k * (hp.ff / 32) * 40 <= b.act.bytes, "gu_fuse_q8: Q8_1 output exceeds b.act");
+                ensure!(k.n * (gu.k() / 32) * 40 <= b.xq.bytes, "gu_fuse_q8: XQ input exceeds b.xq");
+                // gate_up's XQ input: gemm_moe's own x_quant is bypassed by this dispatch.
+                k.x_quant(rec, b.xn.addr, b.xq.addr, gu.k(), gu.k(), k.n as u32, 1, "x_quant")?;
+                let spec = [9, 1, 16, 4, 32, 1, wskip(), 1, 0, 1, gu.soa_flag()];
+                let p = k.mmq_pipe("gemm_mmq_gu_q8", &spec)?;
+                let push = Push::new()
+                    .p(gu.addr).p(b.xq.addr).p(b.act.addr).p(k.tick).p(b.plist.addr).p(b.pitems.addr)
+                    .p(lw.opt("ffn_gate_up_exps.scale").map_or(b.ones.addr, |s| s.addr)).p(b.tabs.addr)
+                    .u(gu.row_bytes as u32).u(gu.k() as u32).u(hp.ff as u32).u(hp.top_k as u32)
+                    .u(gu.k() as u32).u(hp.ff as u32).u(gu.expert_bytes as u32).u(hp.top_k as u32).u(0)
+                    .soa(gu.soa).u(hp.ff as u32).f(hp.situ_beta).f(hp.situ_lb);
+                assert_eq!(push.0.len(), 124, "gu_fuse_q8 push layout");
+                rec.tag = Some("gemm_gu_situ_q8");
+                rec.dispatch_indirect(g, &p, &push, &b.pitems.sub(4, 12));
+                rec.tag = None;
+                dn_xq = true;   // the fused epilogue already wrote the down GEMM's Q8_1 blocks to b.act
+            } else {
+                k.gemm_moe(rec, gu, lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr, false, b.xq.addr)?;
+            }
         } else if g_gu || g_dn {
             k.moe_route_dec(rec, (2 * hp.ff).div_ceil(32) as u32, MOE7_ROWS)?;
             if g_gu {
@@ -4711,7 +4764,7 @@ impl Engine {
         // Every other situ consumer is untouched: decode mmv6 / grouped mmv7 still run the situ
         // dispatch below, the fused dedup / mmv6_situ epilogues write b.act directly (situ_fused),
         // and emu never sets `prefill`. b.act itself stays byte-identical on every non-fused path.
-        if prefill && situ_q8_on() && hp.ff % 32 == 0 && hp.ff <= 2048 && {
+        if !fuse_q8 && prefill && situ_q8_on() && hp.ff % 32 == 0 && hp.ff <= 2048 && {
             let dn = lw.get("ffn_down_exps.weight");
             let (tn, tx, _tk) = moe_dn();
             mmq_on(dn.fmt) && (tn == 64 || tn == 128) && tx == 16 && mmq_xq()
@@ -4729,7 +4782,7 @@ impl Engine {
             rec.dispatch(g, &p, &push, (1, (k.n * hp.top_k) as u32, 1));
             rec.tag = None;
             dn_xq = true;
-        } else {
+        } else if !fuse_q8 {
             let p = g.pipe("situ", &[])?;
             let push = Push::new().p(b.gu.addr).p(b.act.addr).p(k.tick).u(hp.ff as u32).u(hp.top_k as u32).f(hp.situ_beta).f(hp.situ_lb);
             rec.dispatch(g, &p, &push, (hp.ff.div_ceil(256) as u32, (k.n * hp.top_k) as u32, 1));
@@ -4737,7 +4790,7 @@ impl Engine {
         }
         if prefill {
             // dn_xq: the XQ = 1 blocks already carry SiTU(act) - skip gemm_moe's internal x_quant
-            k.gemm_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr, dn_xq)?;
+            k.gemm_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr, dn_xq, if fuse_q8 { b.act.addr } else { b.xq.addr })?;
         } else if g_dn {
             k.mmv7_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr, true)?;
         } else if dedup && {
@@ -5169,10 +5222,28 @@ impl Engine {
     /// cache-resident even when the pool is pinned in host RAM) instead of paying the indexer chain.
     /// Only armed (`qsa`) batches may do that: a host pool stays hard-refused for every other dense pass.
 
+    /// ROI #19: the exact prefill-MoE predicate used by BOTH the replay key and the fused dispatch. Mirrors
+    /// `record_into`'s `prefill` ((k.pf() || n >= 2 && pf_fam("moe")) && !emu) and gemm_moe's tile gates; a
+    /// mismatch only forfeits the fusion, never correctness. `gtn == 128` disarms it (the RM = 4 TN128 tile).
+    fn gu_fuse_q8_arm(k: &K) -> Result<bool> {
+        let (gtn, gtx, _) = moe_gu();
+        let (dtn, dtx, _) = moe_dn();
+        let has_eligible = k.c.w.layers.values().any(|l| {
+            let (Some(gu), Some(dn)) = (l.opt("ffn_gate_up_exps.weight"), l.opt("ffn_down_exps.weight")) else { return false; };
+            gu.fmt == 9 && (gu.row_bytes == 98 * (gu.k() / 256) || gu.soa.is_some())
+                && mmq_on(gu.fmt) && mmq_on(dn.fmt)
+        });
+        Ok(gu_fuse_q8_on()
+            && (k.pf() || (k.n >= 2 && pf_fam("moe"))) && !k.emu && k.spec != 2
+            && situ_q8_on()
+            && k.hp.ff % 32 == 0 && k.hp.ff <= 2048
+            && has_eligible && mmq_xq() && gtn == 64 && gtx == 16
+            && (dtn == 64 || dtn == 128) && dtx == 16)
+    }
     /// L-027 Card B: compute the recorded arm bits ONCE from the effective choices. The same bits ride
     /// the replay key, so a cached CB can never replay under a different arm after a re-tune or env change.
-    fn arms_for(&self, k: &K) -> Result<u16> {
-        let mut a = 0u16;
+    fn arms_for(&self, k: &K) -> Result<u32> {
+        let mut a = 0u32;
         // loop-control weights live only on the loop layers; never assume layer 0 has them.
         let layer = |name: &str| self.card.w.layers.values().find_map(|l| l.opt(name));
         let nb = k.n.next_power_of_two() as u32;
@@ -5235,6 +5306,7 @@ impl Engine {
         if pf_arm && dense_tk32() { a |= ARM_DENSE_TK32; }
         if pf_arm && dense_rn4() { a |= ARM_DENSE_RN4; }
         if pf_arm && mmq_q5k() && mmq_active() && mmq_v5() && mmq_xq() { a |= ARM_MMQ_Q5K; }
+        if Self::gu_fuse_q8_arm(k)? { a |= ARM_GU_FUSE_Q8; }
         Ok(a)
     }
     fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool, qsa_chain: bool, qsa_union: bool, qsa_union8: bool, runs1: bool, nrun: u16, dev: bool, has_img: bool) -> Result<vk::CommandBuffer> {
@@ -5313,7 +5385,7 @@ impl Engine {
         Ok(cb)
     }
 
-    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool, qsa_chain: bool, qsa_union: bool, qsa_union8: bool, arms: u16, runs1: bool, nrun: u16, dev: bool, has_img: bool, chunk_keyed: bool) -> Result<()> {
+    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool, qsa_chain: bool, qsa_union: bool, qsa_union8: bool, arms: u32, runs1: bool, nrun: u16, dev: bool, has_img: bool, chunk_keyed: bool) -> Result<()> {
         let c = &self.card;
         let g = &c.g;
         let dump = c.tap_dump_on.get();

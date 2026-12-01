@@ -1581,6 +1581,11 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter.is_empty() || filter == "situ_q8" {
         fails += situ_q8_check(&g, &mut arena)?;
     }
+    // ROI #19: fused gate+up -> SiTU -> Q8_1 vs gemm_mmq(v4+LUT) -> situ_q8, byte-exact, plus the
+    // down GEMM's 0-bit-difference check over both byte streams (filter: gu_fuse_q8)
+    if filter.is_empty() || filter == "gu_fuse_q8" {
+        fails += gu_fuse_q8_check(&g, &mut arena, &tabs, model)?;
+    }
     // Fused conv + depth-mix phase 1 vs the conv + mix_a pair, bitwise (decode P0): filter mix_a_conv
     if filter.is_empty() || filter == "mix_a_conv" {
         fails += mix_a_conv_check(&g, &mut arena)?;
@@ -7940,6 +7945,183 @@ fn qkvr_rows_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     Ok(fails)
 }
 
+/// ROI #19 gate (`selftest --filter gu_fuse_q8`): the fused IQ3 v4+LUT tile must reproduce, byte for
+/// byte, the whole `gemm_mmq(gate_up) -> situ_q8` chain over the SAME XQ input. Two experts x (one full
+/// 64-token item + one 32-token partial) exercise both the full and partial list items; canonical and
+/// SoA gate_up weights and wave64/wave32 pipes run the same comparison. Both Q8_1 byte streams then feed
+/// the shipped v4 down GEMM, whose f32 outputs must be bit-identical.
+fn gu_fuse_q8_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Result<usize> {
+    use crate::engine::{mmq_fmt, D};
+    const NPAIR: usize = 192;   // 2 experts * (64 + 32) routed pairs
+    let mut seed = 0x20261219u64;
+    let mut fails = 0usize;
+    let ff = model.hp.ff;
+    ensure!(ff % 32 == 0 && ff <= 2048, "gu_fuse_q8: ff geometry");
+    let mut names: Vec<String> = model.gguf.tensors.iter().filter_map(|(n, i)| {
+        (n.ends_with(".ffn_gate_up_exps.weight") && fmt_of(i.ty).is_ok_and(|f| f == 9)
+            && i.dims.get(1) == Some(&(2 * ff))).then(|| n.clone())
+    }).collect();
+    names.sort();
+    ensure!(!names.is_empty(), "gu_fuse_q8: no fmt 9 gate_up tensor with 2 * ff rows");
+    let name = &names[0];
+    let dn_name = name.replace("ffn_gate_up_exps.weight", "ffn_down_exps.weight");
+    let info = model.gguf.info(name)?.clone();
+    let dinfo = model.gguf.info(&dn_name)?.clone();
+    let (kdim, rows) = (info.dims[0], info.dims[1]);
+    ensure!(info.dims[2] >= 2 && rows == 2 * ff && kdim % 256 == 0, "gu_fuse_q8: gate_up shape");
+    ensure!(dinfo.dims[0] == ff && dinfo.dims[1] == D, "gu_fuse_q8: down shape");
+    let fmt_dn = fmt_of(dinfo.ty)?;
+    ensure!(mmq_fmt(fmt_dn), "gu_fuse_q8: down fmt {} has no mmq tile", fmt_dn);
+    const NEX: usize = 2;
+
+    let rb = info.row_bytes();
+    let eb = rb * rows;
+    let all = model.gguf.bytes(name)?;
+    ensure!(all.len() >= eb * NEX, "gu_fuse_q8: gate_up bytes");
+    let src = &all[..eb * NEX];
+    let wc = arena.alloc(g, eb * NEX + 64)?;
+    wc.write(0, src);
+    let (sp, planed, eb_soa) = crate::model::soa_repack(9, &[kdim, rows, NEX], src)
+        .ok_or_else(|| anyhow::anyhow!("gu_fuse_q8: gate_up tensor is not SoA-repackable"))?;
+    ensure!(eb_soa == eb, "gu_fuse_q8: SoA expert size");
+    let ws = arena.alloc(g, eb_soa * NEX + 64)?;
+    ws.write(0, &planed);
+    let drb = dinfo.row_bytes();
+    let deb = drb * dinfo.dims[1];
+    let dall = model.gguf.bytes(&dn_name)?;
+    ensure!(dall.len() >= deb * NEX, "gu_fuse_q8: down bytes");
+    let dw = arena.alloc(g, deb * NEX + 64)?;
+    dw.write(0, &dall[..deb * NEX]);
+
+    // One token ordering for both gate_up arms: expert e owns rows e*96 .. e*96+95.
+    let mut order = Vec::with_capacity(NPAIR);
+    let mut items = vec![0u32; 4];
+    let mut items_dn = vec![0u32; 4];
+    let plist_dn: Vec<u32> = (0..NPAIR as u32).collect();
+    for e in 0..NEX {
+        for &cnt in &[64usize, 32] {
+            let off = order.len();
+            for t in 0..cnt { order.push((e * 96 + t) as u32); }
+            items.extend([e as u32, off as u32, cnt as u32]);
+            items_dn.extend([e as u32, off as u32, cnt as u32]);
+        }
+    }
+    let ni = (items.len() - 4) / 3;
+    items[0] = ni as u32;
+    items[1] = (ff / 64) as u32;   // the fused tile's 18 gate+up row pairs
+    items[2] = ni as u32;
+    items[3] = 1;
+    items_dn[0] = ni as u32;
+    items_dn[1] = (D / 128) as u32;
+    items_dn[2] = ni as u32;
+    items_dn[3] = 1;
+    ensure!(items[1] == 18 && ni == 4, "gu_fuse_q8: expected 18 gate tiles / 4 items");
+    let plist = arena.alloc(g, NPAIR * 4 + 64)?;
+    plist.write(0, &order);
+    let ib = arena.alloc(g, items.len() * 4 + 64)?;
+    ib.write(0, &items);
+    let ibd = arena.alloc(g, items_dn.len() * 4 + 64)?;
+    ibd.write(0, &items_dn);
+    let idn = arena.alloc(g, plist_dn.len() * 4 + 64)?;
+    idn.write(0, &plist_dn);
+    let tickw = vec![NPAIR as u32, 1, NPAIR as u32, 0];
+    let tick = arena.alloc(g, 256)?;
+    tick.write(0, &tickw);
+    let scale = arena.alloc(g, 512)?;
+    scale.write(0, &(0..128).map(|i| 1.0 + i as f32 * 0.01).collect::<Vec<f32>>());
+    let x: Vec<f32> = (0..NPAIR * kdim).map(|_| lcg(&mut seed) * 2.0).collect();
+    let xs = arena.alloc(g, x.len() * 4)?;
+    xs.write(0, &x);
+    let xq_in = arena.alloc(g, NPAIR * (kdim / 32) * 40 + 64)?;
+    let gu_bytes = NPAIR * (ff / 32) * 40;
+    let dn_words = NPAIR * D;
+
+    let mut cases = 0usize;
+    for (layout, w, soa) in [("canonical", wc.addr, None), ("soa", ws.addr, Some(sp))] {
+        for w32 in [false, true] {
+            if w32 && !g.supports_w32() { continue; }
+            cases += 1;
+            let pipe = |name, spec: &[u32]| if w32 { g.pipe_w32(name, spec) } else { g.pipe(name, spec) };
+            let mut spec = vec![9u32, 1, 16, 4, 32, 1, 1, 1, 0, 1];
+            spec.push(soa.is_some() as u32);
+            let spec_dn = vec![fmt_dn, 1, 16, 4, 32, 1, 1, (fmt_dn == 9) as u32, 0, 1, 0u32];
+            let gu_ref = arena.alloc(g, NPAIR * rows * 4 + 64)?;
+            gu_ref.write(0, &vec![0f32; NPAIR * rows]);
+            let xq_ref = arena.alloc(g, gu_bytes + 64)?;
+            xq_ref.write(0, &vec![0u8; gu_bytes]);
+            let xq_fused = arena.alloc(g, gu_bytes + 64)?;
+            xq_fused.write(0, &vec![0u8; gu_bytes]);
+            let dn_ref = arena.alloc(g, dn_words * 4 + 64)?;
+            dn_ref.write(0, &vec![0f32; dn_words]);
+            let dn_fused = arena.alloc(g, dn_words * 4 + 64)?;
+            dn_fused.write(0, &vec![0f32; dn_words]);
+
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let px = g.pipe("x_quant", &[])?;
+            let push = Push::new().p(xs.addr).p(xq_in.addr).p(tick.addr)
+                .u(kdim as u32).u(kdim as u32).u(NPAIR as u32).u(1);
+            rec.dispatch(g, &px, &push, ((kdim / 32).div_ceil(64) as u32, NPAIR as u32, 1));
+            // reference: v4+LUT gate_up (M = 2 * ff) -> situ_q8 (F = ff)
+            let p = pipe("gemm_mmq", &spec)?;
+            let push = Push::new()
+                .p(w).p(xq_in.addr).p(gu_ref.addr).p(tick.addr).p(plist.addr).p(ib.addr)
+                .p(scale.addr).p(tabs.addr)
+                .u(rb as u32).u(kdim as u32).u(rows as u32).u(0)
+                .u(kdim as u32).u(rows as u32).u(eb as u32).u(1).u(0).soa(soa);
+            rec.dispatch_indirect(g, &p, &push, &ib.sub(4, 12));
+            let ps = g.pipe("situ_q8", &[144])?;
+            let push = Push::new().p(gu_ref.addr).p(xq_ref.addr).p(tick.addr)
+                .u(ff as u32).u(1).f(model.hp.situ_beta).f(model.hp.situ_lb);
+            assert_eq!(push.0.len(), 40, "situ_q8 push layout");
+            rec.dispatch(g, &ps, &push, (1, NPAIR as u32, 1));
+            // fused: same 11-word spec, M = ff, destination = the down GEMM's XQ buffer
+            let pf = pipe("gemm_mmq_gu_q8", &spec)?;
+            let push = Push::new()
+                .p(w).p(xq_in.addr).p(xq_fused.addr).p(tick.addr).p(plist.addr).p(ib.addr)
+                .p(scale.addr).p(tabs.addr)
+                .u(rb as u32).u(kdim as u32).u(ff as u32).u(0)
+                .u(kdim as u32).u(ff as u32).u(eb as u32).u(1).u(0).soa(soa)
+                .u(ff as u32).f(model.hp.situ_beta).f(model.hp.situ_lb);
+            assert_eq!(push.0.len(), 124, "gu_fuse_q8 push layout");
+            rec.dispatch_indirect(g, &pf, &push, &ib.sub(4, 12));
+            // Both byte streams must drive the shipped down GEMM identically.
+            let pd = pipe("gemm_mmq", &spec_dn)?;
+            let down_push = |xq: u64, out: u64| Push::new()
+                .p(dw.addr).p(xq).p(out).p(tick.addr).p(idn.addr).p(ibd.addr)
+                .p(scale.addr).p(tabs.addr)
+                .u(drb as u32).u(ff as u32).u(D as u32).u(0)
+                .u(ff as u32).u(D as u32).u(deb as u32).u(1).u(0).soa(None);
+            rec.dispatch_indirect(g, &pd, &down_push(xq_ref.addr, dn_ref.addr), &ibd.sub(4, 12));
+            rec.dispatch_indirect(g, &pd, &down_push(xq_fused.addr, dn_fused.addr), &ibd.sub(4, 12));
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe { g.device.destroy_fence(f, None) };
+
+            let a = xq_ref.read::<u8>(0, gu_bytes);
+            let b = xq_fused.read::<u8>(0, gu_bytes);
+            let diffs = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            let first = a.iter().zip(&b).position(|(x, y)| x != y);
+            let nz = b.iter().filter(|&&x| x != 0).count();
+            let ok_q = diffs == 0 && nz >= gu_bytes / 8;
+            fails += !ok_q as usize;
+            eprintln!("gu_fuse_q8 {layout} w32={w32}: {diffs} byte diffs (first {:?}), {nz}/{gu_bytes} nonzero {}",
+                first.map(|i| (i, i / 40)), if ok_q { "ok" } else { "FAIL" });
+            let da = dn_ref.read::<f32>(0, dn_words);
+            let db = dn_fused.read::<f32>(0, dn_words);
+            let bad = da.iter().zip(&db).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            let nz_d = db.iter().filter(|&&x| x != 0.0).count();
+            let ok_d = bad == 0 && nz_d >= dn_words / 4;
+            fails += !ok_d as usize;
+            eprintln!("gu_fuse_q8 down {layout} w32={w32}: {bad} bit diffs, {nz_d}/{dn_words} nonzero {}",
+                if ok_d { "ok" } else { "FAIL" });
+        }
+    }
+    ensure!(cases >= 2, "gu_fuse_q8: both canonical and SoA cases must run");
+    Ok(fails)
+}
 /// Prefill ROI #6 gate (`selftest --filter situ_q8`): the 144-thread workgroup is byte-identical to
 /// the legacy 256 (F = 1152 = 36 Q8_1 blocks x 32 values = 144 x 8), and the `wgprobe` kernel proves
 /// the specialization really launches 144 invocations (B7: otherwise the A/B is unfalsifiable).
