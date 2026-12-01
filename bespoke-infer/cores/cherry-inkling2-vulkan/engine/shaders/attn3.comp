@@ -23,8 +23,18 @@ layout(push_constant, scalar) uniform P {
     // per-32-key-block log-mass dump buffer; spm bit 0 = apply the mask, bit 1 = dump mass.
     uint64_t mask, mass;
     uint spm;
+    // ROI #20 (trailing push words, ignored by attn2 / TAB = 0): raw R rows (q rides the existing p.q),
+    // the Q/R clip scales, the exact relative-bias table and sink rows, and the qkvr hyper-parameters.
+    uint64_t r, qclip, rclip, relb, sink;
+    float thr, rthr, alpha, floor_;
+    uint full, rot;
 } p;
 shared vec4 QS[3][32];
+// ROI #20 staging: QB = 1's one-wave64 clipped/rotated Q and TAB = 1's clipped R + sink rows.
+// Both are written behind WG-uniform barriers before their consumers read them.
+shared vec4 QCF[3][32];
+shared float RR[3][16];
+shared float SK[3];
 layout(constant_id = 4) const uint KMAX = 512u;   // keys per chunk at most (a multiple of 256)
 layout(constant_id = 5) const uint NSUB = 4u;     // subgroups per workgroup (the card's wave size / 64): sizes acc2
 // L-017: mask sub-block granularity, log2 keys per sub-block. 3 (default) is L-009's 8-key granularity;
@@ -34,6 +44,11 @@ layout(constant_id = 6) const uint QGRAN = 3u;
 // ROI #6: phase-3 V prefetch depth. 0 = off (default until paired GPU A/B); 2 / 4 = V keys in flight.
 // 2 and 4 are separate constant-guarded bodies so the off arm has no prefetch registers at all.
 layout(constant_id = 7) const uint MLP = 0u;
+// ROI #20: Q clip + qkvr fwht at Q staging (QB), inline qkvr R clip + reltab bias (TAB).
+// constant_id 7 is MLP (ROI #6) - QB MUST be 8 and TAB MUST be 9; both default 0 so the
+// unfused pipeline is the pre-#20 shader with all new code dead-stripped.
+layout(constant_id = 8) const uint QB = 0u;
+layout(constant_id = 9) const uint TAB = 0u;
 shared float S[3][KMAX];
 shared float red[3][4];
 // V partials after the cross-wave reduction: [subgroup][l][h * 8 + dim]; sized for up to 8 subgroups (wave32)
@@ -145,6 +160,107 @@ void roi6_pf_deq(uint fmt, uvec4 w0, uvec4 w1, out float vf[8]) {
     if (fmt == 7u) f16_unpack8(w0, vf);
     else bf_unpack8(w0, w1, vf);
 }
+// ROI #20: verbatim qkvr.fwht on a register pair (no memory round trip); the lane partition
+// (dim t, dim t+64) and the 1/sqrt(128) scale are identical to qkvr.comp::fwht.
+void fwht2(inout float x0, inout float x1) {
+    precise float p0 = x0, p1 = x1;
+    precise float s0 = p0 + p1, s1 = p0 - p1;
+    x0 = s0; x1 = s1;
+    for (uint st = 32u; st > 0u; st >>= 1) {
+        float o0 = subgroupShuffleXor(x0, st), o1 = subgroupShuffleXor(x1, st);
+        bool hi = (gl_LocalInvocationID.x & st) != 0u;
+        x0 = hi ? o0 - x0 : x0 + o0;
+        x1 = hi ? o1 - x1 : x1 + o1;
+    }
+    const float nrm = 0.08838834764831845;   // 1 / sqrt(128)
+    x0 = x0 * nrm; x1 = x1 * nrm;
+}
+// qkvr's exact tau expression for full-attention visits; SWA keeps tau = 1.
+float qb_tau(uint pos) {
+    if (p.full == 0u) return 1.0;
+    float fp = float(pos);
+    return 1.0 + p.alpha * log(max((fp + 1.0) / p.floor_, 1.0));
+}
+// One wave64 (lanes t < 64) computes the three query heads of this kv-head group: the verbatim
+// qkvr Q clip_head(qclip, thr, tau) followed by fwht when rot & 1. Every wg_sum call is made by
+// ALL 256 lanes (zero contribution for t >= 64) so no subgroup / workgroup barrier diverges,
+// and a WG-uniform barrier publishes QCF before the ordinary QS staging reads below.
+void fuse_q(uint r, uint g, uint pos) {
+    uint t = gl_LocalInvocationID.x;
+    float q0[3], q1[3];
+    [[unroll]]
+    for (uint h = 0u; h < 3u; ++h) {
+        q0[h] = 0.0; q1[h] = 0.0;
+        if (t < 64u) {
+            uint head = g * 3u + h;
+            uint64_t a = p.q + (uint64_t(r) * 3072u + uint64_t(head) * 128u) * 4u;
+            uint64_t sc = p.qclip + uint64_t(head * 128u) * 4u;
+            q0[h] = F32(a).v[t] * F32(sc).v[t];
+            q1[h] = F32(a).v[t + 64u] * F32(sc).v[t + 64u];
+        }
+    }
+    float tau = qb_tau(pos);
+    [[unroll]]
+    for (uint h = 0u; h < 3u; ++h) {
+        float ss = t < 64u ? q0[h] * q0[h] + q1[h] * q1[h] : 0.0;
+        float s = wg_sum(ss);
+        float nrm = sqrt(s) + 1e-6;
+        float f = clamp(p.thr / nrm, 0.0, 1.0);
+        q0[h] = (q0[h] * f) * tau;
+        q1[h] = (q1[h] * f) * tau;
+        if (t < 64u && (p.rot & 1u) != 0u) fwht2(q0[h], q1[h]);
+        barrier();   // wg_red is reused by the next wg_sum: publish its slot before reuse
+    }
+    if (t < 64u) {
+        [[unroll]]
+        for (uint h = 0u; h < 3u; ++h) {
+            QCF[h][t >> 2u][t & 3u] = q0[h];
+            QCF[h][(t + 64u) >> 2u][t & 3u] = q1[h];
+        }
+    }
+    barrier();
+}
+// One wave64 (lanes t < 16 carry the 16 dims) computes the verbatim qkvr R clip_head with
+// rclip + h * 16 * 4 (NOT 128 * 4) and mul = tau, plus the sink word reltab subtracts.
+void fuse_r(uint r, uint g, uint pos) {
+    uint t = gl_LocalInvocationID.x;
+    float tau = qb_tau(pos);
+    [[unroll]]
+    for (uint h = 0u; h < 3u; ++h) {
+        float x = 0.0;
+        if (t < 16u) {
+            uint head = g * 3u + h;
+            uint64_t a = p.r + (uint64_t(r) * 384u + uint64_t(head) * 16u) * 4u;
+            uint64_t sc = p.rclip + uint64_t(head * 16u) * 4u;
+            x = F32(a).v[t] * F32(sc).v[t];
+        }
+        float ss = t < 16u ? x * x : 0.0;
+        float s = wg_sum(ss);
+        float nrm = sqrt(s) + 1e-6;
+        float f = clamp(p.rthr / nrm, 0.0, 1.0);
+        if (t < 16u) RR[h][t] = (x * f) * tau;
+        if (t == 0u) SK[h] = F32(p.sink).v[r * 24u + g * 3u + h];
+        barrier();   // publish wg_red slot / RR / SK before the next head's wg_sum
+    }
+    barrier();       // publish RR + SK before the key loop
+}
+// Exact reltab.comp summation order over the four vec4 pairs, then the sink subtraction;
+// dist == extent skips the dot (reltab's zero pad) and leaves acc = 0 before - SK[h].
+float rr_bias(uint h, uint dist) {
+    float acc = 0.0;
+    if (dist < p.extent) {
+        V4 b = V4(p.relb + uint64_t(dist) * 64u);
+        [[unroll]]
+        for (uint i = 0u; i < 4u; ++i) {
+            vec4 rv = vec4(RR[h][4u * i], RR[h][4u * i + 1u], RR[h][4u * i + 2u], RR[h][4u * i + 3u]);
+            acc += rv.x * b.v[i].x;
+            acc += rv.y * b.v[i].y;
+            acc += rv.z * b.v[i].z;
+            acc += rv.w * b.v[i].w;
+        }
+    }
+    return acc - SK[h];
+}
 void main() {
     uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y, r = gl_WorkGroupID.z;
     if (r >= tick_n(p.tick)) return;
@@ -166,7 +282,11 @@ void main() {
     uint w0 = k0 >> (5u + QGRAN);
     uint kend = min(k1, kme);
     uint nwm = kend > k0 ? ((kend - 1u) >> (5u + QGRAN)) - w0 + 1u : 0u;
-    if (t < 96u) QS[t >> 5][t & 31u] = V4(p.q + (uint64_t(r) * 3072u + (g * 3u + (t >> 5)) * 128u) * 4u).v[t & 31u];
+    if (QB != 0u) fuse_q(r, g, pos);   // uniform arm; its final barrier publishes QCF
+    if (t < 96u) {
+        if (QB != 0u) QS[t >> 5][t & 31u] = QCF[t >> 5][t & 31u];
+        else QS[t >> 5][t & 31u] = V4(p.q + (uint64_t(r) * 3072u + (g * 3u + (t >> 5)) * 128u) * 4u).v[t & 31u];
+    }
     // words past the slice capacity (keys past 262144: unreachable under the QSA cache; only bench
     // depths) read as 0 = "not selected", so over-cap keys are never fetched
     if (t < nwm) MSK[t] = w0 + t >= (262144u >> (5u + QGRAN)) ? 0u : U32(p.mask + ((uint64_t(r) * 64u + uint64_t(p.slot * 8u + g)) * (262144ul >> (5u + QGRAN)) + uint64_t(w0 + t)) * 4ul).v[0];
@@ -187,6 +307,9 @@ void main() {
         return;
     }
     barrier();
+    // ROI #20 TAB: one wave64 publishes the clipped R dims and sink words before the key loop.
+    // The arm is WG-uniform (constant) and fuse_r ends with a WG-uniform barrier.
+    if (TAB != 0u) fuse_r(r, g, pos);
     // L-018: the phase-3 V thread owns dims 8l..8l+7 for the whole chunk; Cv (the V tile's per-channel column
     // scale) is reloaded into these registers whenever the streamed key crosses into a new 128-token tile.
     float cvc[8] = float[](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -385,10 +508,17 @@ void main() {
             }
         }
         uint dist = min(pos - key, p.extent);
-        uint64_t tabr = (uint64_t(r) * 24u + g * 3u) * (p.extent + 1u) + dist;
-        s[0] = d0 * p.scale + ldf(p.tab, tabr);
-        s[1] = d1 * p.scale + ldf(p.tab, tabr + (p.extent + 1u));
-        s[2] = d2 * p.scale + ldf(p.tab, tabr + 2u * (p.extent + 1u));
+        if (TAB != 0u) {
+            // bit-exact reltab.comp bias: same 16-product order, same sink subtraction, same clamp
+            s[0] = d0 * p.scale + rr_bias(0u, dist);
+            s[1] = d1 * p.scale + rr_bias(1u, dist);
+            s[2] = d2 * p.scale + rr_bias(2u, dist);
+        } else {
+            uint64_t tabr = (uint64_t(r) * 24u + g * 3u) * (p.extent + 1u) + dist;
+            s[0] = d0 * p.scale + ldf(p.tab, tabr);
+            s[1] = d1 * p.scale + ldf(p.tab, tabr + (p.extent + 1u));
+            s[2] = d2 * p.scale + ldf(p.tab, tabr + 2u * (p.extent + 1u));
+        }
     }
     uint slot = t + 256u * u;
     S[0][slot] = s[0]; S[1][slot] = s[1]; S[2][slot] = s[2];

@@ -248,6 +248,38 @@ fn conv_precombine_on() -> bool {
 fn conv_kv_fuse() -> bool {
     std::env::var("CHERRY_NO_CONV_FUSE").is_err()
 }
+/// ROI #20: fold qkvr's K clip / V rmsnorm (+ rot&2 / rot&4 Hadamard) into `conv_kv_fused`.
+/// Strict opt-in: only `CHERRY_CONV_KV_ROPE=1` arms it; default 0 keeps the qkvr pair intact.
+/// Boot-time only: recorded CBs freeze their dispatch set, so the arm rides the replay key.
+fn conv_kv_rope() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_CONV_KV_ROPE") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_CONV_KV_ROPE must be 0 or 1 (got {v})"),
+            },
+            Err(_) => false,
+        }
+    });
+    *ON
+}
+
+/// ROI #20: fold the qkvr Q clip / fwht and the reltab R bias into `attn3` (spec ids 8/9).
+/// Strict opt-in: `CHERRY_ATTN3_QB=1`; default 0 leaves both spec constants at 0.
+fn attn3_qb() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_ATTN3_QB") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_ATTN3_QB must be 0 or 1 (got {v})"),
+            },
+            Err(_) => false,
+        }
+    });
+    *ON
+}
 
 /// Decode P0 (plan rank 1): fold the two post convolutions into the depth mix that consumes them
 /// (`mix_a_conv.comp`, bit-identical to the conv.comp + mix_a.comp pair it replaces: 0 bit-diffs on
@@ -501,6 +533,9 @@ fn router_gemv1_on() -> bool {
 }
 /// ROI #16: replay-key arm bit; the new n=1 arm wins over `CHERRY_ROUTER_FUSED`'s bit 0.
 const ARM_ROUTER_GEMV1: u8 = 1 << 4;
+/// ROI #20: the conv_kv_fused / attn3 fusion changes the recorded dispatch set and push layout.
+/// It rides bit 5 of the replay key so a toggled binary never replays an unfused CB (and vice versa).
+const ARM_ATTN_FUSE: u8 = 1 << 5;
 
 /// ROI #17b: emit `o`'s Q8_1 input in attn_merge's epilogue. Strict opt-in until the paired A/B.
 fn merge_xq_o_on() -> bool {
@@ -3494,6 +3529,20 @@ impl Engine {
         rec.group_end(g);
         }
         // short convolutions on K and V (dynamic taps on full-attention layers): outputs, then state commits.
+
+        // ROI #20: decide the whole visit's fusion BEFORE the conv group. Every 40 SWA visit plus
+        // every non-QSA full visit fuses; only the 8 QSA full visits (qattn != 0) keep qkvr + reltab.
+        // Prefill / attn_pf / QSA-slot / emu / debug fallbacks stay byte-for-byte unchanged.
+        let (kf, vf) = match v.kind {
+            Kind::Full(i) => (c.kvf.kfull[i], c.kvf.vfull[i]),
+            Kind::Swa(_) => (c.kvf.kswa, c.kvf.vswa),
+        };
+        let rot = c.kvf.rot_mask(kf, vf);
+        let pf = (k.pf() || k.n >= 2 && pf_fam("attn")) && !self.emu && !attn_pf_off();
+        let afuse = conv_kv_fuse() && conv_kv_rope() && attn3_qb()
+            && !self.emu && !pf && !skip("conv")
+            && std::env::var("AUX_NO_ATTN3").is_err()
+            && !(k.qsa && matches!(v.kind, Kind::Full(i) if self.qsa_slot_ok(i)));
         // Decode P2.1: one fused K+V dispatch (conv_kv_fused) replaces the pair; CHERRY_NO_CONV_FUSE=1
         // restores the two conv_mode calls for the A/B benchmark.
         let cnorm = if full { 1.0 / 3.0 } else { 1.0 / 5f32.sqrt() };
@@ -3502,7 +3551,7 @@ impl Engine {
         for &mode in modes {
             rec.group_begin_t("L1088");
             if conv_kv_fuse() {
-                self.conv_kv_fused_mode(k, rec, v, b.kpre.addr, b.k.addr, lw.get("attn_k_conv.weight").addr, kdyn, b.vpre.addr, b.v.addr, lw.get("attn_v_conv.weight").addr, vdyn, cnorm, mode)?;
+                self.conv_kv_fused_mode(k, rec, v, b.kpre.addr, b.k.addr, lw.get("attn_k_conv.weight").addr, kdyn, b.vpre.addr, b.v.addr, lw.get("attn_v_conv.weight").addr, vdyn, cnorm, mode, afuse as u32, rot, hp.qk_clip, hp.eps)?;
             } else {
                 self.conv_mode(k, rec, v, b.kpre.addr, b.k.addr, lw.get("attn_k_conv.weight").addr, kdyn, 1024, 0, cnorm, mode, ConvIn::default())?;
                 self.conv_mode(k, rec, v, b.vpre.addr, b.v.addr, lw.get("attn_v_conv.weight").addr, vdyn, 1024, 1024, cnorm, mode, ConvIn::default())?;
@@ -3514,15 +3563,8 @@ impl Engine {
         let mut xq_o = 0u64;
         if !skip("attn") {
         // clip / norm, relative bias table, batch KV, attention
-        // L-007: rotation per slot format pair (Q&K agree; V rotates with its own format)
-        let (kf, vf) = match v.kind {
-            Kind::Full(i) => (c.kvf.kfull[i], c.kvf.vfull[i]),
-            Kind::Swa(_) => (c.kvf.kswa, c.kvf.vswa),
-        };
-        let rot = c.kvf.rot_mask(kf, vf);
-        // prefill batches: attn_pf (tiles of rows, relative bias computed inline); others: attn2 with the bias table
-        // (P2 3b: hoisted above the prep epochs - the qsa_q epoch-A gate below needs it)
-        let pf = (k.pf() || k.n >= 2 && pf_fam("attn")) && !self.emu && !attn_pf_off();
+        // L-007: rot / kf / vf / pf are hoisted above the conv group so the ROI #20 fusion
+        // predicate can use them before the K/V convs are recorded (see `afuse` above).
         // P2 3b: attention-prep epoch collapse. Command order is unchanged; the barriers are grouped:
         // epoch A = qkvr + qsa_k KBs + qsa_q (when the chain is armed) - mutually independent (KBs
         // reads the OLD tail + the in-batch nrm[1] rows and writes only the kps partials; qkvr
@@ -3533,29 +3575,9 @@ impl Engine {
         // (it reads kc, finalized by KBf / the prefill-shape KB). CHERRY_NO_ATTN_EPOCH=1 restores
         // the pre-3b per-dispatch order for a clean A/B.
         let attn_ep = std::env::var("CHERRY_NO_ATTN_EPOCH").map_or(true, |v| v != "1");
-        let p = g.pipe("qkvr", &[])?;
-        let push = Push::new()
-            .p(b.q.addr)
-            .p(b.k.addr)
-            .p(b.v.addr)
-            .p(b.r.addr)
-            .p(lw.get("attn_q_clip.weight").addr)
-            .p(lw.get("attn_rel_clip.weight").addr)
-            .p(k.tick)
-            .u(full as u32)
-            .f(hp.qk_clip)
-            .f(hp.rel_clip)
-            .f(hp.eps)
-            .f(hp.log_alpha)
-            .f(hp.log_floor)
-            .u(self.emu as u32)
-            .u(rot);
-        if attn_ep {
-            rec.group_begin_t("L1117a");
-        }
-        rec.dispatch(g, &p, &push, (k.n as u32, 64, 1));
         // L-017: QSA block-key append for this pass (every full-slot visit: prefill chunks and decode
         // rows alike; one workgroup per sequence run, rows ascending). nrm[1] is the k_proj input.
+        // Hoisted above the qkvr dispatch so the ROI #20 epoch gate is known before any recording.
         let qsa_full = if k.qsa {
             match v.kind {
                 // L-020a4: the gate is the shared qsa_slot_ok predicate (attn_qsa now decodes every
@@ -3569,6 +3591,37 @@ impl Engine {
         } else {
             None
         };
+        // ROI #20: an epoch-A group exists only if qkvr OR the QSA KB/qsa_q block runs. On a fused
+        // visit with no QSA work it is skipped entirely (no empty group / barrier epoch).
+        let qa_head = attn_ep && (!afuse || qsa_full.is_some() && c.qsa.is_some());
+        if !afuse {
+            // KV = 1 rides the pipe spec key (constant_id 0, shader default 1u); every unfused
+            // visit keeps the full qkvr Q/K/V/R pair verbatim.
+            let p = g.pipe("qkvr", &[1])?;
+            let push = Push::new()
+                .p(b.q.addr)
+                .p(b.k.addr)
+                .p(b.v.addr)
+                .p(b.r.addr)
+                .p(lw.get("attn_q_clip.weight").addr)
+                .p(lw.get("attn_rel_clip.weight").addr)
+                .p(k.tick)
+                .u(full as u32)
+                .f(hp.qk_clip)
+                .f(hp.rel_clip)
+                .f(hp.eps)
+                .f(hp.log_alpha)
+                .f(hp.log_floor)
+                .u(self.emu as u32)
+                .u(rot);
+            assert_eq!(push.0.len(), 88, "qkvr push layout");
+            if qa_head {
+                rec.group_begin_t("L1117a");
+            }
+            rec.dispatch(g, &p, &push, (k.n as u32, 64, 1));
+        } else if qa_head {
+            rec.group_begin_t("L1117a");
+        }
         // P2 3b: qsa_q's epoch-A gate mirrors the score/select gate further below
         let qchain = attn_ep && qsa_full.is_some() && c.qsa.is_some() && k.qsa_chain && !pf && k.n <= SPARSE_ROWS;
         if let (Some(i), Some(qs)) = (qsa_full, c.qsa.as_ref()) {
@@ -3608,7 +3661,7 @@ impl Engine {
                 let pushq = Push::new().p(nrm[0]).p(qs.qi.addr + (i as u64) * (8 * 512 * 4)).p(qs.w.addr).p(k.tick).u(k.n as u32);
                 rec.dispatch(g, &pq, &pushq, (16, 2, 1));
             }
-            if attn_ep {
+            if qa_head {
                 // epoch B head: KBf (+ KT when folded) and, in the legacy arms, standalone KT.
                 // KBs ran behind the epoch-A barrier: its kps writes are visible and the old tail
                 // is no longer aliased when the append happens.
@@ -3625,7 +3678,7 @@ impl Engine {
                 let pk = g.pipe("qsa_k", &[i as u32, 0])?;
                 rec.dispatch(g, &pk, &push, (8, 1, 1));
             }
-        } else if attn_ep {
+        } else if qa_head {
             rec.group_end(g);
             rec.group_begin_t("L1117b");
         }
@@ -3633,11 +3686,14 @@ impl Engine {
         if !attn_ep {
             rec.group_begin_t("L1117");
         }
-        let p = g.pipe("reltab", &[])?;
-        let push = Push::new().p(b.r.addr).p(b.sink.addr).p(lw.get("attn_rel_bias.weight").addr).p(b.tab.addr).p(k.tick).u(hp.extent as u32).u(self.emu as u32);
-        if !pf {
-            // parallel over (head, offset): 8 heads x 32 offsets per workgroup, grid.z picks the head group
-            rec.dispatch(g, &p, &push, (k.n as u32, (hp.extent as u32 + 1).div_ceil(32), 3));
+        if !afuse {
+            let p = g.pipe("reltab", &[])?;
+            let push = Push::new().p(b.r.addr).p(b.sink.addr).p(lw.get("attn_rel_bias.weight").addr).p(b.tab.addr).p(k.tick).u(hp.extent as u32).u(self.emu as u32);
+            assert_eq!(push.0.len(), 48, "reltab push layout");
+            if !pf {
+                // parallel over (head, offset): 8 heads x 32 offsets per workgroup, grid.z picks the head group
+                rec.dispatch(g, &p, &push, (k.n as u32, (hp.extent as u32 + 1).div_ceil(32), 3));
+            }
         }
         let sp = c.kvf.spec(v.kind);
         let p = g.pipe("kvq", &sp)?;
@@ -4015,7 +4071,36 @@ impl Engine {
             let want = if which == 0 { k.maxkeys.0 as usize } else { k.maxkeys.1 as usize };
             let kmax = if want == 0 { ck } else { ck.min(want) }.next_power_of_two().clamp(256, 1024);
             // ids 0..3 formats, 4 KMAX, 5 NSUB; id 6 QGRAN=3 explicit so id 7 MLP lands correctly (ROI #6).
-            let p3 = g.pipe("attn3", &[sp[0], sp[1], sp[2], sp[3], kmax as u32, 4, 3, attn3_mlp()])?;
+            // ROI #20: QB = constant_id 8 and TAB = constant_id 9 (7 is MLP). Both 0 keeps the old
+            // pipeline byte-identical; both 1 selects the fused Q-clip + inline-bias body.
+            let spec3: Vec<u32> = if afuse {
+                vec![sp[0], sp[1], sp[2], sp[3], kmax as u32, 4, 3, attn3_mlp(), 1, 1]
+            } else {
+                vec![sp[0], sp[1], sp[2], sp[3], kmax as u32, 4, 3, attn3_mlp()]
+            };
+            let p3 = g.pipe("attn3", &spec3)?;
+            let push = if afuse {
+                // raw R (q rides p.q), clip scales, relb / sink, qkvr hyper-parameters. The
+                // recorded CB freezes these like attn_qsa's push; all are constant per replay key.
+                let p = push
+                    .p(b.r.addr)
+                    .p(lw.get("attn_q_clip.weight").addr)
+                    .p(lw.get("attn_rel_clip.weight").addr)
+                    .p(lw.get("attn_rel_bias.weight").addr)
+                    .p(b.sink.addr)
+                    .f(hp.qk_clip)
+                    .f(hp.rel_clip)
+                    .f(hp.log_alpha)
+                    .f(hp.log_floor)
+                    .u(full as u32)
+                    .u(rot);
+                assert_eq!(p.0.len(), 216, "fused attn3 push layout");
+                p
+            } else {
+                assert_eq!(push.0.len(), 148, "attn3 push layout");
+                push
+            };
+            assert!(push.0.len() <= 256, "attn3 push exceeds the 256 B layout");
             rec.dispatch_indirect(g, &p3, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
         } else {
             rec.dispatch_indirect(g, &p, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
@@ -4692,7 +4777,7 @@ impl Engine {
     /// channel count and norm, so a single dispatch reproduces both `conv_mode` calls bit for bit: the K
     /// stream covers state channels [0, 1024), the V stream [1024, 2048), exactly as the pair did.
     #[allow(clippy::too_many_arguments)]
-    fn conv_kv_fused_mode(&self, k: &K, rec: &mut Rec, v: &Visit, xk: u64, yk: u64, wk: u64, dynk: u64, xv: u64, yv: u64, wv: u64, dynv: u64, norm: f32, only: u32) -> Result<()> {
+    fn conv_kv_fused_mode(&self, k: &K, rec: &mut Rec, v: &Visit, xk: u64, yk: u64, wk: u64, dynk: u64, xv: u64, yv: u64, wv: u64, dynv: u64, norm: f32, only: u32, kv: u32, rot: u32, thr: f32, eps: f32) -> Result<()> {
         if skip("conv") {
             return Ok(());
         }
@@ -4724,9 +4809,18 @@ impl Engine {
             .u(if dynk != 0 { 128 } else { 0 })
             .u(only)
             .f(norm)
-            .f(norm);
-        // grid.x = one wave64 per 64-channel tile of BOTH streams (no tile straddles K and V); grid.y mirrors conv_mode
-        rec.dispatch(g, &p, &push, (2 * CH.div_ceil(64), if only == 2 && k.spec == 2 && k.runs1 { 1 } else { k.n as u32 }, 1));
+            .f(norm)
+            // ROI #20: kv = 1 only when the WHOLE visit fuses (conv arm + attn3 QB/TAB);
+            // otherwise the trailing words are dead and the shader is the old kernel.
+            .u(kv)
+            .u(rot)
+            .f(thr)
+            .f(eps);
+        assert_eq!(push.0.len(), 144, "conv_kv_fused push layout");
+        assert!(push.0.len() <= 256, "conv_kv_fused push exceeds the 256 B layout");
+        // ROI #20: 64 lanes cover one 128-dim head (dims t and t + 64); grid.x = 2 * CH / 128 = 16
+        // K/V head tiles, grid.y mirrors conv_mode.
+        rec.dispatch(g, &p, &push, (2 * CH.div_ceil(128), if only == 2 && k.spec == 2 && k.runs1 { 1 } else { k.n as u32 }, 1));
         Ok(())
     }
 
@@ -4770,6 +4864,14 @@ impl Engine {
             }
         }
         if k.spec == 2 && k.runs1 { a |= 8; }
+        // ROI #20: a fused CB omits qkvr + reltab and uses the 9-word attn3 spec; its recording
+        // differs on every eligible visit, so toggles must split the replay key (invariant: no
+        // stale fused/unfused CB replay after an env flip).
+        if conv_kv_fuse() && conv_kv_rope() && attn3_qb() && !k.emu && !k.pf()
+            && !(k.n >= 2 && pf_fam("attn")) && !attn_pf_off()
+            && std::env::var("AUX_NO_ATTN3").is_err() && !skip("conv") {
+            a |= ARM_ATTN_FUSE;
+        }
         Ok(a)
     }
     fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool, qsa_chain: bool, qsa_union: bool, qsa_union8: bool, runs1: bool, dev: bool, has_img: bool) -> Result<vk::CommandBuffer> {

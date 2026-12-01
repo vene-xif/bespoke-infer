@@ -3,6 +3,10 @@
 // V = rmsnorm(V) per head (no gain), R = clip(R * rclip, rthr) (x tau). clip: x * clamp(thr / (|x| + 1e-6), 0, 1).
 #include "common.glsl"
 layout(local_size_x = 64) in;
+// ROI #20: KEYS/V-head arms may be compiled out (the conv_kv_fused arm performs them on the fused
+// path). Default 1 keeps every unfused / prefill / QSA / emu visit verbatim; KV = 0 kills only the
+// 24..39 branch, Q 0..23 and R 40..63 stay byte-identical. The spec word is part of the pipe key.
+layout(constant_id = 0) const uint KV = 1u;
 layout(push_constant, scalar) uniform P {
     uint64_t q, k, v, r, qclip, rclip, tick;
     uint full;          // 1 on full-attention layers (log position scale)
@@ -68,17 +72,19 @@ void main() {
             float q1 = d1 != 0.0 ? sign(x1 / d1) * floor(abs(x1 / d1) + 0.5) : 0.0;
             F32(qa).v[t] = q0 * h0; F32(qa).v[t + 64u] = q1 * h1;
         }
-    } else if (head < 32u) {
-        clip_head(p.k + uint64_t(row * 1024u + (head - 24u) * 128u) * 4u, 128u, p.qclip, false, p.thr, 1.0);
-        if ((p.rot & 2u) != 0u) { barrier(); fwht(p.k + uint64_t(row * 1024u + (head - 24u) * 128u) * 4u); }
-    } else if (head < 40u) {
-        uint64_t a = p.v + uint64_t(row * 1024u + (head - 32u) * 128u) * 4u;
-        float x0 = F32(a).v[t], x1 = F32(a).v[t + 64u];
-        float ss = wg_sum(x0 * x0 + x1 * x1);
-        float s = 1.0 / sqrt(ss / 128.0 + p.eps);
-        F32(a).v[t] = x0 * s; F32(a).v[t + 64u] = x1 * s;
-        if ((p.rot & 4u) != 0u) { barrier(); fwht(a); }
-    } else {
+    } else if (KV != 0u && head < 40u) {
+        if (head < 32u) {
+            clip_head(p.k + uint64_t(row * 1024u + (head - 24u) * 128u) * 4u, 128u, p.qclip, false, p.thr, 1.0);
+            if ((p.rot & 2u) != 0u) { barrier(); fwht(p.k + uint64_t(row * 1024u + (head - 24u) * 128u) * 4u); }
+        } else {
+            uint64_t a = p.v + uint64_t(row * 1024u + (head - 32u) * 128u) * 4u;
+            float x0 = F32(a).v[t], x1 = F32(a).v[t + 64u];
+            float ss = wg_sum(x0 * x0 + x1 * x1);
+            float s = 1.0 / sqrt(ss / 128.0 + p.eps);
+            F32(a).v[t] = x0 * s; F32(a).v[t + 64u] = x1 * s;
+            if ((p.rot & 4u) != 0u) { barrier(); fwht(a); }
+        }
+    } else if (head >= 40u) {
         uint h = head - 40u;
         clip_head(p.r + uint64_t(row * 384u + h * 16u) * 4u, 16u, p.rclip + h * 16u * 4u, true, p.rthr, tau);
     }

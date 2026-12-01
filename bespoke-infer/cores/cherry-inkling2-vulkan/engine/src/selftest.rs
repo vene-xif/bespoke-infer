@@ -1354,6 +1354,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter.is_empty() || filter == "conv_kv_fused" {
         fails += conv_kv_fused_check(&g, &mut arena)?;
     }
+    // ROI #20 Task A: retiled conv_kv_fused kv=1 vs kv=0 + qkvr K/V arms (bit-exact): filter conv_kv_rope
+    if filter.is_empty() || filter == "conv_kv_rope" {
+        fails += conv_kv_rope_check(&g, &mut arena)?;
+    }
     // Fused conv + depth-mix phase 1 vs the conv + mix_a pair, bitwise (decode P0): filter mix_a_conv
     if filter.is_empty() || filter == "mix_a_conv" {
         fails += mix_a_conv_check(&g, &mut arena)?;
@@ -1436,6 +1440,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     // ROI #18: Q4_K FMT=3 dot4 arm vs the CPU dequant twin (filters q4_dot4 / mmv7_q4_dot4).
     if filter.is_empty() || filter == "q4_dot4" || filter == "mmv7_q4_dot4" {
         fails += q4_dot4_check(&g, &mut arena)?;
+    }
+    // ROI #20 Task C: attn3 QB=1/TAB=1 vs qkvr + reltab + attn3 QB=0/TAB=0, bit-exact.
+    if filter.is_empty() || filter == "attn3_qb" {
+        fails += attn3_qb_check(&g, &mut arena)?;
     }
     ensure!(fails == 0, "{fails} kernel checks failed");
     Ok(())
@@ -2010,8 +2018,10 @@ fn conv_kv_fused_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
                     .p(st.addr).p(tick.addr).p(hi.addr)
                     .u(CH as u32).u(0).u(CH as u32)
                     .u(sstride as u32).u(CH as u32).u(32).u(hd as u32).u(2)
-                    .f(norm).f(norm);
-                rec.dispatch(g, &p, &push, (2 * CH.div_ceil(64) as u32, n as u32, 1));
+                    .f(norm).f(norm)
+                    .u(0).u(0).f(1.0).f(1e-5);   // ROI #20: kv = 0 -> old kernel, 128-ch tile
+                assert_eq!(push.0.len(), 144, "conv_kv_fused push layout");
+                rec.dispatch(g, &p, &push, (2 * CH.div_ceil(128) as u32, n as u32, 1));
             } else {
                 let p = g.pipe("conv", &[])?;
                 for (x, y, w, dyn_, coff) in [(ks.addr, yk.addr, wks.addr, kd.addr, 0usize), (vs.addr, yv.addr, wvs.addr, vd.addr, CH)] {
@@ -7138,4 +7148,240 @@ mod g0_static {
         assert_eq!(layers[3], 48);
         assert_eq!(v2s(layers[3]), 48);
     }
+}
+
+/// ROI #20 Task A gate (`selftest --filter conv_kv_rope`): the retiled `conv_kv_fused` with kv = 1
+/// (K clip + rot&2 fwht, V rmsnorm + rot&4 fwht in registers) vs the same retiled kernel with
+/// kv = 0 followed by qkvr's K/V arms. Both arms start from identical conv inputs and state; y,
+/// committed state and the L-006 history must be BIT-identical (0 diff words). Covers modes 0/2,
+/// rot 0/2/4/6, static and hd=128 dynamic taps, full and SWA norms.
+fn conv_kv_rope_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    const CH: usize = 1024;
+    const TOTC: usize = 2304;
+    let mut fails = 0usize;
+    let mut seed = 0x20261201u64;
+    let (thr, eps) = (0.75f32, 1e-5f32);
+    for &(hd, norm) in &[(0usize, 1.0f32 / 5f32.sqrt()), (128, 1.0 / 3.0)] {
+        for &mode in &[0u32, 2u32] {
+            for &rot in &[0u32, 2u32, 4u32, 6u32] {
+                let (n, nseq) = (5usize, 2usize);
+                let sstride = 3 * TOTC;
+                let kpre: Vec<f32> = (0..n * CH).map(|_| lcg(&mut seed) * 2.0).collect();
+                let vpre: Vec<f32> = (0..n * CH).map(|_| lcg(&mut seed) * 2.0).collect();
+                let wk: Vec<f32> = (0..CH * 4).map(|_| lcg(&mut seed)).collect();
+                let wv: Vec<f32> = (0..CH * 4).map(|_| lcg(&mut seed)).collect();
+                let kdyn: Vec<f32> = (0..n * 32).map(|_| lcg(&mut seed)).collect();
+                let vdyn: Vec<f32> = (0..n * 32).map(|_| lcg(&mut seed)).collect();
+                let state0: Vec<f32> = (0..nseq * sstride).map(|_| lcg(&mut seed)).collect();
+                let qraw: Vec<f32> = (0..n * 3072).map(|_| lcg(&mut seed)).collect();
+                let rraw: Vec<f32> = (0..n * 384).map(|_| lcg(&mut seed)).collect();
+                let qclip: Vec<f32> = (0..3072).map(|_| lcg(&mut seed).abs() + 0.25).collect();
+                let rclip: Vec<f32> = (0..384).map(|_| lcg(&mut seed).abs() + 0.25).collect();
+                let ks = arena.alloc(g, kpre.len() * 4)?; ks.write(0, &kpre);
+                let vs = arena.alloc(g, vpre.len() * 4)?; vs.write(0, &vpre);
+                let wks = arena.alloc(g, wk.len() * 4)?; wks.write(0, &wk);
+                let wvs = arena.alloc(g, wv.len() * 4)?; wvs.write(0, &wv);
+                let kd = arena.alloc(g, kdyn.len() * 4)?; kd.write(0, &kdyn);
+                let vd = arena.alloc(g, vdyn.len() * 4)?; vd.write(0, &vdyn);
+                let qs = arena.alloc(g, qraw.len() * 4)?; qs.write(0, &qraw);
+                let rs = arena.alloc(g, rraw.len() * 4)?; rs.write(0, &rraw);
+                let qcs = arena.alloc(g, qclip.len() * 4)?; qcs.write(0, &qclip);
+                let rcs = arena.alloc(g, rclip.len() * 4)?; rcs.write(0, &rclip);
+                let mut tickw = vec![0u32; 16 + 12 * n];
+                tickw[0] = n as u32;
+                tickw[1] = nseq as u32;
+                tickw[2] = n as u32;
+                for &(r0, seq, ns) in &[(0usize, 0u32, 3u32), (3, 1, 2)] {
+                    let o = 16 + r0 * 12;
+                    tickw[o] = seq;
+                    tickw[o + 1] = r0 as u32; // pos (full = 0 -> tau = 1)
+                    tickw[o + 2] = 0;
+                    tickw[o + 3] = r0 as u32;
+                    tickw[o + 4] = ns;
+                }
+                let tick = arena.alloc(g, tickw.len() * 4)?; tick.write(0, &tickw);
+                let mut run = |kv: u32| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+                    let yk = arena.alloc(g, n * CH * 4)?;
+                    let yv = arena.alloc(g, n * CH * 4)?;
+                    let st = arena.alloc(g, nseq * sstride * 4)?;
+                    let hi = arena.alloc(g, nseq * 11 * TOTC * 4)?;
+                    yk.write(0, &vec![0f32; n * CH]);
+                    yv.write(0, &vec![0f32; n * CH]);
+                    st.write(0, &state0);
+                    hi.write(0, &vec![0f32; nseq * 11 * TOTC]);
+                    let mut rec = Rec::new(g, false)?;
+                    rec.begin(g, false)?;
+                    let pc = g.pipe("conv_kv_fused", &[])?;
+                    let push = Push::new()
+                        .p(ks.addr).p(yk.addr).p(wks.addr).p(if hd != 0 { kd.addr } else { ks.addr })
+                        .p(vs.addr).p(yv.addr).p(wvs.addr).p(if hd != 0 { vd.addr } else { vs.addr })
+                        .p(st.addr).p(tick.addr).p(hi.addr)
+                        .u(CH as u32).u(0).u(CH as u32)
+                        .u(sstride as u32).u(CH as u32).u(32).u(hd as u32).u(mode)
+                        .f(norm).f(norm).u(kv).u(rot).f(thr).f(eps);
+                    assert_eq!(push.0.len(), 144, "conv_kv_fused push layout");
+                    rec.dispatch(g, &pc, &push, (2 * CH.div_ceil(128) as u32, n as u32, 1));
+                    if kv == 0 {
+                        // unfused reference: qkvr's K (24..31) and V (32..39) heads only; the Q/R
+                        // arms write scratch buffers. KV spec word 1 = default, id 0 in qkvr.comp.
+                        let pq = g.pipe("qkvr", &[1])?;
+                        let pushq = Push::new()
+                            .p(qs.addr).p(yk.addr).p(yv.addr).p(rs.addr).p(qcs.addr).p(rcs.addr).p(tick.addr)
+                            .u(0).f(thr).f(1.1).f(eps).f(0.0).f(1.0).u(0).u(rot);
+                        assert_eq!(pushq.0.len(), 88, "qkvr push layout");
+                        rec.dispatch(g, &pq, &pushq, (n as u32, 64, 1));
+                    }
+                    rec.end(g)?;
+                    let f = g.fence()?;
+                    gpu::submit(g, g.cq, rec.cb, f)?;
+                    gpu::wait(g, f, 0)?;
+                    unsafe { g.device.destroy_fence(f, None) };
+                    Ok((yk.read(0, n * CH), yv.read(0, n * CH), st.read(0, nseq * sstride), hi.read(0, nseq * 11 * TOTC)))
+                };
+                let (yka, yva, sta, hia) = run(0)?;
+                let (ykb, yvb, stb, hib) = run(1)?;
+                let mut bad = 0usize;
+                for (name, a, b) in [("k", &yka, &ykb), ("v", &yva, &yvb), ("state", &sta, &stb), ("hist", &hia, &hib)] {
+                    let d = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                    bad += d;
+                    eprintln!("conv_kv_rope hd {hd} mode {mode} rot {rot} {name}: {d} bit diffs");
+                }
+                fails += (bad > 0) as usize;
+                eprintln!("conv_kv_rope hd {hd} mode {mode} rot {rot}: {bad} mismatches {}", if bad == 0 { "ok" } else { "FAIL" });
+            }
+        }
+    }
+    Ok(fails)
+}
+
+/// ROI #20 Task C gate (`selftest --filter attn3_qb`): `attn3` with QB = TAB = 1 against the
+/// reference chain qkvr (full Q clip / tau + R clip) -> reltab -> attn3 with QB = TAB = 0.
+/// Covers full (tau > 1) and SWA (tau = 1), Q rotation on/off, clamped dist == extent keys,
+/// n = 1 / 4, multiple key chunks and pool / tail / batch / KVarN sources. Every word of every
+/// `part` partial must be bit-identical.
+fn attn3_qb_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    use crate::engine::NMAX;
+    const EXT: u32 = 16;
+    let mut fails = 0usize;
+    let mut seed = 0xA11B20u64;
+    // (pool K/V fmt, batch fmt, full?, rot bit 0 (Q), rows, chunk, window, context, base)
+    let cases: &[(u32, u32, u32, u32, u32, usize, u32, u32, usize, usize)] = &[
+        (2, 2, 2, 1, 0, 1, 256, 0, 500, 350),   // full, tau > 1, two chunks
+        (2, 2, 2, 1, 1, 1, 256, 0, 500, 350),   // full + qkvr Q fwht (rot & 1)
+        (7, 7, 7, 0, 0, 1, 64, 128, 500, 350),  // f16 SWA: tau = 1, short chunks, window
+        (7, 7, 7, 0, 1, 4, 64, 128, 500, 350),  // SWA n = 4, multi-chunk splits
+        (14, 14, 7, 1, 0, 1, 256, 0, 512, 350), // KVarN pool + f16 tail / batch
+        (14, 14, 7, 1, 1, 4, 256, 0, 512, 350), // KVarN n = 4
+    ];
+    for &(kf, vf, bfmt, full, rot, n, ck, window, nk, base) in cases {
+        let f = mk_fix_at(kf, vf, bfmt, bfmt, 1, seed, nk, base, 512);
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let pool = arena.alloc(g, f.pool.len())?; pool.write(0, &f.pool);
+        let tail = arena.alloc(g, f.tail.len() * 2)?; tail.write(0, &f.tail);
+        let bkv = arena.alloc(g, f.bkv.len())?; bkv.write(0, &f.bkv);
+        let qraw: Vec<f32> = (0..n * 3072).map(|_| lcg(&mut seed) * 3.0).collect();
+        let rraw: Vec<f32> = (0..n * 384).map(|_| lcg(&mut seed) * 2.0).collect();
+        let kraw: Vec<f32> = (0..n * 1024).map(|_| lcg(&mut seed) * 4.0).collect();
+        let vraw: Vec<f32> = (0..n * 1024).map(|_| lcg(&mut seed) * 4.0).collect();
+        let qclip: Vec<f32> = (0..3072).map(|_| lcg(&mut seed).abs() + 0.5).collect();
+        let rclip: Vec<f32> = (0..384).map(|_| lcg(&mut seed).abs() + 0.5).collect();
+        let sink: Vec<f32> = (0..n * 24).map(|_| lcg(&mut seed)).collect();
+        let relb: Vec<f32> = (0..(EXT + 1) as usize * 64).map(|_| lcg(&mut seed)).collect();
+        let qs = arena.alloc(g, qraw.len() * 4)?; qs.write(0, &qraw);
+        let rs = arena.alloc(g, rraw.len() * 4)?; rs.write(0, &rraw);
+        let qcs = arena.alloc(g, qclip.len() * 4)?; qcs.write(0, &qclip);
+        let rcs = arena.alloc(g, rclip.len() * 4)?; rcs.write(0, &rclip);
+        let snk = arena.alloc(g, sink.len() * 4)?; snk.write(0, &sink);
+        let rel = arena.alloc(g, relb.len() * 4)?; rel.write(0, &relb);
+        let (thr, rthr, alpha, floor_, scale) = (0.85f32, 1.15f32, 0.137f32, 4.0f32, 0.1f32);
+        let mut sealw = vec![0u32; 8];
+        sealw[f.slot] = f.sealed as u32;
+        let seal = arena.alloc(g, sealw.len() * 4)?; seal.write(0, &sealw);
+        let pt = arena.alloc(g, 8)?; pt.write(0, &[0u32, 1]);
+        let pos_last = base + n - 1;
+        let lo = if window != 0 && pos_last + 1 > window as usize { pos_last + 1 - window as usize } else { 0 };
+        let nch = (pos_last + 1 - lo).div_ceil(ck as usize).max(1) as u32;
+        let mut tickw = vec![0u32; 16 + 12 * n];
+        tickw[0] = n as u32;
+        tickw[1] = 1;
+        tickw[2] = n as u32;
+        let which = if full != 0 { 0usize } else { 1usize };
+        tickw[4 + 2 * which] = ck;
+        tickw[5 + 2 * which] = nch;
+        for j in 0..n {
+            let o = 16 + 12 * j;
+            tickw[o] = 0;
+            tickw[o + 1] = (base + j) as u32;
+            tickw[o + 2] = base as u32;
+            tickw[o + 3] = base as u32;
+            tickw[o + 4] = n as u32;
+            tickw[o + 5] = pt.addr as u32;
+            tickw[o + 6] = (pt.addr >> 32) as u32;
+            tickw[o + 7] = 0;
+        }
+        let tick = arena.alloc(g, tickw.len() * 4)?; tick.write(0, &tickw);
+        let base_push = |q: u64, tab: u64, part: u64| -> Push {
+            Push::new()
+                .p(q).p(tab).p(bkv.addr).p(pool.addr).p(part).p(tick.addr).p(tail.addr)
+                .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal.addr)
+                .u(NMAX as u32).u(which as u32).u(f.slot as u32).u(40).u(1056)
+                .u(window).u(EXT).u(which as u32).u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
+                .f(scale).p(0u64).p(0u64).u(0)
+        };
+        // The reference chain writes the bias table into `tab` and clips q/k/v/r in place.
+        let tab = arena.alloc(g, n * 24 * (EXT + 1) as usize * 4)?;
+        tab.write(0, &vec![0f32; n * 24 * (EXT + 1) as usize]);
+        let qref = arena.alloc(g, qraw.len() * 4)?; qref.write(0, &qraw);
+        let rref = arena.alloc(g, rraw.len() * 4)?; rref.write(0, &rraw);
+        let kref = arena.alloc(g, kraw.len() * 4)?; kref.write(0, &kraw);
+        let vref = arena.alloc(g, vraw.len() * 4)?; vref.write(0, &vraw);
+        let part_ref = arena.alloc(g, n * 8 * 392 * 4)?;
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let pq = g.pipe("qkvr", &[1])?;
+        let pushq = Push::new()
+            .p(qref.addr).p(kref.addr).p(vref.addr).p(rref.addr).p(qcs.addr).p(rcs.addr).p(tick.addr)
+            .u(full).f(thr).f(rthr).f(1e-5).f(alpha).f(floor_).u(0).u(rot);
+        assert_eq!(pushq.0.len(), 88, "qkvr push layout");
+        rec.dispatch(g, &pq, &pushq, (n as u32, 64, 1));
+        let pt = g.pipe("reltab", &[])?;
+        let pusht = Push::new().p(rref.addr).p(snk.addr).p(rel.addr).p(tab.addr).p(tick.addr).u(EXT).u(0);
+        assert_eq!(pusht.0.len(), 48, "reltab push layout");
+        rec.dispatch(g, &pt, &pusht, (n as u32, 1, 3));
+        let p3 = g.pipe("attn3", &[kf, vf, bfmt, bfmt, 1024, 4, 3, crate::engine::attn3_mlp()])?;
+        let push3 = base_push(qref.addr, tab.addr, part_ref.addr);
+        assert_eq!(push3.0.len(), 148, "attn3 push layout");
+        rec.dispatch(g, &p3, &push3, (nch, 8, n as u32));
+        rec.end(g)?;
+        let fl = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, fl)?;
+        gpu::wait(g, fl, 0)?;
+        unsafe { g.device.destroy_fence(fl, None) };
+        let want = part_ref.read::<f32>(0, n * 8 * 392);
+
+        // Fused arm: raw q/r (still in qs / rs), already clipped+rotated k/v from the reference
+        // qkvr arm, and the inline R-bias table; no reltab dispatch at all.
+        let part_fused = arena.alloc(g, n * 8 * 392 * 4)?;
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let pf = g.pipe("attn3", &[kf, vf, bfmt, bfmt, 1024, 4, 3, crate::engine::attn3_mlp(), 1, 1])?;
+        let pushf = base_push(qs.addr, tab.addr, part_fused.addr)
+            .p(rs.addr)
+            .p(qcs.addr).p(rcs.addr).p(rel.addr).p(snk.addr)
+            .f(thr).f(rthr).f(alpha).f(floor_)
+            .u(full).u(rot);
+        assert_eq!(pushf.0.len(), 216, "fused attn3 push layout");
+        assert!(pushf.0.len() <= 256, "fused attn3 push exceeds 256 B");
+        rec.dispatch(g, &pf, &pushf, (nch, 8, n as u32));
+        rec.end(g)?;
+        let fl = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, fl)?;
+        gpu::wait(g, fl, 0)?;
+        unsafe { g.device.destroy_fence(fl, None) };
+        let got = part_fused.read::<f32>(0, n * 8 * 392);
+        let bad = want.iter().zip(&got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        fails += (bad > 0) as usize;
+        eprintln!("attn3_qb full {full} rot {rot} n {n} ck {ck} win {window} fmt {kf}/{vf}: {bad} bit diffs {}", if bad == 0 { "ok" } else { "FAIL" });
+    }
+    Ok(fails)
 }
