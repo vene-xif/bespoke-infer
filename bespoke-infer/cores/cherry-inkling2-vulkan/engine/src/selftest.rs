@@ -1243,6 +1243,14 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter.is_empty() || filter == "l027" {
         fails += l027_card_cases(model, &g, &mut arena)?;
     }
+    // ROI #16: n=1 fused router GEMV + max8, bitwise vs mmv + router, with true CB replay.
+    if filter.is_empty() || filter == "router_gemv1" {
+        fails += router_gemv1_check(model, &g, &mut arena)?;
+    }
+    // ROI #17a/#17b: unrolled merges vs the pre-change shaders + Q8_1 epilogue byte compare.
+    if filter.is_empty() || filter == "attn_merge" {
+        fails += attn_merge_check(&g, &mut arena)?;
+    }
     // P1 wave-rich controls: ctrl_down_ks8 + ctrl_post_w4 vs the mmv + ctrl_post triple (filter: ctrl_ks8)
     if filter.is_empty() || filter == "ctrl_ks8" {
         fails += ctrl_ks8_check(model, &g, &mut arena)?;
@@ -5950,6 +5958,274 @@ fn attn_verify_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Sl
 // ---- L-027 Card A/B unit parity ---------------------------------------------------------------------------
 // The Card A handoff shaders and the Card B fused/packed shaders are mirrors of host loops; these
 // cases compare DEVICE BITS against an independent CPU implementation (not against another shader).
+/// Submit one already-ended command buffer and wait for it (used by the replay fixtures below,
+/// which deliberately submit the SAME recorded CB more than once with different scratch poison).
+fn submit_recorded(g: &Gpu, cb: ash::vk::CommandBuffer) -> Result<()> {
+    let f = g.fence()?;
+    gpu::submit(g, g.cq, cb, f)?;
+    gpu::wait(g, f, 0)?;
+    unsafe { g.device.destroy_fence(f, None) };
+    Ok(())
+}
+
+fn free_cb(g: &Gpu, cb: ash::vk::CommandBuffer) {
+    unsafe { g.device.free_command_buffers(g.pool, &[cb]) };
+}
+
+/// ROI #16: n=1 fused router GEMV + max8 vs mmv(F32) + router.comp, bitwise, with a real repeated
+/// submission of the recorded fused CB and two different rdone/scratch poisons.
+fn router_gemv1_check(model: &Model, g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    let mut fails = 0usize;
+    let bits = |a: &[f32], b: &[f32]| -> usize {
+        a.len().min(b.len()) - a.iter().zip(b).filter(|(x, y)| x.to_bits() == y.to_bits()).count() + a.len().abs_diff(b.len())
+    };
+    let info = model.gguf.info("blk.0.ffn_gate_inp.weight")?.clone();
+    let (m, k, rb) = (info.dims[1], info.dims[0], info.row_bytes());
+    ensure!(m == 128 && k == crate::engine::D && rb == k * 4, "router_gemv1 fixture contract");
+    let w = arena.alloc(g, rb * m + 64)?;
+    w.write(0, model.gguf.bytes("blk.0.ffn_gate_inp.weight")?);
+    let tabs = arena.alloc(g, 256)?;
+    tabs.write(0, &[0u32; 64]);
+    let rdone = arena.alloc(g, 256)?;
+    let x = arena.alloc(g, k * 4)?;
+    let tick = arena.alloc(g, 256)?;
+    let mut tw = vec![0u32; 64];
+    tw[0] = 1; tw[2] = 1; // n = 1, nout = 1
+    tick.write(0, &tw);
+    let bias = arena.alloc(g, 512)?;
+    let rlog: [crate::gpu::Slice; 2] = std::array::from_fn(|_| arena.alloc(g, m * 4).unwrap());
+    let rw: [crate::gpu::Slice; 2] = std::array::from_fn(|_| arena.alloc(g, 8 * 4).unwrap());
+    let ids: [crate::gpu::Slice; 2] = std::array::from_fn(|_| arena.alloc(g, 8 * 4).unwrap());
+    let mut seed = 0xC0FFEEu64;
+    let mut replay_ok = true;
+    for case in 0..16usize {
+        let xv: Vec<f32> = if case == 0 { vec![0.0; k] } else { (0..k).map(|_| lcg(&mut seed)).collect() };
+        x.write(0, &xv);
+        let mut bv: Vec<f32> = if case == 0 { vec![0.0; 128] } else { (0..128).map(|_| lcg(&mut seed) * 0.05).collect() };
+        if case == 1 { bv[3] = f32::NAN; }                       // NaN bias element
+        if case == 2 { for b in bv.iter_mut().take(16) { *b = 0.25; } } // forced equal scores
+        bias.write(0, &bv);
+        // lane A: production default - tuned mmv F32 (FMT=0, NB=1) + router.comp max8.
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = Push::new().p(w.addr).p(x.addr).p(rlog[0].addr).p(tick.addr).p(0u64).p(0u64)
+            .u(rb as u32).u(k as u32).u(m as u32).u(1).u(k as u32).u(m as u32)
+            .u(1).u(0).u(0).u(0).f(1.0).u(1).p(tabs.addr);
+        let pp = g.pipe("mmv", &[0, 1, 0, 0])?;
+        rec.dispatch(g, &pp, &p, (m as u32, 1, 1));
+        let p = Push::new().p(rlog[0].addr).p(bias.addr).p(ids[0].addr).p(rw[0].addr).p(tick.addr)
+            .u(128).u(8).f(1.0).f(1e-20);
+        let pp = g.pipe("router", &[])?;
+        rec.dispatch(g, &pp, &p, (1, 1, 1));
+        rec.end(g)?;
+        submit_recorded(g, rec.cb)?;
+        free_cb(g, rec.cb);
+        // lane B: fused single dispatch; rdone is poisoned but the CB's fill must clear it.
+        rdone.write(0, &[0xDEAD_BEEFu32]);
+        let mut frec = Rec::new(g, false)?;
+        frec.begin(g, false)?;
+        frec.fill(g, &rdone, 4, 0);
+        let p = Push::new()
+            .p(w.addr).p(x.addr).p(rlog[1].addr).p(bias.addr).p(ids[1].addr).p(rw[1].addr)
+            .p(rdone.addr).p(tick.addr).p(tabs.addr)
+            .u(rb as u32).u(128).u(k as u32).u(8).f(1.0).f(1e-20).f(1.0).u(m as u32);
+        ensure!(p.0.len() == 104, "router_gemv1 push layout");
+        let pp = g.pipe("router_gemv1", &[])?;
+        frec.dispatch(g, &pp, &p, (m as u32, 1, 1));
+        frec.end(g)?;
+        submit_recorded(g, frec.cb)?;
+        let (first_log, first_rw, first_ids) = (rlog[1].read::<f32>(0, m), rw[1].read::<f32>(0, 8), ids[1].read::<u32>(0, 8));
+        // TRUE replay: resubmit the same recorded CB after poisoning rdone and all three outputs.
+        rdone.write(0, &[0x1234_5678u32]);
+        rlog[1].write(0, &vec![f32::NAN; m]);
+        rw[1].write(0, &vec![f32::NAN; 8]);
+        ids[1].write(0, &[0xDEAD_BEEFu32; 8]);
+        submit_recorded(g, frec.cb)?;
+        free_cb(g, frec.cb);
+        let (replay_log, replay_rw, replay_ids) = (rlog[1].read::<f32>(0, m), rw[1].read::<f32>(0, 8), ids[1].read::<u32>(0, 8));
+        let id_bits = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+        let bad = bits(&rlog[0].read::<f32>(0, m), &first_log)
+            + bits(&rw[0].read::<f32>(0, 8), &first_rw)
+            + id_bits(&ids[0].read::<u32>(0, 8), &first_ids)
+            + bits(&first_log, &replay_log) + bits(&first_rw, &replay_rw) + id_bits(&first_ids, &replay_ids);
+        let rdone_zero = rdone.read::<u32>(0, 1)[0] == 0;
+        if !rdone_zero || bad != 0 { replay_ok = false; }
+        if bad != 0 || !rdone_zero {
+            eprintln!("router_gemv1 case {case}: {bad} mismatched words, rdone {}", if rdone_zero { "0" } else { "NONZERO" });
+        }
+    }
+    fails += !replay_ok as usize;
+    eprintln!("router_gemv1: 16 n=1 seeds (ties + NaN bias), fused/replay bit-compare {}", if replay_ok { "ok" } else { "FAIL" });
+    Ok(fails)
+}
+
+/// ROI #17a/#17b: unrolled attn_merge / attn_qsa_merge vs the pre-change reference shaders, plus
+/// byte-exact Q8_1 emission vs x_quant.comp on the final f32 attention output.
+fn attn_merge_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    let mut fails = 0usize;
+    let bits = |a: &[f32], b: &[f32]| -> usize {
+        a.len().min(b.len()) - a.iter().zip(b).filter(|(x, y)| x.to_bits() == y.to_bits()).count() + a.len().abs_diff(b.len())
+    };
+    let byte_diff = |a: &[u8], b: &[u8]| -> usize { a.iter().zip(b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len()) };
+    const NMAX_FIX: usize = 4;
+    const NCH_FIX: usize = 1200; // includes the chunks > 1024 scalar fallback
+    const OB: usize = 3072 / 32;
+    let part = arena.alloc(g, NMAX_FIX * 8 * NCH_FIX * 392 * 4)?;
+    let mut seed = 0x5EED1234u64;
+    let mut pd = vec![0f32; NMAX_FIX * 8 * NCH_FIX * 392];
+    for v in &mut pd { *v = lcg(&mut seed); }
+    // tie path (two equal maxes) and a NaN max; both shaders read the same bytes.
+    let slot = |r: usize, gr: usize, c: usize, dim: usize| ((r * 8 + gr) * NCH_FIX + c) * 392 + dim;
+    pd[slot(0, 0, 1, 0)] = 1.25;
+    pd[slot(0, 0, 3, 0)] = 1.25;
+    pd[slot(1, 2, 5, 1)] = f32::NAN;
+    part.write(0, &pd);
+    let mut gate_vals = vec![0f32; NMAX_FIX * 3072];
+    for v in &mut gate_vals { *v = lcg(&mut seed) * 2.0; }
+    gate_vals[7] = 0.0;
+    gate_vals[9] = -1.5;
+    let gate = arena.alloc(g, gate_vals.len() * 4)?;
+    gate.write(0, &gate_vals);
+    let tick = arena.alloc(g, 256)?;
+    let uhead = arena.alloc(g, 64)?;
+    let dst_ref = arena.alloc(g, NMAX_FIX * 3072 * 4)?;
+    let dst_cand = arena.alloc(g, NMAX_FIX * 3072 * 4)?;
+    let xq_bytes = 69_120usize + NMAX_FIX * OB * 40; // matches engine's Q4_PF_MAX + n*o_blocks*40
+    let xq_ref = arena.alloc(g, xq_bytes)?;
+    let xq_cand = arena.alloc(g, xq_bytes)?;
+    let pref = g.pipe("attn_merge_ref", &[])?;
+    let pcand = g.pipe("attn_merge", &[])?;
+    let qref = g.pipe("attn_qsa_merge_ref", &[])?;
+    let qcand = g.pipe("attn_qsa_merge", &[])?;
+    let (pref32, pcand32, qref32, qcand32) = if g.supports_w32() {
+        (Some(g.pipe_w32("attn_merge_ref", &[])?), Some(g.pipe_w32("attn_merge", &[])?),
+         Some(g.pipe_w32("attn_qsa_merge_ref", &[])?), Some(g.pipe_w32("attn_qsa_merge", &[])?))
+    } else { (None, None, None, None) };
+    let mut cases = 0usize;
+    let mut q8_cases = 0usize;
+    for n in [1usize, NMAX_FIX] {
+        for (ci, &chunks) in [0usize, 1, 3, 4, 5, 7, 16, 128, 129, 512, 1024, 1200].iter().enumerate() {
+            for &rot in &[0u32, 4u32] {
+                let w32 = (ci + rot as usize) % 2 == 1 && pref32.is_some();
+                // bg adds one partial slot; nk = chunks - bg must stay >= 1 for ck = 1.
+                let bg = if chunks >= 2 { (chunks % 2) as u32 } else { 0u32 };
+                let nch = chunks.max(1) + bg as usize;
+                let ck = if chunks == 0 { 0u32 } else { 1u32 };
+                let pos = if chunks > 0 { chunks - 1 - bg as usize } else { 0 };
+                let mut tw = vec![0u32; 64];
+                tw[0] = n as u32; tw[2] = n as u32;
+                tw[4] = ck; tw[5] = nch as u32;
+                for r in 0..n { tw[16 + r * 12 + 1] = pos as u32; }
+                tick.write(0, &tw);
+                gate.write(0, &gate_vals[..n * 3072]);
+                let mut rrec = Rec::new(g, false)?;
+                rrec.begin(g, false)?;
+                let push = Push::new().p(part.addr).p(dst_ref.addr).p(tick.addr).p(gate.addr)
+                    .u(0).u(0).u(rot).u(bg);
+                ensure!(push.0.len() == 48, "attn_merge_ref push layout");
+                let rp = if w32 { pref32.as_deref().unwrap() } else { pref.as_ref() };
+                rrec.dispatch(g, rp, &push, (n as u32, 24, 1));
+                rrec.end(g)?;
+                submit_recorded(g, rrec.cb)?;
+                free_cb(g, rrec.cb);
+                let mut crec = Rec::new(g, false)?;
+                crec.begin(g, false)?;
+                let push = Push::new().p(part.addr).p(dst_cand.addr).p(tick.addr).p(gate.addr)
+                    .u(0).u(0).u(rot).u(bg).p(0u64).u(OB as u32);
+                ensure!(push.0.len() == 60, "attn_merge push layout");
+                let cp = if w32 { pcand32.as_deref().unwrap() } else { pcand.as_ref() };
+                crec.dispatch(g, cp, &push, (n as u32, 24, 1));
+                crec.end(g)?;
+                submit_recorded(g, crec.cb)?;
+                free_cb(g, crec.cb);
+                let bad = bits(&dst_ref.read::<f32>(0, n * 3072), &dst_cand.read::<f32>(0, n * 3072));
+                if bad != 0 { eprintln!("attn_merge n={n} chunks={chunks} rot={rot} bg={bg} w32={w32}: {bad} bit diffs"); }
+                cases += 1;
+                fails += (bad != 0) as usize;
+                // Q8_1 epilogue: compare the fused region against x_quant.comp on the reference f32 output.
+                if chunks <= 16 || chunks == 1200 {
+                    let mut xrec = Rec::new(g, false)?;
+                    xrec.begin(g, false)?;
+                    let push = Push::new().p(dst_ref.addr).p(xq_ref.addr).p(tick.addr)
+                        .u(3072).u(3072).u(n as u32).u(1);
+                    ensure!(push.0.len() == 40, "x_quant push layout");
+                    let xp = g.pipe("x_quant", &[])?;
+                    xrec.dispatch(g, &xp, &push, (2, n as u32, 1));
+                    xrec.end(g)?;
+                    submit_recorded(g, xrec.cb)?;
+                    free_cb(g, xrec.cb);
+                    xq_cand.write(0, &vec![0xA5u8; xq_bytes]);
+                    let mut fqrec = Rec::new(g, false)?;
+                    fqrec.begin(g, false)?;
+                    let push = Push::new().p(part.addr).p(dst_cand.addr).p(tick.addr).p(gate.addr)
+                        .u(0).u(0).u(rot).u(bg).p(xq_cand.addr).u(OB as u32);
+                    ensure!(push.0.len() == 60, "attn_merge push layout");
+                    fqrec.dispatch(g, cp, &push, (n as u32, 24, 1));
+                    fqrec.end(g)?;
+                    submit_recorded(g, fqrec.cb)?;
+                    let first_q = xq_cand.read::<u8>(0, n * OB * 40);
+                    let first_d = dst_cand.read::<f32>(0, n * 3072);
+                    // replay the same recorded CB after poisoning the whole region again
+                    xq_cand.write(0, &vec![0x5Au8; xq_bytes]);
+                    submit_recorded(g, fqrec.cb)?;
+                    free_cb(g, fqrec.cb);
+                    let replay_q = xq_cand.read::<u8>(0, n * OB * 40);
+                    let replay_d = dst_cand.read::<f32>(0, n * 3072);
+                    let want_q = xq_ref.read::<u8>(0, n * OB * 40);
+                    let qbad = byte_diff(&want_q, &first_q) + byte_diff(&first_q, &replay_q);
+                    let dbad = bits(&dst_ref.read::<f32>(0, n * 3072), &first_d) + bits(&first_d, &replay_d);
+                    if qbad != 0 || dbad != 0 {
+                        eprintln!("attn_merge xq_o n={n} chunks={chunks} rot={rot}: {qbad} byte diffs, {dbad} f32 diffs");
+                    }
+                    q8_cases += 1;
+                    fails += (qbad != 0 || dbad != 0) as usize;
+                }
+            }
+        }
+    }
+    // attn_qsa_merge: same unroll order, both union and non-union chunk counts, 56-byte push.
+    for n in [1usize, NMAX_FIX] {
+        for (ci, &chunks) in [0usize, 1, 3, 4, 5, 7, 16, 128, 129, 512, 1024].iter().enumerate() {
+            for &rot in &[0u32, 4u32] {
+                let w32 = (ci + rot as usize) % 2 == 0 && qref32.is_some();
+                let union = ci % 3 == 0;
+                let wch = if union && chunks >= 3 { 3u32 } else { 0u32 };
+                uhead.write(0, &[0u32, (chunks as u32).saturating_sub(wch)]);
+                let mut tw = vec![0u32; 64];
+                tw[0] = n as u32; tw[2] = n as u32;
+                tick.write(0, &tw);
+                gate.write(0, &gate_vals[..n * 3072]);
+                let mut rrec = Rec::new(g, false)?;
+                rrec.begin(g, false)?;
+                let push = Push::new().p(part.addr).p(dst_ref.addr).p(tick.addr).p(gate.addr)
+                    .p(if union { uhead.addr } else { 0u64 }).u(chunks as u32).u(0).u(rot).u(wch);
+                ensure!(push.0.len() == 56, "attn_qsa_merge push layout");
+                let rp = if w32 { qref32.as_deref().unwrap() } else { qref.as_ref() };
+                rrec.dispatch(g, rp, &push, (n as u32, 24, 1));
+                rrec.end(g)?;
+                submit_recorded(g, rrec.cb)?;
+                free_cb(g, rrec.cb);
+                let mut crec = Rec::new(g, false)?;
+                crec.begin(g, false)?;
+                let push = Push::new().p(part.addr).p(dst_cand.addr).p(tick.addr).p(gate.addr)
+                    .p(if union { uhead.addr } else { 0u64 }).u(chunks as u32).u(0).u(rot).u(wch);
+                ensure!(push.0.len() == 56, "attn_qsa_merge push layout");
+                let cp = if w32 { qcand32.as_deref().unwrap() } else { qcand.as_ref() };
+                crec.dispatch(g, cp, &push, (n as u32, 24, 1));
+                crec.end(g)?;
+                submit_recorded(g, crec.cb)?;
+                free_cb(g, crec.cb);
+                let bad = bits(&dst_ref.read::<f32>(0, n * 3072), &dst_cand.read::<f32>(0, n * 3072));
+                if bad != 0 { eprintln!("attn_qsa_merge n={n} chunks={chunks} rot={rot} union={union} w32={w32}: {bad} bit diffs"); }
+                cases += 1;
+                fails += (bad != 0) as usize;
+            }
+        }
+    }
+    eprintln!("attn_merge/qsa_merge: {cases} bit-exact cases, {q8_cases} Q8_1 byte-compare cases: {}", if fails == 0 { "ok" } else { "FAIL" });
+    Ok(fails)
+}
+
 fn l027_card_cases(model: &Model, g: &Gpu, arena: &mut Arena) -> Result<usize> {
     use bespoke_sdk_weights::gguf::GgmlType;
     let mut fails = 0usize;

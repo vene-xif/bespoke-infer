@@ -120,3 +120,6 @@ records/2026-12-01_topk-stage2-sorted_attempt01.md | gfx1030 | refine | ROI #10-
 records/2026-12-01_attn-qsa-load-overhaul_attempt01.md | gfx1030 | refine | ROI #11: BK/BW block hoist, deduped cache probe, optional unroll16 and f16 V lookahead behind QLOAD bitmask
 records/2026-12-01_roi14-union8-v-unroll_attempt01.md | gfx1030 | refine | ROI #14: 8-row D-UNION (8-bit masks, 32k-block bitmap) + V descriptor lookahead; barrier hoist rejected by red-team; CHERRY_QSA_UNION8 opt-in, static gates only
 records/2026-12-01_roi15-qsak-tight-grid-fold_attempt01.md | gfx1030 | refine | ROI #15: replay-safe ceil(nb/4) qsa_k grids + QKB=4 KBf/KT fold; SLICES stays const 8; both toggles opt-in, static gates only
+records/2026-12-01_router-gemv1_attempt02.md | gfx1030 | refine | ROI #16: n=1 bit-exact fused F32 router GEMV + max8, replay-safe arm bit 4; compile/build/tests green, GPU A/B pending
+records/2026-12-01_attn-merge-unroll_attempt01.md | gfx1030 | refine | ROI #17a: 4x ordered load unroll in both merge shaders with pre-change ref fixtures; compile/build/tests green, GPU parity pending
+records/2026-12-01_attn-merge-q4o_attempt01.md | gfx1030 | refine | ROI #17b: 128-channel WG Q8_1 epilogue with 8-lane parts/race-free stores behind CHERRY_MERGE_XQ_O; compile/build/tests green, GPU byte-compare pending

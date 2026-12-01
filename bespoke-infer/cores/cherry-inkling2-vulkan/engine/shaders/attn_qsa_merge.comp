@@ -7,6 +7,8 @@
 // = qsa_kmax() 256 or 512; the engine computes the same WCH term for qsa_union_cap and the window
 // dispatch grid - a stale literal here silently drops the newest window chunks). No QW constant is
 // needed - only the chunk count arrives.
+// ROI #17a: 4x unrolled strided walks with strictly ascending max/exp/add order (bit-exact vs pre-change).
+#extension GL_EXT_control_flow_attributes : enable
 #include "common.glsl"
 float ldg(uint64_t base, uint64_t i) { return GF32(base + i * 4u).v[0]; }
 layout(local_size_x = 128) in;
@@ -26,7 +28,20 @@ void main() {
     }
     float M = 0.0, L, A = 0.0;   // M starts at the sink logit 0
     float mloc = 0.0;   // the sink logit
-    for (uint c = d; c < nc; c += 128u) {
+    // four loads in flight, then the scalar tail from the last multiple of 4. c advances by 4*128.
+    uint c = d;
+    for (; c + 384u < nc; c += 512u) {
+        float mc0 = ldg(p.part, uint64_t((b + c) * 392u + j));
+        float mc1 = ldg(p.part, uint64_t((b + c + 128u) * 392u + j));
+        float mc2 = ldg(p.part, uint64_t((b + c + 256u) * 392u + j));
+        float mc3 = ldg(p.part, uint64_t((b + c + 384u) * 392u + j));
+        cm[c] = mc0; cm[c + 128u] = mc1; cm[c + 256u] = mc2; cm[c + 384u] = mc3;
+        mloc = max(mloc, mc0);
+        mloc = max(mloc, mc1);
+        mloc = max(mloc, mc2);
+        mloc = max(mloc, mc3);
+    }
+    for (; c < nc; c += 128u) {
         float mc = ldg(p.part, uint64_t((b + c) * 392u + j));
         cm[c] = mc;
         mloc = max(mloc, mc);
@@ -34,7 +49,22 @@ void main() {
     M = wg_max(mloc);
     barrier();
     float lloc = 0.0;
-    for (uint c = d; c < nc; c += 128u) {
+    c = d;
+    for (; c + 384u < nc; c += 512u) {
+        float e0 = exp(cm[c] - M);
+        ce[c] = e0;
+        lloc += ldg(p.part, uint64_t((b + c) * 392u + 3u + j)) * e0;
+        float e1 = exp(cm[c + 128u] - M);
+        ce[c + 128u] = e1;
+        lloc += ldg(p.part, uint64_t((b + c + 128u) * 392u + 3u + j)) * e1;
+        float e2 = exp(cm[c + 256u] - M);
+        ce[c + 256u] = e2;
+        lloc += ldg(p.part, uint64_t((b + c + 256u) * 392u + 3u + j)) * e2;
+        float e3 = exp(cm[c + 384u] - M);
+        ce[c + 384u] = e3;
+        lloc += ldg(p.part, uint64_t((b + c + 384u) * 392u + 3u + j)) * e3;
+    }
+    for (; c < nc; c += 128u) {
         float e = exp(cm[c] - M);
         ce[c] = e;
         lloc += ldg(p.part, uint64_t((b + c) * 392u + 3u + j)) * e;
@@ -42,7 +72,18 @@ void main() {
     L = exp(-M) + wg_sum(lloc);
     barrier();
     uint64_t base_d = b * 392u + 8u + uint64_t(j) * 128u + d;
-    for (uint c = 0u; c < nc; ++c) A += ldg(p.part, base_d + uint64_t(c) * 392u) * ce[c];
+    uint c4 = 0u;
+    for (; c4 + 3u < nc; c4 += 4u) {
+        float q0 = ldg(p.part, base_d + uint64_t(c4) * 392u);
+        float q1 = ldg(p.part, base_d + uint64_t(c4 + 1u) * 392u);
+        float q2 = ldg(p.part, base_d + uint64_t(c4 + 2u) * 392u);
+        float q3 = ldg(p.part, base_d + uint64_t(c4 + 3u) * 392u);
+        A += q0 * ce[c4];
+        A += q1 * ce[c4 + 1u];
+        A += q2 * ce[c4 + 2u];
+        A += q3 * ce[c4 + 3u];
+    }
+    for (; c4 < nc; ++c4) A += ldg(p.part, base_d + uint64_t(c4) * 392u) * ce[c4];
     float o = A / L;
     if ((p.rot & 4u) != 0u) {
         // undo the Hadamard rotation of V (the normalized transform is its own inverse)

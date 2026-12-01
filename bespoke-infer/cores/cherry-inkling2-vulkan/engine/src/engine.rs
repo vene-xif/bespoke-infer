@@ -486,6 +486,23 @@ fn router_fused_on() -> bool {
     std::env::var("CHERRY_ROUTER_FUSED").or_else(|_| std::env::var("CHERRY_ROUTER_FUSE")).is_ok_and(|v| v == "1")
 }
 
+/// ROI #16: n=1-only bit-exact fused router GEMV + max8 (`router_gemv1`). Strict opt-in behind
+/// `CHERRY_ROUTER_GEMV1=1` until the paired GPU A/B lands; the mmv + router pair stays default.
+fn router_gemv1_on() -> bool {
+    std::env::var("CHERRY_ROUTER_GEMV1").is_ok_and(|v| v == "1")
+}
+/// ROI #16: replay-key arm bit; the new n=1 arm wins over `CHERRY_ROUTER_FUSED`'s bit 0.
+const ARM_ROUTER_GEMV1: u8 = 1 << 4;
+
+/// ROI #17b: emit `o`'s Q8_1 input in attn_merge's epilogue. Strict opt-in until the paired A/B.
+fn merge_xq_o_on() -> bool {
+    std::env::var("CHERRY_MERGE_XQ_O").is_ok_and(|v| v == "1")
+}
+
+/// ROI #17b: max extent of the two `x_quant_pf` / `q4_pf` regions at the widest decode bucket
+/// (3 distinct norms x n=8 x D/32 blocks x 40 B). attn_merge's o-Q8_1 region starts here.
+const Q4_PF_MAX: usize = 3 * 8 * (D / 32) * 40;
+
 /// L-027 Card B: packed ctrl_down / ctrl_post. Bit-exact, wall-neutral on cherry; opt-in with
 /// `CHERRY_CTRL_PACKED=1`, default keeps the original per-control loop.
 fn ctrl_packed_on() -> bool {
@@ -1926,7 +1943,8 @@ pub struct K<'a> {
     /// ROI #14: the eight-row pipeline was selected (also part of the CB replay key).
     pub qsa_union8: bool,
     /// L-027 Card B arm bits, computed once per recording from the effective tune choices: bit0 fused
-    /// router (VR=0), bit1 packed ctrl_down, bit2 packed ctrl_post, bit3 conv mode-2 reduced grid.
+    /// router (VR=0), bit1 packed ctrl_down, bit2 packed ctrl_post, bit3 conv mode-2 reduced grid,
+    /// bit4 ROI #16 n=1 fused router GEMV (wins over bit 0 when both toggles are set).
     pub arms: u8,
     /// L-027 Card B: every verify row belongs to one sequence run (conv mode 2's `i == 0` rule).
     pub runs1: bool,
@@ -2031,9 +2049,16 @@ impl K<'_> {
         self.mmv_l_q4(rec, t, x, y, acc, label, 0)
     }
 
+    /// ROI #17b: `o`'s merge epilogue pre-quantized its activation into a dedicated xq region; feed that
+    /// region to the Q8_1 dot4 GEMV instead of re-running x_quant inside mmv_l_q4.
+    pub fn mmv_l_prexq(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, acc: bool, label: &'static str, xq_pre: u64) -> Result<()> {
+        self.mmv_l_q4(rec, t, x, y, acc, label, xq_pre)
+    }
+
     /// As `mmv_l`, with the `x` rows optionally pre-quantized into Q8_1 blocks by the caller (L-037):
-    /// `xq_pre` is the `q4_pf` region for this norm input (n rows x K/32 blocks of 40 bytes, x_quant
-    /// layout, K = D). 0 = not pre-quantized. An eligible visit then quantizes into b.xq itself - only
+    /// `xq_pre` is an x_quant-layout region (n rows x K/32 blocks of 40 bytes). 0 = not pre-quantized.
+    /// The decode `q4_pf` region is D-wide; a caller-supplied fused region may have K != D (ROI #17b's
+    /// `o` projection has K = 3072) as long as K % 32 == 0 and the region holds n * K/32 * 40 bytes.
     /// OUTSIDE a group: x_quant barriers on both sides, which inside the L1071 fan-out would serialize
     /// it, so in-group dispatches without a hoisted region stay on the tuned path. Zero b.xq aliasing
     /// either way: every write is an x_quant barrier-bracketed dispatch and every reader follows it.
@@ -2048,13 +2073,13 @@ impl K<'_> {
         // the chunk loop below at ONE dispatch (chunk 16 -> nb = next_pow2(n) <= 8, NB = 1 legal at
         // n = 1: 768 B LDS, 48 staging slots, nb = min(1, n - b0) = 1), so the quantization
         // happens exactly once per visit and single-row decode stays bit-identical to verify.
-        // Hoisted regions are D-wide: eligible with xq_pre only when
-        // t.k() = D (o's K = 3072 always takes the internal path).
+        // Hoisted regions are D-wide for q4_pf; a caller-supplied region may be any K % 32 == 0
+        // (o's K = 3072), with the caller proving the region's byte extent at the dispatch site.
         let q4 = !acc && !self.emu && !self.pf() && !pf_fam("dense")
             && t.rows() >= 512 && (1..=8).contains(&self.n)
             && (t.fmt == 2 && mmv7_q8_dot4() && t.k() % 32 == 0
                 || matches!(t.fmt, 4 | 5) && mmv7_q56_dot4() && t.k() % 256 == 0)
-            && (xq_pre == 0 || t.k() == D);
+            && (xq_pre == 0 || t.k() % 32 == 0);
         let xq = if !q4 {
             0
         } else if xq_pre != 0 {
@@ -2193,6 +2218,7 @@ impl K<'_> {
         self.x_quant(rec, nrm[2], base + 2 * stride as u64, D, D, 0, 1, "x_quant")?;
         Ok([base, base + stride as u64, base + 2 * stride as u64])
     }
+
 
     /// L-037 (mmv7_q8_dot4 / mmv7_q5_q6_dot4): the SAME hoist as x_quant_pf, for the DECODE/verify
     /// batch (n in 1..=8)
@@ -3347,6 +3373,8 @@ impl Engine {
             rec.group_end(g);
         }
 
+        // ROI #17b: the non-QSA merge arm may fill this dedicated xq region; o consumes it below.
+        let mut xq_o = 0u64;
         if !skip("attn") {
         // clip / norm, relative bias table, batch KV, attention
         // L-007: rotation per slot format pair (Q&K agree; V rotates with its own format)
@@ -3876,14 +3904,43 @@ impl Engine {
             } else {
                 g.pipe("attn_merge", &[])?
             };
-            let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).p(b.gte.addr).u(window).u(which).u(rot).u(spv.filter(|s| s.bg && !s.mass).map_or(0, |_| 1));
+            // ROI #17b: emit o's Q8_1 input here when the strict toggle is on and o would otherwise
+            // re-quantize in mmv_l_q4. The dedicated region starts after every q4_pf/x_quant_pf region
+            // (Q4_PF_MAX bytes); the post-attention group_end above covers the WAR against its readers.
+            if merge_xq_o_on() {
+                let ot = lw.get("attn_output.weight");
+                let q4_ok = !k.pf() && !(k.n >= 2 && pf_fam("dense")) && !k.emu && !self.prof
+                    && (1..=8).contains(&k.n) && ot.rows() >= 512
+                    && (ot.fmt == 2 && mmv7_q8_dot4() && ot.k() % 32 == 0
+                        || matches!(ot.fmt, 4 | 5) && mmv7_q56_dot4() && ot.k() % 256 == 0);
+                if q4_ok {
+                    xq_o = b.xq.addr + Q4_PF_MAX as u64;
+                }
+            }
+            let o_blocks = 3072usize / 32;
+            if xq_o != 0 {
+                assert!(Q4_PF_MAX + k.n * o_blocks * 40 <= b.xq.bytes, "attn_merge xq_o region overflow");
+            }
+            let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).p(b.gte.addr)
+                .u(window).u(which).u(rot).u(spv.filter(|s| s.bg && !s.mass).map_or(0, |_| 1))
+                .p(xq_o).u(o_blocks as u32);
+            assert_eq!(push.0.len(), 60, "attn_merge push layout");
             rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
+            if xq_o != 0 {
+                // RAW into o's dot4 reader; x_quant's pre-barrier is the group_end above and its
+                // post-barrier is re-emitted here (one per visit, not two per x_quant dispatch).
+                rec.barrier(g);
+            }
         }
 
         }
         // output projection (the gate is applied in attn_merge); post-attention convolution into the residual: the
         // first layer of a block starts a new stream (its input joins the blocks), the others add to it
-        k.mmv_l(rec, lw.get("attn_output.weight"), b.att.addr, b.opre.addr, false, "o")?;
+        if xq_o != 0 {
+            k.mmv_l_prexq(rec, lw.get("attn_output.weight"), b.att.addr, b.opre.addr, false, "o", xq_o)?;
+        } else {
+            k.mmv_l(rec, lw.get("attn_output.weight"), b.att.addr, b.opre.addr, false, "o")?;
+        }
         let start = v.ip % hp.block == 0;
         if start {
             k.copy(rec, &b.x, &mbb.b[v.ip / 6], D);
@@ -3947,7 +4004,24 @@ impl Engine {
         // Default ON with dedup; `CHERRY_MOE_DEDUP_SORT=0` keeps the old grid.z order (and the L-025 pass
         // below, if CHERRY_MOE_SORTED=1) for a clean full-model verify A/B.
         let dedup_sorted = dedup && moe_dedup_sort();
-        if k.arms & 1 != 0 {
+        if k.arms & ARM_ROUTER_GEMV1 != 0 {
+            // ROI #16: one dispatch = the n=1 mmv F32 GEMV + router.comp's max8 tail. rdone is
+            // zeroed inside the CB (replay-safe), never on the host between record and replay.
+            let rt = lw.get("ffn_gate_inp.weight");
+            let rp = g.pipe("router_gemv1", &[])?;
+            rec.fill(g, &b.rdone, 4, 0);
+            let push = Push::new()
+                .p(rt.addr).p(b.xn.addr).p(b.rlog.addr)
+                .p(lw.get("exp_probs_b.bias").addr).p(b.ids.addr).p(b.rw.addr)
+                .p(b.rdone.addr).p(k.tick).p(b.tabs.addr)
+                .u(rt.row_bytes as u32).u(hp.n_exp as u32).u(rt.k() as u32)
+                .u(hp.top_k as u32).f(hp.wscale).f(1e-20).f(1.0).u(rt.rows() as u32);
+            assert_eq!(push.0.len(), 104, "router_gemv1 push layout");
+            ensure!(k.n == 1 && hp.n_exp == 128 && hp.top_k == 8 && rt.fmt == 0, "router_gemv1 contract");
+            rec.tag = Some("router_gemv1");
+            rec.dispatch(g, &rp, &push, (rt.rows() as u32, 1, 1));
+            rec.tag = None;
+        } else if k.arms & 1 != 0 {
             // L-027: one dispatch = the exact mmv F32 router GEMV + the router.comp tail. rdone is
             // zeroed inside the CB so no stale relay count can elect a wrong workgroup.
             let rt = lw.get("ffn_gate_inp.weight");
@@ -4536,6 +4610,15 @@ impl Engine {
             if let Some(t) = layer("ffn_gate_inp.weight") {
                 // mirror = the mmv F32 body; any other weight format keeps the original pair
                 if t.fmt == 0 && t.row_bytes == t.k() * 4 && k.mmv_eff(t, "router", nb)? == 0 { a |= 1; }
+            }
+        }
+        // ROI #16: the n=1 fused GEMV supersedes CHERRY_ROUTER_FUSED when both toggles are set.
+        if !k.pf() && !(k.n >= 2 && pf_fam("dense")) && !k.emu && !self.prof && router_gemv1_on() && k.n == 1 {
+            if let Some(t) = layer("ffn_gate_inp.weight") {
+                if t.fmt == 0 && t.row_bytes == t.k() * 4 && k.mmv_eff(t, "router", 1)? == 0 {
+                    a |= ARM_ROUTER_GEMV1;
+                    a &= !1;
+                }
             }
         }
         let ctrl_ok = batch_norm() && k.n <= 16 && k.n >= 2 && !k.pf() && !k.emu && !self.prof

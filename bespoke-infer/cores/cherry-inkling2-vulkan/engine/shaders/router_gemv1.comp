@@ -1,0 +1,113 @@
+#version 460
+// ROI #16: n=1-only bit-exact fused router GEMV + promoted max8 tail.
+// One wave64 per expert row computes mmv.comp's F32 body (FMT=0, NB=1) exactly; all 128 workgroups
+// publish rlog, fence it and atomically count in. The single closing workgroup runs router.comp's
+// max/ballot max8 tail (with the k > ne empty-ballot guard) and writes ids/rw. No invocation polls
+// another workgroup. Unlike router_fused.comp there is no NB array, no row loop and no dedup table.
+// The Vulkan memory model is required for the release/acquire edge carried by rdone's atomic RMW:
+// #pragma must precede the include; GL_KHR_memory_scope_semantics must precede it too (GLSL ordering).
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require   // subgroupMax / subgroupMin (portable SPIR-V)
+#extension GL_KHR_shader_subgroup_shuffle : require     // subgroupShuffle (portable SPIR-V)
+#include "dq.glsl"
+
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t w;       // ffn_gate_inp.weight
+    uint64_t x;       // b.xn (one activation row)
+    uint64_t rlog;    // b.rlog (GEMV output and tail input)
+    uint64_t bias;    // exp_probs_b.bias
+    uint64_t ids;     // b.ids
+    uint64_t rw;      // b.rw
+    uint64_t rdone;   // one u32 relay counter, zeroed inside the CB before dispatch
+    uint64_t tick;    // per-microbatch tick (n = 1)
+    uint64_t tabs;    // dq.glsl codebooks (unused at FMT=0, kept for router_fused push layout)
+    uint row_bytes;   // 9216 = kdim * 4
+    uint m_exp;       // 128 expert rows = grid_x
+    uint kdim;        // 2304
+    uint top_k;       // 8
+    float wscale;
+    float eps;        // router.comp's 1e-20
+    float alpha;      // mmv's 1.0
+    uint grid_x;      // expected workgroup count: the last increment elects the tail WG
+} p;
+
+shared uint s_won;
+shared uint top_id[16];
+shared float top_pr[16];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint units = p.kdim >> 3u;
+
+    // ---- mmv.comp FMT=0 / NB=1 body, verbatim operation order ------------------------------------
+    // 288 units of 8 floats; u0 += 64, lane u = u0 + t, one V4 weight + one V4 activation load, and
+    // acc += w0*a.x + ... + w7*b.w left-to-right. No EMU, dequant, x rounding or extra alpha.
+    float acc = 0.0;
+    for (uint u0 = 0u; u0 < units; u0 += 64u) {
+        uint u = u0 + t;
+        if (u < units) {
+            V4 wv = V4(p.w + uint64_t(row) * uint64_t(p.row_bytes) + uint64_t(u) * 32u);
+            vec4 wa = wv.v[0], wb = wv.v[1];
+            V4 xv = V4(p.x + uint64_t(u) * 32u);
+            vec4 a = xv.v[0], b = xv.v[1];
+            acc += wa.x * a.x + wa.y * a.y + wa.z * a.z + wa.w * a.w
+                 + wb.x * b.x + wb.y * b.y + wb.z * b.z + wb.w * b.w;
+        }
+    }
+    float s = wg_sum(acc);
+    if (t == 0u) GF32(p.rlog).v[row] = p.alpha * s;
+
+    // ---- count-then-exit relay: uniform control flow at every barrier ----------------------------
+    memoryBarrier();
+    barrier();
+    if (subgroupElect() && gl_SubgroupID == 0u) {
+        uint done = atomicAdd(GU32(p.rdone).v[0], 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+        s_won = (done == p.grid_x - 1u) ? 1u : 0u;
+    }
+    barrier();
+
+    // ---- the closing WG runs router.comp's exact max/ballot top-8 tail ---------------------------
+    if (s_won == 1u) {
+        uint id0 = t, id1 = t + 64u;
+        bool valid0 = id0 < p.m_exp, valid1 = id1 < p.m_exp;
+        float pv0 = valid0 ? sigmoid(GF32(p.rlog).v[id0]) : 0.0;
+        float pv1 = valid1 ? sigmoid(GF32(p.rlog).v[id1]) : 0.0;
+        float v0 = valid0 ? pv0 + F32(p.bias).v[id0] : -1.0 / 0.0;
+        float v1 = valid1 ? pv1 + F32(p.bias).v[id1] : -1.0 / 0.0;
+        v0 = isnan(v0) ? -3.0e38 : v0;
+        v1 = isnan(v1) ? -3.0e38 : v1;
+        bool chosen0 = false, chosen1 = false;
+        for (uint rank = 0u; rank < p.top_k; ++rank) {
+            bool cand0 = valid0 && !chosen0, cand1 = valid1 && !chosen1;
+            float bv = cand0 ? v0 : -1.0 / 0.0;
+            uint bi = cand0 ? id0 : 64u;
+            float bp = cand0 ? pv0 : 0.0;
+            if (cand1 && (!cand0 || v1 > bv || (v1 == bv && id1 < bi))) { bv = v1; bi = id1; bp = pv1; }
+            float mx = subgroupMax(bv);
+            uint mi = subgroupMin((cand0 || cand1) && bv == mx ? bi : 0xFFFFFFFFu);
+            uvec4 winners = subgroupBallot((cand0 || cand1) && bv == mx && bi == mi);
+            // router.comp's k > ne guard: an empty ballot makes findLSB(0) undefined. Park on lane 0
+            // (bp == 0.0 there) and write the 0xFFFFFFFF sentinel with weight 0 instead of invoking UB.
+            uint lane = winners.x != 0u ? findLSB(winners.x) : (winners.y != 0u ? 32u + findLSB(winners.y) : 0u);
+            uint wi = mi;
+            float wp = subgroupShuffle(bp, lane);
+            if (t == 0u) { top_id[rank] = wi; top_pr[rank] = wp; }
+            if (valid0 && id0 == wi) chosen0 = true;
+            if (valid1 && id1 == wi) chosen1 = true;
+        }
+        barrier();
+        if (t < p.top_k) {
+            float sum = 0.0;
+            for (uint i = 0u; i < p.top_k; ++i) sum += top_pr[i];
+            float inv = 1.0 / (sum + p.eps);
+            U32(p.ids).v[t] = top_id[t];
+            F32(p.rw).v[t] = top_pr[t] * inv * p.wscale;
+        }
+        if (subgroupElect() && gl_SubgroupID == 0u)
+            atomicExchange(GU32(p.rdone).v[0], 0u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+    }
+}
