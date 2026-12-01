@@ -2972,3 +2972,78 @@ No GPU run (live :8088 in use). GPU gates before promoting: `selftest --filter k
 32k/131k byte-comparable to b383011 (bit-identical by construction - any logit diff is a bug);
 spec-check ref/long W=0,1,3 (0 mismatches, C0 == HEAD stream); then the `--ram-kv` K=1024 n=1
 step A/B that L-039c's §4.4 measurement protocol already defines.
+
+## L-041 · QSA block VRAM cache: 256 MiB of unpacked-f16 block cells over the --ram-kv host pool (zero-GPU, pending owner gates)
+
+Spec: `docs/plans/cherry-inkling2-qsa-block-cache-spec.md` Rev 2. One 8-way set-associative pool
+(`CHERRY_QSA_CACHE_MIB`, default 256, on only with `--qsa` AND `--ram-kv`; `0` = off and byte-equivalent
+to the pre-cache engine) keeps the dequantized K+V of the 4-token pool blocks the QSA gather re-reads
+every decode step: line key `(slot_id = res * 8 + layer, block b)`, line = 16 KiB payload
+(8 kvh x 4 tok x 128 dim x K|V, f16) + 16 B meta. 256 MiB -> 2046 x 8 lines (~3.2x the K=1024 layer-res
+working set; geometry pinned by `qc_geometry`, boot-asserted, never clamped).
+
+### Design points (full text in the spec; the parts that bind future edits)
+
+1. **The payload is the unpacked f16 form**, identical layout to a tail row for every source format
+   (q8_0/q4_0/q5_0/q6_0 dequant, KVarN4..10 code+axis dequant): the hit branch in `attn_qsa` /
+   `attn_qsa_u` is the 16-B-per-lane tail reader with NO decode, decode moved to the once-per-eviction
+   fill. `qsa_cache_fill.comp` runs one workgroup per set (single writer), 256 threads = the 2 planes x
+   8 kvh x 16 sub-block units; KVarN axis tiles hoist once per visit (`l = u7 & 15`, `kvn_tile` per unit).
+2. **Two dispatches per visit**, inserted after `qsa_sel`: `qsa_cache_enq` walks the exact `sel[]` list
+   the two attention kernels will gather (union arm covered by construction; duplicates dedup at fill),
+   pushes per-set chains in `req` (release `atomicExchange` on `head` after `memoryBarrierBuffer`, spec
+   finding 7); `qsa_cache_fill` consumes the chains (`head` acquire-exchanged to 0 - no host clear) and
+   fills/evicts (stamp-LRU, 9th distinct miss of a set within a visit is dropped + counted).
+3. **Epochs, not invalidation messages**: `RowDesc` word 8 (declared-unused) carries
+   `qepoch[res]` into every recorded dispatch; a tag answers only on equality. Host bumps the shared
+   `Rc<QsaEpoch>` cell at every lifecycle edge - reset_res, attach / detach, park, drop_seq, truncate,
+   state restore, rollback rewind, disarm, bench preseal - and a wrap zeroes the tag pool on the cq
+   BEFORE the next tick ships. NEVER push per-visit values: recorded CBs replay frozen pushes, so the
+   set count and BAR stats address ride pipe spec constants (ids 7..10) and the epoch rides the tick.
+4. **Fail-open everywhere**: guard asymmetry (enq skips tile 0 for KVarN via the `KVN` spec constant,
+   the attn hit branch re-checks `!kvn_fmt || b >= 32`) is safe because tags are self-authoritative -
+   a never-requested block simply misses down the exact old read path.
+
+### Selftest
+
+`qsa_cache_case` (fixtures `qsa-cache-miss` / `qsa-cache-collide`, also in the kv sweep as 3a1b), 8 x 8
+fixture cache, host-emulated expectations:
+* miss mode: run A (`QCACHE=0`, real addresses pushed - dead-strip inert, counters all zero) vs run B
+  (enq+fill+attn at epoch 1) parity inside `qsa_case`'s floors (rel 1e-3 m/l, 2e-3 acc: trunc16 repack
+  is the only difference), first-visit counters equal the CPU emulation (per-set ascending fills <= 8,
+  rest overflow), run C (epoch word bumped to 2) bit-identical to A with misses_keys += 4C exactly;
+* collide mode: `qc_hash(slot, b) % 8 == 0` candidates (slot 1: X = blocks 11,17,26,30,40,57,75,78,83;
+  Y = the next eight) force X(9)/Y(8)/X(8) through one 8-way set - the three visits' exact counter
+  totals (visits 3, enq 26, fills 24, evictions 16, overflow 2, hits 96, misses 8) pin the LRU, the
+  eviction victims and the visit-overflow drop deterministically.
+
+### Verification performed
+
+| Gate | Result |
+| --- | --- |
+| `glslc -O --target-env=vulkan1.3` + `spirv-val --scalar-block-layout` (qsa_cache_enq, qsa_cache_fill, attn_qsa, attn_qsa_u) | green, 4/4 |
+| `cargo build --release -p cherry-inkling2-vulkan` | clean, 0 warnings |
+| `cargo test -p bespoke-cherry-inkling2` | green (incl. `qcache_geometry_and_parsing`, `qcache_tags_and_hash` pinning `qc_hash(57,40)=0xa65f5a55` and the per-set spread 448..576 the collide fixture relies on) |
+
+No GPU run (zero-GPU task). Owner gates before promoting (spec §7.2): off-mode byte-equivalence
+(MIB=0 logs + streams identical), `selftest --filter qsa-cache-miss` / `-collide` green on hardware,
+epoch battery + replay equivalence under spec-check W=1, KL parity with the cache on, then the A/B
+(`AUX_NO_REPLAY=1 AUX_PROF=1 --steps 64 --warm 8`, MIB 0/128/256, >= 5 runs) and the probe's
+`qsa-cache: key hit ...% host MiB not read` line as the live effectiveness counter.
+
+### Post-GPU fix (owner report 2026-12-01): cached hits double-counted K
+
+`selftest --filter qsa_cache` passed counters / epoch-bump bit-equality but Run B + collide X1
+attention mismatched on both k2/v2 and k14/v14. CPU reproduction of the fixture (same LCG, q6_0
+quant/dequant, sel + exact window, trunc16 payload) gave reference m 14.1633 / l 1.8924 and a
+cache-hit m 19.4910 / l 2.06997 when the hit's K dot is added twice — the owner's 19.4858 / 2.0686.
+With the cache payload read once, m is bit-equal to the reference and l within 1e-4. The fill/reader
+`qc_data` offsets (`[plane][kvh][tok][256 B]`, head 1024, token 256, dim 16, V plane +8192) and the
+`packHalf2x16` / `f16_unpack8` word order already agree; no layout change was needed.
+
+Root cause: in `attn_qsa.comp` and `attn_qsa_u.comp` the exact K-read chain's tail and pool/batch
+branches were `else if (kvn_fmt(KQ) && key < base)` / `else`, so they still ran on `qhit == true`
+(block slots: both guards false; KVarN sealed slots: the tail guard true). The cached dot was added
+to the exact dot for every hit. All three fallback branches now carry `!qhit`; the V staging paths
+already had an exclusive `if (qhit) ... else` chain. Re-verified: glslc + spirv-val 4/4, release
+build 0 warnings, `cargo test -p bespoke-cherry-inkling2` 16/16. No GPU command run.

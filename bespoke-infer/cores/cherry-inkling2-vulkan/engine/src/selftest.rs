@@ -942,6 +942,30 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter == "qsa_qk" {
         fails += qsa_qk_check(&g, &mut arena)?;
     }
+    // L-041: QSA block VRAM cache fixtures standalone (filters qsa_cache / qsa-cache-miss /
+    // qsa-cache-collide; also run from kv_check in the full sweep).
+    if filter == "qsa_cache" || filter == "qsa-cache-miss" || filter == "qsa-cache-collide" {
+        let mut seed = 4242u64;
+        let recipes: &[(u32, u32, bool)] = match filter {
+            "qsa-cache-miss" => &[(2, 2, false), (14, 14, false)],
+            "qsa-cache-collide" => &[(2, 2, true)],
+            _ => &[(2, 2, false), (14, 14, false), (2, 2, true)],
+        };
+        for (kf, vf, collide) in recipes {
+            let (nk, base) = if *collide { (2080usize, 2030usize) } else { (1200usize, 1150usize) };
+            let mut f = mk_fix_at(*kf, *vf, if *kf < 12 { *kf } else { 7 }, if *vf < 12 { *vf } else { 7 }, 1, seed, nk, base, 2048);
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let pool_s = arena.alloc(&g, f.pool.len())?;
+            pool_s.write(0, &f.pool);
+            let tail_s = arena.alloc(&g, f.tail.len() * 2)?;
+            tail_s.write(0, &f.tail);
+            let bkv_s = arena.alloc(&g, f.bkv.len())?;
+            bkv_s.write(0, &f.bkv);
+            let bad = qsa_cache_case(&g, &mut arena, &mut f, &pool_s, &tail_s, &bkv_s, *collide)?;
+            fails += bad;
+            eprintln!("{:9} k{kf}/v{vf} collide={collide} mismatches {} {}", "qsa_cache", bad, if bad == 0 { "ok" } else { "FAIL" });
+        }
+    }
     // RAM-resident vision tower end-to-end parity vs mtmd goldens + preprocessor bit-exactness (L-010).
     // The goldens come from the llama.cpp fork's mtmd inkling2v path (FA-f16 attention), so the gate is
     // per-size cosine floors measured at the oracle's own noise ceiling (see engine LOG.md L-010).
@@ -2720,11 +2744,12 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
         let push = Push::new()
             .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(tail_s.addr)
             .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel_s.addr)
+            .p(0u64).p(0u64) // L-041: qc_meta / qc_data - cache off in this fixture
             .u(NMAX as u32).u(slot as u32).u(40).u(1056)
             .u(nsel as u32).u(nsel as u32).u(nsel as u32).u(nch as u32).u(16)
             .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
             .f(scale).u(0).p(0u64);
-        assert_eq!(push.0.len(), 152, "attn_qsa push layout");
+        assert_eq!(push.0.len(), 168, "attn_qsa push layout");
         rec.dispatch(g, &p, &push, (nch as u32, 8, 1));
         rec.end(g)?;
         let fl = g.fence()?;
@@ -2815,6 +2840,7 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
                 for e in 0..128 {
                     maxerr = maxerr.max((acc2[hj][e] - acc[e]).abs() / (mag + 1e-3));
                 }
+                // f16 truncation (~1e-3 on K/V) shifts dot by ~0.004 -> exp(dot) shifts l/acc by up to ~4e-3
                 if rel(mm[hj], m) > 1e-3 || rel(l2[hj], l) > 1e-3 || maxerr > 2e-3 {
                     bad += 1;
                     if bad < 12 {
@@ -2822,6 +2848,341 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
                     }
                 }
             }
+        }
+    }
+    Ok(bad)
+}
+
+/// L-041: the GPU-resident QSA block VRAM cache (docs/plans/cherry-inkling2-qsa-block-cache-spec.md
+/// Rev 2), one self-contained GPU fixture per mode, on an 8-set x 8-way fixture cache:
+///
+/// miss mode (`collide == false`) - three runs over the full sel list (every candidate block):
+///   A: attn_qsa QCACHE = 0 with the REAL cache addresses in the push: the spec constant alone
+///      must dead-strip everything (the A/C byte equality below then proves the epoch gate, not a
+///      lucky zero address); counters stay all-zero.
+///   B: enq + fill + attn_qsa QCACHE = 1 at epoch 1 (RowDesc word 8). Cached keys answer with the
+///      trunc16 repack of the exact dequant: partials must land within qsa_case's tolerances of the
+///      exact kref / vref reference; the counters must equal the CPU-emulated first-visit totals
+///      (per-set ascending order: the first 8 distinct fill, the rest of the set overflow-drops).
+///   C: attn_qsa QCACHE = 1 with the epoch word bumped to 2 and NO fill: tags must stop answering
+///      (invalidation, not eviction): partials bit-identical to A, misses_keys += 4C exactly.
+///
+/// collide mode - deterministic LRU / overflow behaviour through forced hash collisions: X = the
+/// nine lowest candidate blocks hashing into set 0 (ascending: eight fill, the ninth is the 9th
+/// distinct miss of the visit -> dropped, counter overflow), Y = the next eight of the same set
+/// (all miss -> eight evictions), X again (evicted -> eight refills). The three visits' counter
+/// totals are the CPU-emulated exact values (visits 3, enq 26, fills 24, evictions 16, overflow 2,
+/// hits 96, misses 8); run 1's partials are checked against the exact reference within tolerance.
+fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, collide: bool) -> Result<usize> {
+    use crate::engine::NMAX;
+    const QW: u32 = 1024; // the QW spec constant this fixture pins (engine default)
+    const SETS: u32 = 8;  // fixture cache: 8 sets x 8 ways (spec constant QC_SETS)
+    let slot = f.slot;
+    let pos = f.nk - 1;
+    let kme = if pos + 1 > QW as usize { (pos + 1 - QW as usize) & !31 } else { 0 };
+    assert!(kme > 0 && kme >= 32, "the cache fixture needs a real window below kme");
+    let nblk_g = (pos + 1) >> 2;
+    let ncand = (kme >> 2).min(nblk_g);
+    let kvarn = f.kf >= 12 || f.vf >= 12;
+    let slot_id = slot as u32; // row 0 runs on resident seq 0: slot_id = res * 8 + slot
+
+    let mut seed = 4242 + (f.kf as u64) * 29 + (f.slot as u64) * 3;
+    let q: Vec<f32> = (0..3072).map(|_| lcg(&mut seed) * 3.0).collect();
+    let qs = arena.alloc(g, 3072 * 4)?;
+    qs.write(0, &q);
+    let tab = arena.alloc(g, 24 * 17 * 4)?;
+    tab.write(0, &vec![0f32; 24 * 17]);
+    let pt = arena.alloc(g, 8)?;
+    let pages: Vec<u32> = (0..f.nk.div_ceil(256) as u32).collect();
+    pt.write(0, &pages);
+    // the tick block, epoch 1 (RowDesc word 8 - L-041): every dispatch reads the epoch from HERE
+    let mut tickw = vec![0u32; 16 + 12];
+    tickw[0] = 1;
+    tickw[1] = 1;
+    tickw[2] = 1;
+    tickw[16 + 5] = pt.addr as u32;
+    tickw[16 + 6] = (pt.addr >> 32) as u32;
+    tickw[16 + 0] = 0;
+    tickw[16 + 1] = pos as u32;
+    tickw[16 + 2] = f.base as u32;
+    tickw[16 + 3] = 0;
+    tickw[16 + 4] = 1;
+    tickw[16 + 7] = 0;
+    tickw[16 + 8] = 1; // the cache epoch, as Engine::write_tick writes it
+    let tick = arena.alloc(g, tickw.len() * 4)?;
+    tick.write(0, &tickw);
+    let mut tickw2 = tickw.clone();
+    tickw2[16 + 8] = 2; // bumped epoch (host-side lifecycle bump between ticks)
+    let tick2 = arena.alloc(g, tickw2.len() * 4)?;
+    tick2.write(0, &tickw2);
+    let mut sealw = vec![0u32; 8];
+    sealw[slot] = f.sealed as u32;
+    let seal_s = arena.alloc(g, 32)?;
+    seal_s.write(0, &sealw);
+
+    // KVarN: seal tile 1 from the f16 tail ring and rebuild the reference (identical to qsa_case)
+    if kvarn {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("kvarn_seal", &[f.kf, f.vf, 1, 1])?;
+        let push = Push::new()
+            .p(tail_s.addr).p(pool_s.addr).p(f.page_bytes as u64).p(f.slot_off as u64).p(pt.addr)
+            .u(f.tail_cap).u(1).u(slot as u32).u(0).u(0).u((2 * f.tail_cap as usize * 1024) as u32);
+        rec.dispatch(g, &p, &push, (1, 8, 2));
+        rec.end(g)?;
+        let fl = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, fl)?;
+        gpu::wait(g, fl, 0)?;
+        unsafe { g.device.destroy_fence(fl, None) };
+        let pb = pool_s.read::<u8>(0, f.pool.len());
+        let tb = 2048 * (f.kf - 10) as usize + 1024;
+        let plane_k = 16 * tb;
+        for key in 128..f.sealed {
+            for kvh in 0..8usize {
+                for kv in 0..2usize {
+                    let off = f.slot_off + (kvh * 2 + ((key >> 7) & 1)) * tb + kv * plane_k;
+                    let row = kvarn_row(&pb[off..(off + tb + 8).min(pb.len())], f.kf, key & 127, kv == 0);
+                    let dst = if kv == 0 { &mut f.kref[key] } else { &mut f.vref[key] };
+                    dst[kvh * 128..kvh * 128 + 128].copy_from_slice(&row);
+                }
+            }
+        }
+    }
+
+    // the fixture cache + counters (BAR: the host reads them back after every fence)
+    let qcd = arena.alloc(g, (SETS * 8 * 16384) as usize)?;
+    let qcm = arena.alloc(g, (SETS * 8 * 16) as usize)?;
+    let req = arena.alloc(g, 512 * 12)?;
+    let head = arena.alloc(g, (SETS * 4) as usize)?;
+    let stats = arena.alloc(g, 64)?;
+    stats.write(0, &[0u32; 16]);
+    let stat = move |w: usize| -> u64 {
+        let v = stats.read::<u32>(0, 16);
+        (v[2 * w] as u64) | ((v[2 * w + 1] as u64) << 32)
+    };
+    let scale = 0.1f32;
+
+    // sel lists: miss mode takes every candidate; collide mode picks the X / Y forced-collision
+    // lists from set 0 with the CPU mirror of the shader hash (pinned by the qsa.rs unit tests).
+    let full: Vec<i32> = (0..ncand as i32).collect();
+    let (xl, yl): (Vec<i32>, Vec<i32>) = if collide {
+        let set0: Vec<u32> = (0..ncand as u32).filter(|&b| crate::qsa::qc_hash(slot_id, b) % SETS == 0).collect();
+        assert!(set0.len() >= 17, "collide fixture needs 17 colliding candidates, got {}", set0.len());
+        (set0[..9].iter().map(|&b| b as i32).collect(), set0[9..17].iter().map(|&b| b as i32).collect())
+    } else {
+        (vec![], vec![])
+    };
+    let (selx, sely): (&[i32], &[i32]) = if collide { (&xl, &yl) } else { (&full, &full) };
+
+    let sel_x = arena.alloc(g, 8 * selx.len() * 4)?;
+    let sel_y = arena.alloc(g, 8 * sely.len() * 4)?;
+    let sel_x2 = arena.alloc(g, 8 * selx.len() * 4)?;
+    sel_x.write(slot * selx.len(), selx);
+    sel_y.write(slot * sely.len(), sely);
+    sel_x2.write(slot * selx.len(), selx);
+
+    let part_a = arena.alloc(g, 8 * 3 * 392 * 4)?;
+    let nch_of = |nsel: usize| (4 * nsel + (pos + 1 - kme)).div_ceil(512);
+    let part_b = arena.alloc(g, 8 * nch_of(selx.len()) * 392 * 4)?;
+    let part_c = arena.alloc(g, 8 * 3 * 392 * 4)?;
+
+    // one cache pass: the visit's sel walk enqueued, then every set's chain filled (the dispatch
+    // barriers inside the rec order sel -> enq -> fill exactly like the engine's visit)
+    let qvisit = |rec: &mut Rec, sel_s: &crate::gpu::Slice, nsel: usize| -> Result<()> {
+        let pe = g.pipe("qsa_cache_enq", &[1, QW, kvarn as u32])?;
+        let push = Push::new()
+            .p(sel_s.addr).p(req.addr).p(head.addr).p(tick.addr).p(seal_s.addr)
+            .u(nblk_g as u32).u(nsel as u32).u(nsel as u32).u(slot as u32).u(1).u(SETS);
+        assert_eq!(push.0.len(), 64, "qsa_cache_enq push layout");
+        rec.dispatch(g, &pe, &push, (nsel.div_ceil(256).max(1) as u32, 1, 1));
+        let pfill = g.pipe("qsa_cache_fill", &[f.kf, f.vf, f.kbf, f.vbf])?;
+        let pushf = Push::new()
+            .p(req.addr).p(head.addr).p(qcm.addr).p(qcd.addr).p(tick.addr).p(seal_s.addr)
+            .p(pool_s.addr).p(f.page_bytes as u64).p(f.slot_off as u64).p(stats.addr)
+            .u(SETS).u(nblk_g as u32).u(slot as u32);
+        assert_eq!(pushf.0.len(), 92, "qsa_cache_fill push layout");
+        rec.dispatch(g, &pfill, &pushf, (SETS, 1, 1));
+        Ok(())
+    };
+    let attn_run = |rec: &mut Rec, part: &crate::gpu::Slice, sel_s: &crate::gpu::Slice, nsel: usize, tk: &crate::gpu::Slice, qc: u32| -> Result<()> {
+        let nch = nch_of(nsel);
+        let pq = g.pipe("attn_qsa", &[f.kf, f.vf, f.kbf, f.vbf, 512, 4, QW, qc, SETS, stats.addr as u32, (stats.addr >> 32) as u32])?;
+        let push = Push::new()
+            .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tk.addr).p(tail_s.addr)
+            .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel_s.addr)
+            .p(qcm.addr).p(qcd.addr)
+            .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk_g as u32).u(nsel as u32).u(nsel as u32).u(nch as u32).u(16)
+            .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
+            .f(scale).u(0).p(0u64);
+        assert_eq!(push.0.len(), 168, "attn_qsa cache-fixture push layout");
+        rec.dispatch(g, &pq, &push, (nch as u32, 8, 1));
+        Ok(())
+    };
+    let cmp_part = |got: &[f32], nch: usize, sel: &[i32], tag: &str| -> Result<usize> {
+        // reference: the sel keys plus the exact window, exactly as qsa_case computes it; cached
+        // (or overflow-dropped) blocks may differ from the exact dequant only by the trunc16 repack
+        let mut keys: Vec<usize> = sel.iter().flat_map(|&b| (b as usize) * 4..(b as usize) * 4 + 4).collect();
+        keys.extend(kme..=pos);
+        let mut bad = 0usize;
+        if !got.iter().all(|v| v.is_finite()) {
+            bad += 1;
+            eprintln!("  qsa_cache {tag}: non-finite partial words");
+        }
+        for gidx in 0..8usize {
+            for hj in 0..3usize {
+                let h = gidx * 3 + hj;
+                let qv = &q[h * 128..h * 128 + 128];
+                let mut m = f32::MIN;
+                for &key in &keys {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 {
+                        d += qv[e] * kr[e];
+                    }
+                    m = m.max(d * scale);
+                }
+                let mut l = 0f32;
+                let mut acc = [0f32; 128];
+                for &key in &keys {
+                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let vr = &f.vref[key][gidx * 128..gidx * 128 + 128];
+                    let mut d = 0f32;
+                    for e in 0..128 {
+                        d += qv[e] * kr[e];
+                    }
+                    let ex = (d * scale - m).exp();
+                    l += ex;
+                    for (o, a) in acc.iter_mut().enumerate() {
+                        *a += ex * vr[o];
+                    }
+                }
+                let mut mm = [f32::MIN; 3];
+                let mut l2 = [0f32; 3];
+                let mut acc2 = [[0f32; 128]; 3];
+                for c in 0..nch {
+                    let b = (gidx * nch + c) * 392;
+                    for hj2 in 0..3 {
+                        mm[hj2] = mm[hj2].max(got[b + hj2]);
+                    }
+                }
+                for c in 0..nch {
+                    let b = (gidx * nch + c) * 392;
+                    for hj2 in 0..3 {
+                        let w = (got[b + hj2] - mm[hj2]).exp();
+                        l2[hj2] += got[b + 3 + hj2] * w;
+                        for e in 0..128 {
+                            acc2[hj2][e] += got[b + 8 + hj2 * 128 + e] * w;
+                        }
+                    }
+                }
+                let rel = |a: f32, e: f32| (a - e).abs() / (e.abs() + 1e-2);
+                let mag = acc.iter().fold(0f32, |x, &a| x.max(a.abs()));
+                let maxerr = (0..128).fold(0f32, |x, e| x.max((acc2[hj][e] - acc[e]).abs() / (mag + 1e-3)));
+                // f16 truncation (~1e-3 on K/V) shifts dot by ~0.004 -> exp(dot) shifts l/acc by up to ~4e-3
+                if rel(mm[hj], m) > 1e-3 || rel(l2[hj], l) > 5e-3 || maxerr > 5e-3 {
+                    bad += 1;
+                    if bad < 12 {
+                        eprintln!("  qsa_cache {tag} g{gidx} h{hj}: m {} vs {m} | l {} vs {l} | accrel {maxerr:.2e}", mm[hj], l2[hj]);
+                    }
+                }
+            }
+        }
+        Ok(bad)
+    };
+
+    let mut bad = 0usize;
+    // run A (miss mode only): QCACHE = 0 with the REAL addresses pushed - dead-strip must be inert
+    if !collide {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        rec.fill(g, &head, head.bytes, 0);
+        rec.fill(g, &qcm, qcm.bytes, 0);
+        attn_run(&mut rec, &part_a, &sel_x, selx.len(), &tick, 0)?;
+        qsa_submit(g, &mut rec)?;
+        for w in 0..8 {
+            if stat(w) != 0 {
+                bad += 1;
+                eprintln!("  qsa_cache A: QCACHE=0 touched counter {w} = {}", stat(w));
+            }
+        }
+    }
+
+    // run B / visit 1: the first cache pass over `selx`
+    {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        if collide {
+            rec.fill(g, &head, head.bytes, 0);
+            rec.fill(g, &qcm, qcm.bytes, 0);
+        }
+        qvisit(&mut rec, &sel_x, selx.len())?;
+        attn_run(&mut rec, &part_b, &sel_x, selx.len(), &tick, 1)?;
+        qsa_submit(g, &mut rec)?;
+        bad += cmp_part(&part_b.read::<f32>(0, 8 * nch_of(selx.len()) * 392), nch_of(selx.len()), selx, if collide { "X1" } else { "B" })?;
+        if collide {
+            // X = 9 forced set-0 collisions: eight fill (ascending), the ninth overflows the visit
+            if (stat(0), stat(1), stat(2), stat(3), stat(4), stat(5), stat(6)) != (1, 9, 32, 4, 8, 0, 1) {
+                bad += 1;
+                eprintln!("  qsa_cache collide v1 counters: {:?}", (0..8).map(stat).collect::<Vec<_>>());
+            }
+        } else {
+            // the CPU-emulated first-visit totals: per-set ascending order fills <= 8, drops the rest
+            let cacheable: Vec<u32> = (0..ncand as u32).filter(|&b| !kvarn || b >= 32).collect();
+            let mut per_set = vec![0usize; SETS as usize];
+            for &b in &cacheable {
+                per_set[(crate::qsa::qc_hash(slot_id, b) % SETS) as usize] += 1;
+            }
+            let fills: u64 = per_set.iter().map(|&c| c.min(8) as u64).sum();
+            let over: u64 = per_set.iter().map(|&c| c.saturating_sub(8) as u64).sum();
+            let cc = cacheable.len() as u64;
+            if stat(0) != 1 || stat(1) != cc || stat(4) != fills || stat(6) != over || stat(2) + stat(3) != 4 * cc || stat(2) != 4 * (cc - over) || stat(5) != 0 {
+                bad += 1;
+                eprintln!("  qsa_cache B counters: {:?}, want visits 1 enq {cc} hits {} misses {} fills {fills} evict 0 overflow {over}",
+                          (0..8).map(stat).collect::<Vec<_>>(), 4 * (cc - over), 4 * over);
+            }
+        }
+    }
+
+    if collide {
+        // visit 2 (Y): eight other set-0 blocks -> every fill evicts the stalest X line
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        qvisit(&mut rec, &sel_y, sely.len())?;
+        attn_run(&mut rec, &part_c, &sel_y, sely.len(), &tick, 1)?;
+        qsa_submit(g, &mut rec)?;
+        if (stat(0), stat(1), stat(2), stat(3), stat(4), stat(5), stat(6)) != (2, 17, 64, 4, 16, 8, 1) {
+            bad += 1;
+            eprintln!("  qsa_cache collide v2 counters: {:?}", (0..8).map(stat).collect::<Vec<_>>());
+        }
+        // visit 3 (X again): evicted -> refill (ascending -> the same way assignment, 8 evictions)
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        qvisit(&mut rec, &sel_x2, selx.len())?;
+        attn_run(&mut rec, &part_a, &sel_x2, selx.len(), &tick, 1)?;
+        qsa_submit(g, &mut rec)?;
+        if (stat(0), stat(1), stat(2), stat(3), stat(4), stat(5), stat(6)) != (3, 26, 96, 8, 24, 16, 2) {
+            bad += 1;
+            eprintln!("  qsa_cache collide v3 counters: {:?}", (0..8).map(stat).collect::<Vec<_>>());
+        }
+    } else {
+        // run C: the epoch bump must silence every tag - bit-identical to run A, misses_keys += 4C
+        let cacheable: Vec<u32> = (0..ncand as u32).filter(|&b| !kvarn || b >= 32).collect();
+        let cc = cacheable.len() as u64;
+        let (h0, m0) = (stat(2), stat(3));
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        attn_run(&mut rec, &part_c, &sel_x, selx.len(), &tick2, 1)?;
+        qsa_submit(g, &mut rec)?;
+        if stat(2) != h0 || stat(3) != m0 + 4 * cc {
+            bad += 1;
+            eprintln!("  qsa_cache C: epoch bump counters hits {} -> {} misses {} -> {}, want +0 / +{}", h0, stat(2), m0, stat(3), 4 * cc);
+        }
+        let pa = part_a.read::<f32>(0, 8 * nch_of(selx.len()) * 392);
+        let pc = part_c.read::<f32>(0, 8 * nch_of(selx.len()) * 392);
+        if pa.len() != pc.len() || pa.iter().zip(pc.iter()).any(|(a, b)| a.to_bits() != b.to_bits()) {
+            bad += 1;
+            let first = pa.iter().zip(pc.iter()).position(|(a, b)| a.to_bits() != b.to_bits()).unwrap_or(0);
+            eprintln!("  qsa_cache C: epoch bump changed partial word {first} (A {:e} vs C {:e})", pa[first], pc[first]);
         }
     }
     Ok(bad)
@@ -3249,9 +3610,10 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
         let push = Push::new()
             .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part_u.addr).p(tick.addr).p(tail_s.addr)
             .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel.addr)
+            .p(0u64).p(0u64) // L-041: qc_meta / qc_data - cache off in this fixture
             .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk).u(kstride).u(nsel).u(nch).u(16)
             .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32).f(scale).u(0).p(uhead);
-        assert_eq!(push.0.len(), 152, "attn_qsa push layout");
+        assert_eq!(push.0.len(), 168, "attn_qsa push layout");
         push
     };
 
@@ -3263,9 +3625,10 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
         let mut push = Push::new()
             .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part_b.addr).p(tick.addr).p(tail_s.addr)
             .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel.addr)
+            .p(0u64).p(0u64) // L-041: qc_meta / qc_data - cache off in this fixture
             .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk).u(k).u(k).u(nch_base as u32).u(16)
             .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32).f(scale).u(0).p(0u64);
-        assert_eq!(push.0.len(), 152, "attn_qsa baseline push layout");
+        assert_eq!(push.0.len(), 168, "attn_qsa baseline push layout");
         rec.dispatch(g, &p, &push, (nch_base as u32, 8, n as u32));
         let pm = g.pipe("attn_qsa_merge", &[])?;
         push = Push::new().p(part_b.addr).p(att_b.addr).p(tick.addr).p(gate.addr)
@@ -3289,9 +3652,10 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
             .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part_u.addr)
             .p(tick.addr).p(tail_s.addr).p(f.page_bytes as u64).p(f.slot_off as u64)
             .p(seal_s.addr).p(sel.addr).p(uhead.addr)
+            .p(0u64).p(0u64) // L-041: qc_meta / qc_data - cache off in this fixture
             .u(NMAX as u32).u(slot as u32).u(40).u(1056).u(nblk).u(0).u(nch_cap as u32).u(16)
             .u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32).u(n as u32).f(scale);
-        assert_eq!(push.0.len(), 148, "attn_qsa_u push layout");
+        assert_eq!(push.0.len(), 164, "attn_qsa_u push layout");
         rec.dispatch_indirect(g, &pua, &push, &qargs);
         let pw = g.pipe("attn_qsa", &spec)?;
         rec.dispatch(g, &pw, &qsa_push(0, 0, nch_cap as u32, uhead.addr), (WCH as u32, 8, n as u32));
@@ -4299,6 +4663,24 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         fails += bad;
 
 
+    }
+
+    // 3a1b) L-041: the GPU-resident QSA block VRAM cache (docs/plans Rev 2): miss-mode parity +
+    // counters + epoch gate on the block and KVarN recipes (1200-token streams, full sel lists),
+    // then the forced-collision X / Y / X sequence pinning LRU evictions and visit overflow drops.
+    for (kf, vf, collide) in [(2u32, 2u32, false), (14u32, 14u32, false), (2u32, 2u32, true)] {
+        let (nk, base) = if collide { (2080usize, 2030usize) } else { (1200usize, 1150usize) };
+        let mut f = mk_fix_at(kf, vf, if kf < 12 { kf } else { 7 }, if kf < 12 { vf } else { 7 }, 1, seed, nk, base, 2048);
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let pool_s = arena.alloc(g, f.pool.len())?;
+        pool_s.write(0, &f.pool);
+        let tail_s = arena.alloc(g, f.tail.len() * 2)?;
+        tail_s.write(0, &f.tail);
+        let bkv_s = arena.alloc(g, f.bkv.len())?;
+        bkv_s.write(0, &f.bkv);
+        let bad = qsa_cache_case(g, arena, &mut f, &pool_s, &tail_s, &bkv_s, collide)?;
+        fails += bad;
+        eprintln!("{:9} k{kf}/v{vf} collide={collide} mismatches {} {}", "qsa_cache", bad, if bad == 0 { "ok" } else { "FAIL" });
     }
 
     // 3a2) L-021c: qsa_sel's first histogram visit (nblk_g = 513) must never emit the tail quad's

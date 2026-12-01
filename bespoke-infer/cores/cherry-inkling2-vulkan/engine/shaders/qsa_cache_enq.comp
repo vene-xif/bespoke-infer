@@ -1,0 +1,58 @@
+#version 460
+// L-041 QSA block VRAM cache, request enqueue (spec 5.2): one thread per (row, sel entry) of this
+// visit's sel[] walk - the very list attn_qsa / attn_qsa_u gather in the next dispatches, so the
+// union arm (blocks = union of rows) is covered by construction and duplicate ids (two verify rows
+// sharing a block) resolve as a hit in the fill.
+// Row guard EXACTLY like qsa_sel.comp: iterate over tick_n(tick) rows and cap at ncap - a stale
+// RowDesc past n would hand the fill a dead page table (device fault), not just garbage data.
+// Cacheable set (spec 1.5): a selected block below the exact qsa_sel candidate bound (window
+// blocks never compete), below nblk_g, fully sealed (`4b + 3 < sealed_eff`, with the attn_qsa
+// substitution sealed_eff = KVarN ? sealed[res][slot] : row_base - without it block-format slots
+// could never cache), and NOT tile 0 of a KVarN slot (b < 32: tile 0 is pinned in the tail ring,
+// its pool cells were never written; block-format pool tile 0 is real data and caches normally).
+// Publication order (Rev-1 finding 8, fixed): the request payload is stored, fenced by
+// memoryBarrierBuffer, and only then linked into the per-set chain by the release-mode
+// atomicExchange on the coherent GU32 head (the router_fused RMW pattern). Correctness across the
+// chain rests on the full device barrier Rec::dispatch emits between enq and fill - never group them.
+// scoped release RMW on the chain heads (router_fused.comp's pattern; the extension must precede
+// the includes, which carry declarations)
+#extension GL_KHR_memory_scope_semantics : require
+#include "qsa_cache.glsl"
+
+layout(local_size_x = 256) in;
+struct QcReq { uint block; uint row_sel; uint next; };   // row_sel = (r << 24) | j; next = chain link (0 = end)
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer QCREQ { QcReq v[]; };
+layout(push_constant, scalar) uniform P {
+    uint64_t sel, req, head, tick, sealed;
+    uint nblk, kstride, nsel, slot, ncap, sets;
+} p;
+// window exclusion / exact window, identical to qsa_score / qsa_sel / attn_qsa (no kv.glsl include:
+// its spec ids 0..3 are KQ/VQ/KVB/VVB - Rev-1 finding 15 avoided by this constant layout)
+layout(constant_id = 0) const uint EXQW = 1u;
+layout(constant_id = 1) const uint QW = 1024u;
+// the visit's full-slot pool format touches KVarN (kfull >= 12 || vfull >= 12): tile 0 is tail-pinned
+// and `sealed` is the BAR frontier (spec 5.1: the engine derives it, the shader just specializes)
+layout(constant_id = 2) const uint KVN = 0u;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint nrow = tick_n(p.tick);
+    if (i >= nrow * p.nsel || i >= p.ncap * p.nsel) return;   // tick_n first, then the bucket cap (qsa_sel guard)
+    const uint r = i / p.nsel, j = i - r * p.nsel;
+    const int b = GI32(p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(p.kstride) * 4ul).v[j];
+    if (b < 0) return;                                        // the -1 pad qsa_sel writes past n_sel
+    const uint pos = row_pos(p.tick, r);
+    const uint nblk_g = min((pos + 1u) >> 2, p.nblk);
+    const uint kme = EXQW != 0u && pos + 1u > QW ? (pos + 1u - QW) & ~31u : 0u;
+    const uint ncand = EXQW != 0u ? min(kme >> 2u, nblk_g) : nblk_g;
+    if (uint(b) >= ncand || uint(b) >= nblk_g) return;
+    const uint res = row_seq(p.tick, r);
+    const uint sealed_eff = KVN != 0u ? GU32(p.sealed).v[res * 8u + p.slot] : row_base(p.tick, r);
+    if (4u * uint(b) + 3u >= sealed_eff) return;              // not fully sealed (tiles are 128-aligned)
+    if (KVN != 0u && uint(b) < 32u) return;                   // tile 0: the pool cells hold garbage
+    const uint set = qc_hash(res * 8u + p.slot, uint(b)) % p.sets;
+    QCREQ(p.req).v[i] = QcReq(uint(b), (r << 24) | j, 0u);    // entry i is this thread's alone
+    memoryBarrierBuffer();                                    // payload visible before the link
+    const uint prev = atomicExchange(GU32(p.head).v[set], i + 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+    QCREQ(p.req).v[i].next = prev;                            // 0 = end of chain; head value is idx + 1
+}

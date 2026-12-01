@@ -4,10 +4,12 @@
 // every active row from LDS. Rows must share one sequence (host gate): block ids then address the
 // same page table / tail / batch cells. The exact recent window remains the per-row attn_qsa pass.
 #include "kv.glsl"
+#include "qsa_cache.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t q, tab, bkv, base, part, tick, tail, page_bytes, slot_off, sealed, sel, uhead;
+    uint64_t qc_meta, qc_data;   // L-041 cache tags / payloads (0 when the cache is off - never dereferenced then)
     uint nmax, slot, nsw, ring, nblk, kstride, nch, extent, tail_cap, tslot, tres;
     uint nrow;
     float scale;
@@ -16,6 +18,13 @@ layout(constant_id = 4) const uint UC = 32u;
 layout(constant_id = 5) const uint NSUB = 4u;
 // exact recent window in tokens (CHERRY_QSA_QW): identical to qsa_score.comp / attn_qsa.comp
 layout(constant_id = 6) const uint QW = 1024u;
+// L-041 GPU-resident block VRAM cache (qsa_cache.glsl; attn_qsa.comp's comment): QCACHE = 0
+// dead-strips every lookup (cache-off byte-equivalence, spec 1.9); set count + stats address ride
+// spec constants because replayed CBs freeze their 164 B push (1.2 / 5.4).
+layout(constant_id = 7) const uint QCACHE = 0u;
+layout(constant_id = 8) const uint QC_SETS = 128u;
+layout(constant_id = 9) const uint QCS_LO = 0u;
+layout(constant_id = 10) const uint QCS_HI = 0u;
 #define NK (4u * UC)
 
 shared vec4  QS[4][3][32];        // 6144 B
@@ -88,7 +97,36 @@ void main() {
             for (uint r = 0u; r < 4u; ++r)
                 for (uint h = 0u; h < 3u; ++h) d[r][h] = 0.0;
             bool ok = true;
-            if (key >= 128u && key < sealed && kvn_fmt(KQ)) {
+            // L-041: cached block hit (attn_qsa.comp's comment; the union rows share one sequence
+            // - host gate - so ra's RowDesc carries every active row's epoch). One lookup covers
+            // the K dots for all rows AND the V staging below (qset / qway replay the way).
+            bool qhit = false;
+            uint qset = 0u;
+            uint qway = 0u;
+            const uint64_t qcs = uint64_t(QCS_LO) | (uint64_t(QCS_HI) << 32);
+            if (QCACHE != 0u && 4u * (key >> 2u) + 3u < sealed && (!kvn_fmt(KQ) || (key >> 2u) >= 32u)) {
+                const uint slot_id = row_seq(p.tick, ra) * 8u + p.slot;
+                qset = qc_hash(slot_id, key >> 2u) % QC_SETS;
+                const int qw = qc_lookup(p.qc_meta, qset, row_epoch(p.tick, ra), qc_tag_lo(slot_id, key >> 2u));
+                if (qw >= 0) {
+                    qhit = true;
+                    qway = uint(qw);
+                    if (g == 0u) qc_stat(qcs, 2u, 1u);   // hits_keys: once per (chunk, key), head group only
+                    const uint64_t krow = p.qc_data + (uint64_t(qset) * QC_WAYS + uint64_t(qway)) * QC_WAY_BYTES +
+                        uint64_t(g) * 1024ul + uint64_t(key & 3u) * 256ul;
+                    for (uint l = 0u; l < 16u; ++l) {   // tail-cell layout, same dot order as the tail branch
+                        float v[8];
+                        tail_row8(krow, l, v);
+                        vec4 a = vec4(v[0], v[1], v[2], v[3]), bb = vec4(v[4], v[5], v[6], v[7]);
+                        for (uint r = 0u; r < nrow; ++r) if (((amask >> r) & 1u) != 0u) {
+                            d[r][0] += dot(a, QS[r][0][2u * l]) + dot(bb, QS[r][0][2u * l + 1u]);
+                            d[r][1] += dot(a, QS[r][1][2u * l]) + dot(bb, QS[r][1][2u * l + 1u]);
+                            d[r][2] += dot(a, QS[r][2][2u * l]) + dot(bb, QS[r][2][2u * l + 1u]);
+                        }
+                    }
+                } else if (g == 0u) qc_stat(qcs, 3u, 1u);   // misses_keys
+            }
+            if (!qhit && key >= 128u && key < sealed && kvn_fmt(KQ)) {
                 // L-039c axis hoist (identical to attn_qsa.comp): cb and the row's Ck gauge are
                 // per-key constants, fetched once instead of inside every kvn_row8 call of the
                 // 16-iteration dim loop; values, multiplies and dot order unchanged (bit-identical).
@@ -116,7 +154,7 @@ void main() {
                         d[r][2] += dot(a, QS[r][2][2u * l]) + dot(bb, QS[r][2][2u * l + 1u]);
                     }
                 }
-            } else if (kvn_fmt(KQ) && key < base_a) {
+            } else if (!qhit && kvn_fmt(KQ) && key < base_a) {  // no exact-path double-count on a hit
                 uint64_t tr = tail_row(row_seq(p.tick, ra), 0u, g, key);
                 for (uint l = 0u; l < 16u; ++l) {
                     float v[8]; tail_row8(tr, l, v);
@@ -127,7 +165,7 @@ void main() {
                         d[r][2] += dot(a, QS[r][2][2u * l]) + dot(bb, QS[r][2][2u * l + 1u]);
                     }
                 }
-            } else {
+            } else if (!qhit) {                                  // ditto for the pool / batch path
                 uint64_t kpl; uint cap, idx;
                 if (key < base_a) {
                     cache_loc(cc, pt, rs, 0u, key, kpl, cap, idx);
@@ -207,7 +245,12 @@ void main() {
             }
             if (!ok) amask = 0u;
             if (amask != 0u) {
-                if (key >= 128u && key < sealed && kvn_fmt(VQ)) {
+                if (qhit) {
+                    // L-041: the V way payload (tail-cell layout at +QC_PLANE_BYTES): mode-1 reader
+                    VAD[j] = p.qc_data + (uint64_t(qset) * QC_WAYS + uint64_t(qway)) * QC_WAY_BYTES + QC_PLANE_BYTES +
+                        uint64_t(g) * 1024ul + uint64_t(key & 3u) * 256ul;
+                    VSC[j] = 1u << 30;
+                } else if (key >= 128u && key < sealed && kvn_fmt(VQ)) {
                     VAD[j] = kvn_tile(cc, pt, 1u, key, g); VSC[j] = 2u << 30;
                 } else if (kvn_fmt(VQ) && key < base_a && p.tail_cap != 0u) {
                     VAD[j] = tail_row(row_seq(p.tick, ra), 1u, g, key); VSC[j] = 1u << 30;

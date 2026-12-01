@@ -280,6 +280,10 @@ pub struct Kv {
     /// the LRU idle sequence's snapshots are dropped (one conversation's snapshots are ~5-20 MiB).
     pub dsnap_bytes: usize,
     pub dsnap_cap: usize,
+    /// L-041: the QSA block-cache epochs, shared with the Engine (Some iff the block cache is on).
+    /// `drop_seq` has no `&Engine` to call `qsa_cache_bump` through, so it invalidates the recycled
+    /// resident slot (whose slot_id keys the cache tags) through this clone.
+    qepoch: Option<std::rc::Rc<crate::engine::QsaEpoch>>,
     next_gen: u64,
 }
 
@@ -316,6 +320,8 @@ impl Kv {
             state_cap: state_cap_from_env(state_slots),
             dsnap_bytes: 0,
             dsnap_cap: std::env::var("CHERRY_DSNAP_TOTAL_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024) << 20,
+            // L-041: clone of the engine's shared epoch cells (None = block cache off)
+            qepoch: e.borrow().card.qepoch.clone(),
             next_gen: 1,
         })
     }
@@ -441,6 +447,11 @@ impl Kv {
             }
             if let Some(r) = s.res {
                 self.res_owner[r] = None;
+                // L-041: this resident slot's id keys cache tags; the next owner must not inherit
+                // the dropped sequence's cells (shared Rc: drop_seq has no Engine borrow)
+                if let Some(q) = &self.qepoch {
+                    q.bump(r);
+                }
             }
             for c in s.ckpts {
                 if let Some(d) = c.dsnap {
@@ -643,6 +654,9 @@ impl Kv {
         // the stream revisits those positions; same staleness rule as the L-009 metadata below)
         if let Some(r) = s.res {
             e.qsa_advance(r, len as u32);
+            // L-041: the truncated positions regenerate their pool cells (and the sealed frontiers
+            // drop with the snapshot restores that follow): everything cached at the old epoch dies
+            e.qsa_cache_bump(r);
         }
         // L-009: sparse block metadata covering positions >= len is stale (their pool cells get rewritten);
         // blocks fully below len hold unchanged tokens
@@ -767,6 +781,8 @@ impl Kv {
     }
 
     /// Make sure sequence `i` has pages for positions up to `len` (exclusive).
+    /// L-041 (invariant 6): appending pages must NEVER bump the cache epoch - the whole design rests
+    /// on appends only ever writing cells above the sealed frontier, which no tag can name yet.
     pub fn reserve(&mut self, e: &Engine, i: usize, len: usize) -> Result<()> {
         let need = len.div_ceil(PAGE);
         ensure!(need <= MAXPAGES, "context limit: {len} tokens exceeds {} per sequence", MAXPAGES * PAGE);
@@ -1006,6 +1022,9 @@ impl Kv {
         self.res_owner[r] = Some(i);
         self.seq_mut(i).res = Some(r);
         e.set_pages(r, &self.seq(i).pages);
+        // L-041: the slot now answers for a different page set (or a recycled slot answers for this
+        // sequence): the previous epoch's cells must not match - fork / unpark ride through here too
+        e.qsa_cache_bump(r);
         // (a brand-new sequence's zeroing is the caller's job: `Engine::reset_res`)
         // L-009: a (re)attached non-empty sequence owns the pool cells below its length: block metadata for
         // the full blocks below it is valid; anything beyond must be (re)written as the sequence grows
@@ -1044,6 +1063,9 @@ impl Kv {
         self.drop_short_ckpts(i);
         self.seq_mut(i).res = None;
         self.res_owner[r] = None;
+        // L-041: the resident slot leaves this sequence's ownership: bump so its cache cells die with
+        // the hand-off (attach bumps on the next owner too; belt and braces per the bookkeeping table)
+        e.qsa_cache_bump(r);
         Ok(true)
     }
 
@@ -1174,6 +1196,8 @@ impl Kv {
         self.drop_short_ckpts(i);
         self.seq_mut(i).res = None;
         self.res_owner[r] = None;
+        // L-041: park releases the resident slot (unpark re-attaches through attach's bump anyway)
+        e.qsa_cache_bump(r);
         Ok(true)
     }
 

@@ -1043,7 +1043,34 @@ pub struct Sparse {
 }
 
 /// sparse decode batches stay at most this many rows (spec-2 verify batches reach 8; larger batches run dense)
-const SPARSE_ROWS: usize = 8;
+pub(crate) const SPARSE_ROWS: usize = 8;
+
+/// L-041: host-side epoch counters for the QSA block cache (qsa_cache.glsl): RowDesc word 8 carries
+/// `v[res]` into every recorded dispatch; a cache tag must equal it to serve. A bump invalidates
+/// everything the cache holds for that resident sequence; when the count wraps the host zeroes the
+/// whole tag pool before the next tick ships (write_tick), so the pool never stores epoch 0 or
+/// 0xFFFFFFFF. All-zero (`None` card field) = the cache is off: word 8 stays 0, nothing reads it.
+pub struct QsaEpoch {
+    v: Vec<std::cell::Cell<u32>>,
+    wrap: std::cell::Cell<bool>,
+}
+
+impl QsaEpoch {
+    /// Invalidate everything cached for `res`: epoch + 1; at the top of the range restart at 1 and
+    /// raise the zero-the-pool flag (write_tick zeroes the tag pool before shipping the tick).
+    pub fn bump(&self, res: usize) {
+        if self.v[res].get() >= 0xFFFF_FFFE {
+            self.v[res].set(1);
+            self.wrap.set(true);
+        } else {
+            self.v[res].set(self.v[res].get() + 1);
+        }
+    }
+
+    pub fn get(&self, res: usize) -> u32 {
+        self.v[res].get()
+    }
+}
 
 pub struct Card {
     pub kvf: KvCfg,
@@ -1104,6 +1131,9 @@ pub struct Card {
     /// per resident slot: sticky "the block-key stream has a hole" (cold attach, a dense pass in a
     /// mixed batch): the slot runs dense attention until its sequence restarts at position 0
     pub qsa_disarmed: Vec<std::cell::Cell<bool>>,
+    /// L-041: QSA block-cache epochs (RowDesc word 8), Some iff the block cache is on. Shared Rc:
+    /// Kv::drop_seq invalidates a recycled resident slot through it without borrowing the Engine.
+    pub qepoch: Option<std::rc::Rc<QsaEpoch>>,
     /// L-010: vision tower (mmproj in pinned RAM, streamed through the scratch buffers; present iff an mmproj
     /// was configured). Runs only while no text pass is in flight (single worker thread).
     pub vision: Option<crate::vision::Vision>,
@@ -1557,7 +1587,26 @@ impl Card {
                     if ram_kv { "unexpected ram-kv shrink" } else { "VRAM pool fit" }, qsa_ctx
                 );
             }
-            let q = crate::qsa::Qsa::new(&g, &mut scratch, &host, nres, qsa_ctx, *qcfg)?;
+            // L-041: the block VRAM cache rides --ram-kv only (its whole point is keeping host-pool
+            // PCIe reads off the decode steps; a VRAM pool is already on-chip). A MIB > 0 without
+            // --ram-kv is reported and ignored - the VRAM-fit arithmetic then stays identical to a
+            // cache-less boot. The stats block is BAR (host-visible): the --probe qsa arm reads it
+            // after the fence without a readback dispatch.
+            let qc_stats = if qcfg.cache_mib > 0 && ram_kv {
+                Some(bar.alloc(&g, 64)?)
+            } else {
+                if qcfg.cache_mib > 0 {
+                    eprintln!("{}: qsa cache: CHERRY_QSA_CACHE_MIB={} ignored (needs --ram-kv)", g.name, qcfg.cache_mib);
+                }
+                None
+            };
+            let q = crate::qsa::Qsa::new(&g, &mut scratch, &host, nres, qsa_ctx, *qcfg, qc_stats)?;
+            if let Some(qc) = q.qcache.as_ref() {
+                eprintln!(
+                    "{}: qsa: cache {} MiB, {} sets x 8 ways, f16 payload ({:.1}x K={}/layer, shared across res), epoch in RowDesc w8",
+                    g.name, qcfg.cache_mib, qc.sets, qc.sets as f64 / qcfg.kblk as f64, qcfg.kblk
+                );
+            }
             eprintln!(
                 "{}: qsa: {} (8 indexers, {qsa_ctx} tok cache: {} MiB), budget {:?} blocks (stride {}, union cap {}), local {}, sink {}, qw {}",
                 g.name, path.display(), crate::qsa::Qsa::cache_bytes(nres, qsa_ctx, qcfg) >> 20,
@@ -1631,8 +1680,12 @@ impl Card {
             fences.push(g.fence()?);
         }
         let tune = std::cell::RefCell::new(crate::tune::Tune::load(&g.pci));
+        // L-041: epochs count from 1 with the cache on (a 0 epoch matches nothing: tag words are
+        // zero-invalid at boot); absent = off, RowDesc word 8 stays a declared-unused 0.
+        let qepoch = qsa.as_ref().and_then(|q| q.qcache.as_ref()).map(|_| std::rc::Rc::new(QsaEpoch { v: (0..nres).map(|_| std::cell::Cell::new(1)).collect(), wrap: std::cell::Cell::new(false) }));
         Ok(Card { kvf, page_bytes, slot_off, tail, tail_cap, sealed, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default(), draft, tap_dump: None, tap_dump_on: std::cell::Cell::new(false), dcache: Default::default(), sparse, sparse_on: std::cell::Cell::new(sp_on), sparse_ctx,
-            qsa, qsa_on: std::cell::Cell::new(true), ram: std::cell::Cell::new(if ram_kv { pool.addr } else { 0 }), ram_host: Default::default(), qsa_frontier: (0..nres).map(|_| std::cell::Cell::new(0)).collect(), qsa_disarmed: (0..nres).map(|_| std::cell::Cell::new(false)).collect(), vision, emb_tab: None, embarena: None, cb_retire: vec![], emb_row_bytes: 0 })
+            qsa, qsa_on: std::cell::Cell::new(true), ram: std::cell::Cell::new(if ram_kv { pool.addr } else { 0 }), ram_host: Default::default(), qsa_frontier: (0..nres).map(|_| std::cell::Cell::new(0)).collect(), qsa_disarmed: (0..nres).map(|_| std::cell::Cell::new(false)).collect(), qepoch,
+            vision, emb_tab: None, embarena: None, cb_retire: vec![], emb_row_bytes: 0 })
 }
 
     /// the pool base every attention/commit/seal visit pushes: the VRAM pool, or once
@@ -2669,6 +2722,9 @@ impl Engine {
         if self.card.qsa.is_some() && res < self.card.nres {
             self.card.qsa_frontier[res].set(0);
             self.card.qsa_disarmed[res].set(false);
+            // L-041: a recycled resident slot must answer nothing from the previous sequence
+            // (same slot_id keys the cache; the new sequence's page table is fresh garbage)
+            self.qsa_cache_bump(res);
         }
         let c = &self.card;
         let g = &c.g;
@@ -2708,7 +2764,29 @@ impl Engine {
     /// Fill the tick block of microbatch slot `m` and the batch's embeddings.
     fn write_tick(&mut self, m: usize, b: &Batch, dev_emb: bool, spec: u8) -> Result<(u32, u32)> {
         let n = b.rows.len();
-        ensure!(n > 0 && n <= NMAX && b.outs.len() <= NOUT, "batch of {n} rows / {} outputs", b.outs.len());
+        ensure!(n > 0 && n <= NMAX && b.outs.len() <= NOUT, "batch of {n} rows / {} outputs", b.rows.len());
+        // L-041 epoch wrap: some resident stream's cache epoch restarted at 1 - zero the tag pool
+        // BEFORE this tick ships (every in-flight recorded CB reads its epoch from the tick block,
+        // and a stale pre-wrap tag could otherwise match the re-used epoch value). Ordered by
+        // construction: this CB rides cq ahead of any visit CB built from this tick.
+        if let Some(q) = self.card.qepoch.as_ref() {
+            if q.wrap.replace(false) {
+                if let Some(qc) = self.card.qsa.as_ref().and_then(|q| q.qcache.as_ref()) {
+                    let g = &self.card.g;
+                    let mut rec = Rec::new(g, false)?;
+                    rec.begin(g, false)?;
+                    unsafe { g.device.cmd_fill_buffer(rec.cb, qc.meta.buf, qc.meta.off as u64, qc.meta.bytes as u64, 0) };
+                    rec.end(g)?;
+                    let f = g.fence()?;
+                    gpu::submit(g, g.cq, rec.cb, f)?;
+                    gpu::wait(g, f, 0)?;
+                    unsafe {
+                        g.device.destroy_fence(f, None);
+                        g.device.free_command_buffers(g.pool, &[rec.cb]);
+                    }
+                }
+            }
+        }
         let mut w = vec![0u32; TICK_WORDS];
         w[0] = n as u32;
         w[2] = b.outs.len() as u32;
@@ -2736,6 +2814,10 @@ impl Engine {
                 w[o + 3] = i as u32;
                 w[o + 4] = (j - i) as u32;
                 w[o + 7] = res as u32;
+                // L-041: RowDesc word 8 = the resident stream's QSA block-cache epoch. EVERY
+                // per-visit value must come from the tick block (recorded CBs replay frozen pushes),
+                // and the recorded enq / fill / attn_qsa / attn_qsa_u dispatches read it there.
+                w[o + 8] = self.card.qepoch.as_ref().map_or(0, |q| q.get(res));
             }
             i = j;
         }
@@ -3090,6 +3172,18 @@ impl Engine {
             Kind::Swa(i) => (1u32, i as u32, c.rings.addr, 1u32, hp.window as u32),
         };
         let so = if kind == 0u32 { c.slot_off[slot as usize] as u64 } else { 0 };
+        // L-041: this visit's block-cache handles (spec 5.4): the two addresses grow the attn_qsa /
+        // attn_qsa_u pushes, the set count is the hash modulus and the stats address the probe
+        // counter block - the latter three ride pipe SPEC constants (recorded CBs freeze pushes;
+        // all are constant per replay key). Off = all zeros + QCACHE 0: dead-stripped, and the
+        // pipeline is bit-identical to the pre-cache engine (invariant 9).
+        let (qcm, qcd, qc_sets, qc_on, qc_slo, qc_shi) = c
+            .qsa
+            .as_ref()
+            .and_then(|q| q.qcache.as_ref())
+            .map_or((0u64, 0u64, 0u32, 0u32, 0u32, 0u32), |qc| {
+                (qc.meta.addr, qc.data.addr, qc.sets, 1, (qc.stats.addr & 0xFFFF_FFFF) as u32, (qc.stats.addr >> 32) as u32)
+            });
         // L-009: training-free sparse attention at depth. Decode batches (attn3 path) with rows <= SPARSE_ROWS
         // over a paged non-KVarN full slot with no tail ring: score the 32-key blocks below the mid boundary
         // (metadata committed by sparse_meta_after after earlier passes), pick the top-K with the deterministic
@@ -3187,6 +3281,54 @@ impl Engine {
                 let push = Push::new().p(sco).p(qs.sel.addr).p(k.tick).u(qs.nblk).u(ki).u(qs.cfg.kblk).u(i as u32).u(ncap);
                 assert_eq!(push.0.len(), 44, "qsa_sel push layout");
                 rec.dispatch(g, &pl, &push, (k.n as u32, 1, 1));
+                // L-041: the block-cache pass for this visit (qsa_cache.glsl). enq turns the sel[]
+                // entries the two attention kernels are about to walk into per-set request chains
+                // (payload store, memoryBarrierBuffer, release exchange - Rev-1 finding 8); fill
+                // consumes the chains - one workgroup per set, the sole writer of its tags / stamps
+                // / payload this dispatch - and repacks the blocks as trunc16-f16 behind epoch tags.
+                // Both sit OUTSIDE any group, so Rec::dispatch puts a full device barrier on each:
+                // sel -> enq read, enq payload -> fill read, fill payload/tag -> attn tag lookup.
+                // Never group them with each other or with the attn dispatches (device scope).
+                if let Some(qc) = qs.qcache.as_ref() {
+                    // tile-0 exclusion (spec 5.1): if EITHER plane of this visit's full slot is
+                    // KVarN, tile 0 of the pair is tail-pinned and its pool cells were never
+                    // written - block b < 32 must not request for BOTH planes (the fill writes a
+                    // whole 2-plane line; a mixed KQ<12 / VQ>=12 recipe with b < 32 would pack a
+                    // garbage V plane). Tags stay self-authoritative for the attn-side KQ guard.
+                    let kvarn = (c.kvf.kfull[i] >= 12 || c.kvf.vfull[i] >= 12) as u32;
+                    let pqc = g.pipe("qsa_cache_enq", &[exq, qw, kvarn])?;
+                    let pushq = Push::new()
+                        .p(qs.sel.addr)
+                        .p(qc.req.addr)
+                        .p(qc.head.addr)
+                        .p(k.tick)
+                        .p(c.sealed.addr)
+                        .u(qs.nblk)
+                        .u(qs.cfg.kblk)
+                        .u(ki)
+                        .u(i as u32)
+                        .u(ncap)
+                        .u(qc.sets);
+                    assert_eq!(pushq.0.len(), 64, "qsa_cache_enq push layout");
+                    rec.dispatch(g, &pqc, &pushq, (((k.n as u32) * ki).div_ceil(256), 1, 1));
+                    let pcf = g.pipe("qsa_cache_fill", &sp)?;
+                    let pushf = Push::new()
+                        .p(qc.req.addr)
+                        .p(qc.head.addr)
+                        .p(qc.meta.addr)
+                        .p(qc.data.addr)
+                        .p(k.tick)
+                        .p(c.sealed.addr)
+                        .p(base)
+                        .p(c.page_bytes as u64)
+                        .p(so)
+                        .p(qc.stats.addr)
+                        .u(qc.sets)
+                        .u(qs.nblk)
+                        .u(i as u32);
+                    assert_eq!(pushf.0.len(), 92, "qsa_cache_fill push layout");
+                    rec.dispatch(g, &pcf, &pushf, (qc.sets, 1, 1));
+                }
                 qsel = qs.sel.addr;
                 qs_uhead = qs.uhead.addr;
                 qstride = qs.cfg.kblk;
@@ -3203,17 +3345,18 @@ impl Engine {
                     assert_eq!(pushu.0.len(), 52, "qsa_union push layout");
                     rec.dispatch(g, &pu, &pushu, (1, 1, 1));
                     rec.barrier(g);
-                    let pua = g.pipe("attn_qsa_u", &[sp[0], sp[1], sp[2], sp[3], 32, 4, qw])?;
+                    let pua = g.pipe("attn_qsa_u", &[sp[0], sp[1], sp[2], sp[3], 32, 4, qw, qc_on, qc_sets, qc_slo, qc_shi])?;
                     let pusha = Push::new()
                         .p(b.q.addr).p(b.tab.addr).p(b.bkv.addr).p(base).p(b.part.addr)
                         .p(k.tick).p(c.tail.addr).p(c.page_bytes as u64).p(so)
                         .p(c.sealed.addr).p(qsel).p(qs.uhead.addr)
+                        .p(qcm).p(qcd)
                         .u(NMAX as u32).u(slot).u(40).u(RING as u32).u(qs.nblk).u(0).u(nch_cap)
                         .u(hp.extent as u32).u(c.tail_cap as u32)
                         .u(if ts == usize::MAX { 0 } else { ts as u32 })
                         .u((c.kvf.ntslots() * 2 * c.tail_cap * 2048) as u32)
                         .u(k.n as u32).f(1.0 / (hp.hd as f32).sqrt());
-                    assert_eq!(pusha.0.len(), 148, "attn_qsa_u push layout");
+                    assert_eq!(pusha.0.len(), 164, "attn_qsa_u push layout");
                     rec.dispatch_indirect(g, &pua, &pusha, &qs.qargs);
                     qattn = nch_cap;
                 } else {
@@ -3323,6 +3466,8 @@ impl Engine {
                     .p(so)
                     .p(c.sealed.addr)
                     .p(qsel)
+                    .p(qcm)
+                    .p(qcd)
                     .u(NMAX as u32)
                     .u(slot)
                     .u(40)
@@ -3338,10 +3483,10 @@ impl Engine {
                     .f(1.0 / (hp.hd as f32).sqrt())
                     .u(0) // pad: keeps uhead 8-byte aligned
                     .p(uhead);
-                assert_eq!(push.0.len(), 152, "attn_qsa push layout");
+                assert_eq!(push.0.len(), 168, "attn_qsa push layout");
                 push
             };
-            let pq = g.pipe("attn_qsa", &[sp[0], sp[1], sp[2], sp[3], 512, 4, qw])?;
+            let pq = g.pipe("attn_qsa", &[sp[0], sp[1], sp[2], sp[3], 512, 4, qw, qc_on, qc_sets, qc_slo, qc_shi])?;
             if qunion {
                 // kstride = 0 selects exactly the recent window; uhead supplies its nu chunk offset.
                 let pushw = qsa_push(0, 0, qattn, qs_uhead);
@@ -4691,6 +4836,56 @@ impl Engine {
         }
     }
 
+    /// L-041: invalidate everything the QSA block cache holds for resident stream `res`: bump the
+    /// epoch cell write_tick copies into RowDesc word 8 - every dispatch recorded from the next
+    /// tick on sees a new epoch, so tags carrying the old one stop answering (a bump, not an erase:
+    /// stale ways simply stop matching, victims get reused by the ordinary stamp order).
+    /// Call sites (spec 5.5): every host event that can rewrite / recycle / re-map pool cells a
+    /// tag still names - truncate/rollback, snapshot restores, attach/detach/park/drop of a
+    /// resident slot, reset_res, bench reseal. Append-only events (qsa_advance, reserve, seal
+    /// progress) never bump: pool cells below a slot's sealed frontier keep their content.
+    /// No-op when the cache is off (no epoch cells).
+    pub fn qsa_cache_bump(&self, res: usize) {
+        if let Some(q) = &self.card.qepoch {
+            if res < self.card.nres {
+                q.bump(res);
+            }
+        }
+    }
+
+    /// L-041: the cache counters (BAR, coherent after the step's fence - the same read discipline
+    /// as qsa_sel_read): {visits, enq, hits_keys, misses_keys, fills, evictions, overflow_nodes,
+    /// aux}. `None` = the cache is off. Best-effort u64 (per-word carry; probe-only counters).
+    pub fn qsa_cache_stats(&self) -> Option<[u64; 8]> {
+        let qc = self.card.qsa.as_ref()?.qcache.as_ref()?;
+        let w = qc.stats.read::<u32>(0, 16);
+        let mut o = [0u64; 8];
+        for (i, v) in o.iter_mut().enumerate() {
+            *v = (w[2 * i] as u64) | ((w[2 * i + 1] as u64) << 32);
+        }
+        Some(o)
+    }
+
+    /// L-041: host-pool bytes a single cache hit saves, averaged over the eight full-slot recipes:
+    /// the K+V cell bytes a key costs on the miss path (block formats: data + scale per kvh;
+    /// KVarN: code planes + axis amortization 8 * (16 * (bits - 10) + 8) - KVarN4 lands at the
+    /// spec's 1152 B/key, bf16 at 4096 B/key). The probe prints `hits * this` as PCIe avoided.
+    pub fn qsa_cache_key_bytes(&self) -> Option<usize> {
+        if self.card.qsa.as_ref()?.qcache.is_none() {
+            return None;
+        }
+        let per = |f: u32| {
+            if f >= 12 {
+                8 * (16 * (f as usize - 10) + 8)
+            } else {
+                8 * (fmt_cell(f) + fmt_sb(f))
+            }
+        };
+        let kvf = &self.card.kvf;
+        let sum: usize = (0..8).map(|s| per(kvf.kfull[s]) + per(kvf.vfull[s])).sum();
+        Some(sum / 8)
+    }
+
     /// L-021: the indexer stream state of resident slot `res`: next expected position and armed flag.
     pub fn qsa_stream(&self, res: usize) -> (u32, bool) {
         if self.card.qsa.is_some() && res < self.card.nres {
@@ -4797,6 +4992,9 @@ impl Engine {
         self.submit_rec(&mut rec)?;
         self.card.qsa_frontier[res].set(snap.pos as u32);
         self.card.qsa_disarmed[res].set(false);
+        // L-041: a re-arm may re-map the slot's pages to the snapshot's page set (attach does the
+        // same bump; keeping it here too means no re-arm path can serve pre-restore cells)
+        self.qsa_cache_bump(res);
         if std::env::var("CHERRY_QSA_LOG").is_ok() {
             eprintln!("qsa: res {res} re-armed from a {}-token snapshot", snap.pos);
         }
@@ -4864,6 +5062,9 @@ impl Engine {
     pub fn qsa_disarm(&self, res: usize) {
         if self.card.qsa.is_some() && res < self.card.nres {
             self.card.qsa_disarmed[res].set(true);
+            // L-041: disarm precedes state moves whose pages may be rewritten before the re-arm
+            // (dense passes ignore the cache, but the cells must not survive to the re-armed stream)
+            self.qsa_cache_bump(res);
         }
     }
 
@@ -5538,6 +5739,11 @@ impl Engine {
     pub fn preseal_for_bench(&self, res: usize, depth: u32) {
         let hi = ((depth as usize - self.card.kvf.seal_lag.min(depth as usize)) / 128 * 128) as u32;
         self.card.sealed.write(res * 8, &[hi; 8]);
+        // L-041 (invariant 22): a synthetic frontier over never-written (zero) pages must not let
+        // the cache serve cells filled under a real frontier of this slot: bump, fill on zero pages,
+        // bump again after the real pass - the bench harness bumps via the same entry point, and
+        // reseal is exactly the "sealed lowered / cells rewritten" event in the bookkeeping table.
+        self.qsa_cache_bump(res);
     }
 
     /// Attaches speculation to resident slot `res` at `dlen` committed positions: valid only when every position
@@ -6276,6 +6482,9 @@ impl Engine {
         }
         self.submit_rec(&mut rec)?;
         c.sealed.write(res * 8, &snap.sealed);
+        // L-041: a state restore lowers the sealed frontiers (cells that answered as pool tiles are
+        // now tail / batch reads, and the truncated prefix is regenerated from the snapshot): bump.
+        self.qsa_cache_bump(res);
         Ok(())
     }
 
@@ -6352,6 +6561,9 @@ impl Engine {
         if let Some(t) = &snap.qsa_tail {
             self.qsa_tail_restore(res, t)?;
         }
+        // L-041: rollback rewind lowers the sealed frontiers; the rewound positions are regenerated
+        // (their pool cells rewritten) before any later visit re-reads them: bump.
+        self.qsa_cache_bump(res);
         Ok(())
     }
 

@@ -24,14 +24,16 @@
 // from the batch planes. The pool pages may be the pinned host arena (L-017 Phase B): Cache.base is
 // a plain device address either way, no extra addressing.
 #include "kv.glsl"
+#include "qsa_cache.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t q, tab, bkv, base, part, tick, tail, page_bytes, slot_off, sealed, sel;
+    uint64_t qc_meta, qc_data;   // L-041 cache tags / payloads (0 when the cache is off - never dereferenced then)
     uint nmax, slot, nsw, ring, nblk, kstride, nsel, nch;
     uint extent, tail_cap, tslot, tres;
     float scale;
-    uint pad;              // keeps uhead 8-byte aligned (engine push asserts 152 B)
+    uint pad;              // keeps uhead 8-byte aligned (engine push asserts 168 B)
     uint64_t uhead;
 } p;
 // KQ / VQ / KVB / VVB (constant_id 0..3) come from kv.glsl, exactly as in attn3.
@@ -40,6 +42,14 @@ layout(constant_id = 5) const uint NSUB = 4u;   // subgroups per workgroup (wave
 
 // exact recent window in tokens (CHERRY_QSA_QW): identical to qsa_score.comp / qsa_sel.comp
 layout(constant_id = 6) const uint QW = 1024u;
+// L-041 GPU-resident block VRAM cache (qsa_cache.glsl): QCACHE = 0 dead-strips every lookup, so the
+// cache-off pipeline is bit-identical to the pre-cache shader (spec 1.9). The set count and the BAR
+// stats address ride SPEC constants, not push constants: recorded decode CBs replay frozen pushes
+// (1.2) and the push layout must grow by exactly the two cache addresses (5.4).
+layout(constant_id = 7) const uint QCACHE = 0u;
+layout(constant_id = 8) const uint QC_SETS = 128u;
+layout(constant_id = 9) const uint QCS_LO = 0u;
+layout(constant_id = 10) const uint QCS_HI = 0u;
 
 shared vec4 QS[3][32];
 shared float S[3][KMAX];
@@ -106,6 +116,9 @@ void main() {
     // contiguous keys), slots past it walk the exact window. L-021b measured sharing row 0's sel[]
     // across verify rows: attn_qsa -45 % but 8/12 greedy mismatches, so it stays per-row and exact.
     uint64_t selb = p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(p.kstride) * 4ul;
+    // L-041: BAR stats block address (spec constants 9/10): a fixed per-replay-key address, so it
+    // may ride the spec; only head-group g == 0 bumps (a key belongs to exactly one (c, g, r)).
+    const uint64_t qcs = uint64_t(QCS_LO) | (uint64_t(QCS_HI) << 32);
     // phase 1: scores for the chunk's keys (K row loads exactly as attn3: pool fast path / batch planes)
     float mloc[3] = float[](-1e30, -1e30, -1e30);
     for (uint u = 0u; u < KMAX / 256u; ++u) {
@@ -120,7 +133,37 @@ void main() {
         float s[3] = float[](-1e30, -1e30, -1e30);
         if (valid) {
             float d0 = 0.0, d1 = 0.0, d2 = 0.0;
-            if (key >= 128u && key < sealed && kvn_fmt(KQ)) {
+            // L-041: cached block hit (qsa_cache.glsl). Only sel slots (gs < 4*n_sel; the exact
+            // window is never cached), and only blocks the visit's enq could have requested: the
+            // full-seal rule 4b+3 < sealed with the KVarN frontier substitution, and for KVarN
+            // slots tile 0 (b < 32: pool cells pinned-out, tail-ring cells are exact instead). Tags
+            // carry the row's epoch (RowDesc word 8): a block whose pool cells were rewritten after
+            // the epoch cannot match. HIT payload = trunc16 of the same dequant every reader runs
+            // (approximate-parity contract 1.4); MISS falls through untouched - fail-open (1.8).
+            bool qhit = false;
+            if (QCACHE != 0u && gs < 4u * n_sel) {
+                const uint bsel = key >> 2u;
+                if (4u * bsel + 3u < sealed && (!kvn_fmt(KQ) || bsel >= 32u)) {
+                    const uint slot_id = row_seq(p.tick, r) * 8u + p.slot;
+                    const uint qset = qc_hash(slot_id, bsel) % QC_SETS;
+                    const int qw = qc_lookup(p.qc_meta, qset, row_epoch(p.tick, r), qc_tag_lo(slot_id, bsel));
+                    if (qw >= 0) {
+                        qhit = true;
+                        if (g == 0u) qc_stat(qcs, 2u, 1u);   // hits_keys
+                        const uint64_t krow = p.qc_data + (uint64_t(qset) * QC_WAYS + uint64_t(uint(qw))) * QC_WAY_BYTES +
+                            uint64_t(g) * 1024ul + uint64_t(key & 3u) * 256ul;
+                        for (uint l = 0u; l < 16u; ++l) {   // the tail-cell reader, same dot order as the tail branch
+                            float v[8];
+                            tail_row8(krow, l, v);
+                            vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
+                            d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
+                            d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
+                            d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+                        }
+                    } else if (g == 0u) qc_stat(qcs, 3u, 1u);   // misses_keys (this fill dispatch did not cache it)
+                }
+            }
+            if (!qhit && key >= 128u && key < sealed && kvn_fmt(KQ)) {
                 // L-020a4: KVarN pool tile, portable per-key loader; attn3's per-tile LDS axis
                 // staging indexes consecutive tiles, meaningless for a gather. L-039c axis hoist:
                 // the tile axis base cb and the row's Ck gauge are per-KEY constants - kvn_row8
@@ -150,7 +193,7 @@ void main() {
                     d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
                     d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
                 }
-            } else if (kvn_fmt(KQ) && key < base) {
+            } else if (!qhit && kvn_fmt(KQ) && key < base) {   // no exact-path double-count on a hit
                 // L-020a4: bf16 tail ring [sealed, base), exact values (identical to attn3's tail path)
                 uint64_t tr = tail_row(row_seq(p.tick, r), 0u, g, key);
                 for (uint l = 0u; l < 16u; ++l) {
@@ -161,7 +204,7 @@ void main() {
                     d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
                     d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
                 }
-            } else {
+            } else if (!qhit) {                                  // ditto for the pool / batch path
             uint64_t kpl;
             uint cap, idx;
             if (key < base) {
@@ -277,6 +320,24 @@ void main() {
         uint key = qsa_key(gs, n_sel, kme, selb);
         bool vkey = !(gs < 4u * n_sel && key >= kme) && key <= pos;
         if (!vkey) { VAD[j] = 0ul; VSC[j] = 0xFFFFFFFFu; continue; }
+        if (QCACHE != 0u && gs < 4u * n_sel) {
+            // L-041: the way filled (or hit) in phase 1 still carries the same epoch this dispatch
+            // (the pool is static between the phases) - re-lookup is deterministic; the V payload
+            // sits at +QC_PLANE_BYTES inside the way, laid out exactly like a tail row, so the
+            // existing mode-1 reader (tail_row8) serves it unchanged.
+            const uint bsel = key >> 2u;
+            if (4u * bsel + 3u < sealed && (!kvn_fmt(KQ) || bsel >= 32u)) {
+                const uint slot_id = row_seq(p.tick, r) * 8u + p.slot;
+                const uint qset = qc_hash(slot_id, bsel) % QC_SETS;
+                const int qw = qc_lookup(p.qc_meta, qset, row_epoch(p.tick, r), qc_tag_lo(slot_id, bsel));
+                if (qw >= 0) {
+                    VAD[j] = p.qc_data + (uint64_t(qset) * QC_WAYS + uint64_t(uint(qw))) * QC_WAY_BYTES + QC_PLANE_BYTES +
+                        uint64_t(g) * 1024ul + uint64_t(key & 3u) * 256ul;
+                    VSC[j] = 1u << 30;
+                    continue;
+                }
+            }
+        }
         if (key < sealed && (key >= 128u || !kvn_fmt(VQ))) {
             if (kvn_fmt(VQ)) {
                 VAD[j] = kvn_tile(cc, pt, 1u, key, g);

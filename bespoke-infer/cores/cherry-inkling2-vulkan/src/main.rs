@@ -1216,6 +1216,20 @@ fn main() -> Result<()> {
                     }
                 }
                 eprintln!("probe {mode}: {} decode steps, {:.2} ms/step", steps - warm, tavg * 1e3 / (steps - warm).max(1) as f64);
+                // L-030: the block-cache counters of the qsa arm (BAR, coherent after each step's
+                // fence): key hit rate, traffic counters and the PCIe load the hits removed.
+                if mode == "qsa" {
+                    if let Some(qc) = e.qsa_cache_stats() {
+                        let tot = qc[2] + qc[3];
+                        let kb = e.qsa_cache_key_bytes().unwrap_or(0);
+                        eprintln!(
+                            "  qsa-cache: key hit {:.1}% ({} hits / {} misses), enq {} fills {} evictions {} overflow {} | host MiB not read {:.1}",
+                            if tot > 0 { 100.0 * qc[2] as f64 / tot as f64 } else { 0.0 },
+                            qc[2], qc[3], qc[1], qc[4], qc[5], qc[6],
+                            qc[2] as f64 * kb as f64 / (1u64 << 20) as f64
+                        );
+                    }
+                }
                 if e.prof {
                     // AUX_PROF=1: per-dispatch GPU timestamps for this arm's decode steps
                     let mut v: Vec<_> = e.profile.iter().map(|(k, v)| (*k, *v)).collect();

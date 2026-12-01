@@ -65,6 +65,60 @@ pub struct QsaCfg {
     /// QW spec constant of qsa_score / qsa_sel / attn_qsa / attn_qsa_u and the WCH chunk math
     /// (WCH = ceil((QW + 31) / 512), engine qsa_union_cap + attn_qsa_merge fold).
     pub qw: u32,
+    /// L-041: CHERRY_QSA_CACHE_MIB (default 256) - the VRAM size of the GPU-resident unpacked-f16
+    /// QSA block cache in MiB, active only with `--qsa` AND `--ram-kv` (0 = off, and off is
+    /// byte-equivalent to the pre-cache engine: every cache branch dead-strips). See qc_geometry.
+    pub cache_mib: usize,
+}
+
+/// L-041: the GPU-resident QSA block VRAM cache (docs/plans/cherry-inkling2-qsa-block-cache-spec.md
+/// Rev 2). ONE 8-way set-associative pool of unpacked f16 K+V block cells shared by every
+/// full-attention slot of every resident stream: line key (slot_id = res * 8 + layer, block b),
+/// set = qc_hash % sets, way payload 16 KiB laid out exactly like the f16 tail cell
+/// [plane(2)][kvh(8)][tok(4)][256 B], so the attention kernels read hits through their existing
+/// tail_row8 / mode-1 branch. Staleness rides RowDesc word 8: a per-resident epoch that the host
+/// bumps whenever cached pool cells could go stale (Engine::qsa_cache_bump) - NEVER a push constant,
+/// because recorded decode command buffers replay frozen pushes (spec 1.2).
+pub struct QCache {
+    /// set count = hash modulus (spec constant QC_SETS; the per-visit head scan is its own grid)
+    pub sets: u32,
+    /// payload cells [set][way 8][16 KiB] (scratch DeviceOnly: undefined bytes are never readable -
+    /// a tag must name a payload, so meta is boot-zeroed)
+    pub data: Slice,
+    /// tags [set][way 8]{epoch, qc_tag_lo, stamp, aux}: all-zero = invalid (epoch counts from 1)
+    pub meta: Slice,
+    /// per-visit request ring, SPARSE_ROWS x kstride entries x 12 B (enq writes, fill reads)
+    pub req: Slice,
+    /// per-set chain heads: stored value = req index + 1, 0 = empty (boot-zeroed)
+    pub head: Slice,
+    /// BAR probe counters: 8 x u64 {visits, enq, hits_keys, misses_keys, fills, evictions, overflow_nodes, aux}
+    pub stats: Slice,
+}
+
+/// Geometry of an `mib` MiB cache: (sets, data_bytes, meta_bytes). One line is 16384 B of payload
+/// plus a 16 B tag, 8 ways per set. None iff mib == 0 (off).
+pub fn qc_geometry(mib: usize) -> Option<(u32, usize, usize)> {
+    if mib == 0 {
+        return None;
+    }
+    let sets = (mib << 20) / 16_400 / 8;
+    Some((sets as u32, sets * 8 * 16_384, sets * 8 * 16))
+}
+
+/// CPU mirror of `qc_hash` in qsa_cache.glsl (the selftest collide fixture picks forced-collision
+/// blocks with it; the qsa-cache CPU unit tests pin the arithmetic).
+pub fn qc_hash(slot_id: u32, b: u32) -> u32 {
+    let mut a = b.wrapping_mul(0x9E37_79B1) ^ slot_id.wrapping_mul(0x85EB_CA6B);
+    a ^= a >> 15;
+    a = a.wrapping_mul(0x27d4_eb2d);
+    a ^= a >> 15;
+    a
+}
+
+/// CPU mirror of `qc_tag_lo`: b + 1 keeps every tag non-zero even at epoch 1 (a zero tag is the
+/// invalid sentinel; the 21-bit block field bounds kblk / nblk at boot, the 11-bit slot field nres).
+pub fn qc_tag_lo(slot_id: u32, b: u32) -> u32 {
+    (slot_id << 21) | (b + 1)
 }
 
 /// Loaded indexers + per-resident-slot block-key caches, sized for one context capacity.
@@ -90,8 +144,11 @@ pub struct Qsa {
     pub uhead: Slice,
     /// indirect dispatch args (12 B)
     pub qargs: Slice,
-    /// L-017b decode block-key scratch [res][slot][64 blk][8 E-slice][128 dim] f32 (qsa_k KBs/KBf)
+    /// L-017b: decode block-key scratch [res][slot][64 blk][8 E-slice][128 dim] f32 (qsa_k KBs/KBf)
     pub kps: Slice,
+    /// L-041: block VRAM cache; Some iff CHERRY_QSA_CACHE_MIB > 0 AND --ram-kv (the engine passes
+    /// the stats slice exactly then). Sized before the VRAM-fit arithmetic like every cache here.
+    pub qcache: Option<QCache>,
 }
 
 impl Qsa {
@@ -117,7 +174,10 @@ impl Qsa {
 
     /// Upload indexers and allocate all caches. `ctx` is the pool capacity in tokens; the caller
     /// sizes it so the KV pool still fits (the caches cost `(64 + 36 KiB) x 8 x nres` plus scores).
-    pub fn new(g: &Gpu, s: &mut Arena, host: &[u8], nres: usize, ctx: usize, cfg: QsaCfg) -> Result<Qsa> {
+    /// `qc_stats` is the L-041 cache's BAR counter block - `Some` turns the block cache on (the
+    /// caller only passes it for `--ram-kv` with `cache_mib > 0`); the geometry asserts are boot
+    /// errors, never silent clamps.
+    pub fn new(g: &Gpu, s: &mut Arena, host: &[u8], nres: usize, ctx: usize, cfg: QsaCfg, qc_stats: Option<Slice>) -> Result<Qsa> {
         // per-layer: every layer's budget must outpay the forced sink + local pins (I2)
         for (i, &ki) in cfg.k.iter().enumerate() {
             ensure!((ki as usize) > cfg.local as usize + cfg.sink as usize, "QSA budget layer {i} {ki} blocks <= sink+local");
@@ -153,7 +213,44 @@ impl Qsa {
         let kps = s.alloc(g, nres * QSA_NFULL * 64 * 8 * QSA_DIDX * 4)?;
         let uhead = warena.alloc(g, uhead_bytes(cfg.kblk))?;
         let qargs = warena.alloc(g, 12)?;
-        Ok(Qsa { cfg, nblk, warena, w, kc, kt, qi, score, sel, kps, uhead, qargs })
+        // L-041: the block VRAM cache. Geometry asserts are hard boot errors (a silently clamped
+        // cache hides a config typo); the payloads live in `s` (DeviceOnly scratch), which the
+        // caller counts into the VRAM-fit arithmetic exactly like every other cache here.
+        let qcache = match qc_stats {
+            None => None,
+            Some(stats) => {
+                let (sets, data_bytes, meta_bytes) = qc_geometry(cfg.cache_mib).expect("qc_stats with cache_mib == 0");
+                ensure!(sets >= 128, "CHERRY_QSA_CACHE_MIB {}: only {sets} cache sets (< 128) - raise it or set 0", cfg.cache_mib);
+                ensure!(cfg.kblk < (1 << 21), "QSA kblk {} does not fit the 21-bit cache tag field", cfg.kblk);
+                ensure!(nblk <= 65536, "qsa cache: nblk {nblk} > 65536");
+                ensure!(nres < 256, "qsa cache: slot_id packs res in 11 bits (nres {nres} >= 256)");
+                let req = s.alloc(g, 8 * (cfg.kblk as usize) * 12)?;
+                let head = s.alloc(g, (sets as usize) * 4)?;
+                let data = s.alloc(g, data_bytes)?;
+                let meta = s.alloc(g, meta_bytes)?;
+                // boot-zero meta + heads (never silent: scratch bytes are undefined at boot, and a
+                // garbage {epoch == 1, tag} pair could match a first-visit key and silently serve the
+                // wrong bytes). A zero tag is invalid by construction (epoch counts from 1); a zero
+                // head is the empty chain. stats is host-mapped BAR: the host write is enough.
+                let mut rec = crate::gpu::Rec::new(g, false)?;
+                rec.begin(g, false)?;
+                unsafe {
+                    g.device.cmd_fill_buffer(rec.cb, meta.buf, meta.off as u64, meta.bytes as u64, 0);
+                    g.device.cmd_fill_buffer(rec.cb, head.buf, head.off as u64, head.bytes as u64, 0);
+                }
+                rec.end(g)?;
+                let f = g.fence()?;
+                crate::gpu::submit(g, g.cq, rec.cb, f)?;
+                crate::gpu::wait(g, f, 0)?;
+                unsafe {
+                    g.device.destroy_fence(f, None);
+                    g.device.free_command_buffers(g.pool, &[rec.cb]);
+                }
+                stats.write(0, &[0u32; 16]);
+                Some(QCache { sets, data, meta, req, head, stats })
+            }
+        };
+        Ok(Qsa { cfg, nblk, warena, w, kc, kt, qi, score, sel, kps, uhead, qargs, qcache })
     }
 
     /// VRAM the caches take for `ctx` tokens on `nres` slots (pool-fit arithmetic).
@@ -198,6 +295,21 @@ fn parse_k_per_layer(v: &str) -> Result<[u32; QSA_NFULL]> {
     Ok(k)
 }
 
+/// CHERRY_QSA_CACHE_MIB (L-041, default 256): MiB of VRAM for the GPU-resident unpacked-f16 block
+/// cache; `0` = off (byte-equivalent to the pre-cache engine). NEVER clamped: a malformed or
+/// oversized value is a boot error - a silently shrunk cache would hide a typo behind a different
+/// hit-rate profile. The engine additionally requires --ram-kv to turn it on (a VRAM pool is
+/// already on-chip; the cache exists to keep host-pool PCIe reads off the decode steps).
+pub fn parse_cache_mib(v: &str) -> Result<usize> {
+    let v = v.trim();
+    if v.is_empty() {
+        return Ok(256);
+    }
+    let mib: usize = v.parse().map_err(|_| anyhow::anyhow!("CHERRY_QSA_CACHE_MIB {v:?}: not a number"))?;
+    ensure!(mib <= 1024, "CHERRY_QSA_CACHE_MIB {mib} out of 0..1024");
+    Ok(mib)
+}
+
 /// CHERRY_QSA / --qsa parsing: the path; budget/local/sink in blocks (CHERRY_QSA_K/_LOCAL/_SINK,
 /// defaults 512 / 64 / 4 = 2048 / 256 / 16 tokens, the artifact's distilled geometry).
 /// CHERRY_QSA_K_PER_LAYER overrides the uniform budget per full-attention layer (8 comma values;
@@ -222,6 +334,7 @@ pub fn from_env() -> Result<Option<(std::path::PathBuf, QsaCfg)>> {
         local: std::env::var("CHERRY_QSA_LOCAL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if excl { 0 } else { 64 }),
         sink: std::env::var("CHERRY_QSA_SINK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4),
         qw: qsa_qw(),
+        cache_mib: parse_cache_mib(&std::env::var("CHERRY_QSA_CACHE_MIB").unwrap_or_default())?,
     };
     ensure!((64..=65536).contains(&cfg.kblk), "CHERRY_QSA_K {k} out of 64..65536 blocks", k = cfg.kblk);
     for (i, &ki) in cfg.k.iter().enumerate() {
@@ -256,7 +369,7 @@ mod tests {
         assert_eq!(uhead_bytes(1024), 66_592);
         assert_eq!(uhead_bytes(2048), 132_128);
         // cache arithmetic keys on the max (kblk): per-layer entries below it change nothing
-        let cfg = QsaCfg { k: [768, 384, 480, 384, 480, 384, 480, 736], kblk: 768, local: 0, sink: 4, qw: 2048 };
+        let cfg = QsaCfg { k: [768, 384, 480, 384, 480, 384, 480, 736], kblk: 768, local: 0, sink: 4, qw: 2048, cache_mib: 256 };
         let uniform = QsaCfg { k: [768; QSA_NFULL], ..cfg };
         assert_eq!(Qsa::cache_bytes(2, 131072, &cfg), Qsa::cache_bytes(2, 131072, &uniform));
     }
@@ -288,5 +401,48 @@ mod tests {
         std::fs::write(&p, &bytes).unwrap();
         assert!(Qsa::read_file(&p).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// L-041 parsing + geometry: default 256, `0` = off, no clamping (malformed / oversized fail),
+    /// exact (sets, data, meta) triples, and the line cost (16400 B) inside the MiB budget.
+    #[test]
+    fn qcache_geometry_and_parsing() {
+        assert_eq!(parse_cache_mib("").unwrap(), 256);
+        assert_eq!(parse_cache_mib("0").unwrap(), 0);
+        assert_eq!(parse_cache_mib(" 128 ").unwrap(), 128);
+        assert_eq!(parse_cache_mib("1024").unwrap(), 1024);
+        assert!(parse_cache_mib("abc").is_err(), "malformed must fail, not clamp");
+        assert!(parse_cache_mib("-4").is_err());
+        assert!(parse_cache_mib("1025").is_err());
+        assert_eq!(qc_geometry(0), None);
+        for (mib, sets) in [(128usize, 1023u32), (256, 2046), (512, 4092), (1024, 8184)] {
+            let (s, data, meta) = qc_geometry(mib).unwrap();
+            assert_eq!((s, data, meta), (sets, sets as usize * 8 * 16_384, sets as usize * 8 * 16), "{mib} MiB");
+            assert!(data + meta <= (mib << 20), "{mib} MiB budget");
+        }
+    }
+
+    /// L-041 tag packing + hash mirror (qsa_cache.glsl must keep this exact arithmetic): non-zero
+    /// tags for every legal (slot, block), lossless field roundtrip, and the low-bit determinism the
+    /// selftest collide fixture relies on (a fixed slot spreads consecutive blocks over the sets).
+    #[test]
+    fn qcache_tags_and_hash() {
+        for (slot, b) in [(0u32, 0u32), (1, 40), (57, 4095), (255, 65535), (63 * 8 + 7, 65535)] {
+            let lo = qc_tag_lo(slot, b);
+            assert_ne!(lo, 0, "tag {slot},{b} must be non-zero at any epoch");
+            assert_eq!(lo & 0x1F_FFFF, b + 1);
+            assert_eq!(lo >> 21, slot);
+        }
+        let mut buckets = [0u32; 8];
+        for b in 0..4096u32 {
+            buckets[(qc_hash(57, b) % 8) as usize] += 1;
+        }
+        assert!(buckets.iter().all(|&c| c >= 448 && c <= 576), "hash spread {buckets:?}");
+        // pinned bit patterns (the fixture's CPU collision search must agree with qsa_cache.glsl):
+        // avalanche(0) = 0 is the hash's fixed point at (0, 0); (57, 40) is a real collide-fixture key
+        assert_eq!(qc_hash(0, 0), 0);
+        assert_eq!(qc_hash(57, 40), 0xa65f_5a55);
+        // bijective in b (odd multiplier + xorshift avalanche): distinct blocks never alias inside one set
+        assert_eq!((0..4096).map(|b| qc_hash(57, b)).collect::<std::collections::HashSet<_>>().len(), 4096);
     }
 }

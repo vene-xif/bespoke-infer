@@ -1,0 +1,213 @@
+#version 460
+// L-041 QSA block VRAM cache, set fill (spec 5.3): ONE WORKGROUP PER SET (grid = sets, mostly
+// idle: the per-layer enqueue load is <= 0.5 requests/set at single-row K=1024 decode). The owning
+// workgroup is the SINGLE writer of that set's tags / stamps / payload this dispatch - no cross-WG
+// CAS anywhere - which is what makes the whole pass race-free: enq linked the chains (release RMW,
+// coherent heads), the Rec device barrier between the dispatches orders everything, and the two
+// attention readers never write.
+//
+// Walk the set's chain into LDS (bounded chunk, thread 0), insertion-sort the request indices
+// ASCENDING (D-DET: chain order is an atomic-exchange race; the sorted order makes the victim
+// choice and the LRU stamps a deterministic function of the visit), then process the nodes:
+//   tag match            -> stamp bump, NO host read (a hit removes the key's PCIe cost forever);
+//   miss, <= 8 distinct  -> victim = invalid way else smallest stamp (ties: lowest way id);
+//                           dequant the block's 4 rows and pack them as f16 into the way payload
+//                           (trunc16 of the source dequant - the approximate-parity contract 1.4,
+//                           the same representation family as the f16 tail / KVarN batch cells);
+//   9th distinct miss    -> this node and the tail are DROPPED (stats.overflow) and stay on the
+//                           exact host / tail / batch path in the attn kernels (fail-open 1.8).
+// The LRU clock is DEVICE-LOCAL (per-set max(stamp) + 1): a pushed stamp would freeze into every
+// replayed command buffer (Rev-1 finding 4 - replay rule 1.2).
+//
+// Dequant mapping (256 units per node, spec 5.3) - the KVarN path MUST use the hoisted axis loads
+// (a naive per-key kvn_row8 loop re-reads the axes ~16x per node and can make a miss pass cost
+// more than no cache at all):
+//   block formats (< 12): unit = (plane, kvh, tok, b32); the block-32 hoisted loader kv_row32 -
+//     the same bytes and arithmetic every other consumer of a pool cell uses;
+//   KVarN (>= 12):        unit = (plane, kvh, l): the thread's Ak/Bk slice (K) or Cv pair (V) is
+//     loaded ONCE, then the 4 rows fetch their per-row gauge (Ck[t] / Av[t],Bv[t]) + the codes and
+//     run kvn_apply8 - exactly the attn phase-1 / phase-3 hoisted sequences, bit-identical values.
+// Pack is packHalf2x16: on this card/driver it TRUNCATES f32 -> f16 (kernel-kb packhalf_rounding),
+// deterministic on-card, so cache-on runs stay byte-deterministic across repeats (gate 7.2).
+// scoped RMW on the chain head consume (must precede the includes, which carry declarations)
+#extension GL_KHR_memory_scope_semantics : require
+#include "kv.glsl"
+#include "qsa_cache.glsl"
+
+layout(local_size_x = 256) in;
+struct QcReq { uint block; uint row_sel; uint next; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer QCREQ { QcReq v[]; };  // written by the enq dispatch (GI32/sel read precedent)
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer QC16 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    uint64_t req, head, meta, data, tick, sealed, base, page_bytes, slot_off, stats;
+    uint sets, nblk, slot;
+} p;
+// KQ / VQ / KVB / VVB (constant_id 0..3) from kv.glsl, exactly as in attn_qsa: the fill dequantizes
+// with the SAME per-slot formats the attention kernels read.
+#define QCAP 256u
+shared uint sq[QCAP];                          // collected request indices (ascending after the sort)
+shared uint sqn, slost, sclk, snew;
+shared uint s_hi[QC_WAYS], s_lo[QC_WAYS], s_st[QC_WAYS];
+shared uint s_act, s_b, s_r, s_w, s_epoch, s_lo_tag, s_ev;
+
+void main() {
+    const uint set = gl_WorkGroupID.x;
+    if (set >= p.sets) return;
+    const uint t = gl_LocalInvocationID.x;
+    if (set == 0u && t == 0u) qc_stat(p.stats, 0u, 1u);       // visits (once per fill dispatch)
+    for (uint w = t; w < QC_WAYS; w += 256u) {
+        const uint mw = (set * QC_WAYS + w) * 4u;
+        s_hi[w] = GU32(p.meta).v[mw];
+        s_lo[w] = GU32(p.meta).v[mw + 1u];
+        s_st[w] = GU32(p.meta).v[mw + 2u];
+    }
+    if (t == 0u) {
+        uint n = 0u, lost = 0u;
+        // CONSUME the chain: the owning workgroup exchanges the head to 0 (acquire). The enq
+        // dispatch completed behind the Rec device barrier, so this is the chain's final value;
+        // zeroing here is what stops this visit's nodes from being walked again next visit
+        // (their row indices would then read past the new tick_n).
+        uint idx = atomicExchange(GU32(p.head).v[set], 0u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+        while (idx != 0u) {
+            const uint nx = QCREQ(p.req).v[idx - 1u].next;
+            if (n < QCAP) { sq[n] = idx - 1u; ++n; } else { ++lost; }
+            idx = nx;
+        }
+        sqn = n; slost = lost; snew = 0u;
+        // insertion sort, ascending req index: deterministic victim order (D-DET)
+        for (uint a = 1u; a < n; ++a) {
+            const uint v = sq[a];
+            uint c = a;
+            while (c > 0u && sq[c - 1u] > v) { sq[c] = sq[c - 1u]; --c; }
+            sq[c] = v;
+        }
+        uint m = 0u;
+        for (uint w = 0u; w < QC_WAYS; ++w) m = max(m, s_st[w]);
+        sclk = m;                                             // device-local LRU clock
+    }
+    barrier();
+    if (t == 0u) {
+        qc_stat(p.stats, 1u, sqn + slost);                    // enq requests seen for this set
+        if (slost != 0u) qc_stat(p.stats, 6u, slost);         // walk-cap drops are fail-open too
+    }
+    if (sqn == 0u) return;
+
+    for (uint a = 0u; a < sqn;) {
+        // uniform decision phase (thread 0 owns the LDS meta image; all threads follow the shared act)
+        if (t == 0u) {
+            const uint idx = sq[a];
+            s_b = QCREQ(p.req).v[idx].block;
+            s_r = QCREQ(p.req).v[idx].row_sel >> 24u;
+            s_act = 0u; s_w = 0u; s_ev = 0u;
+            const uint res = row_seq(p.tick, s_r);
+            s_lo_tag = qc_tag_lo(res * 8u + p.slot, s_b);
+            s_epoch = row_epoch(p.tick, s_r);
+            int hit = -1;
+            for (uint w = 0u; w < QC_WAYS; ++w)
+                if (s_hi[w] == s_epoch && s_lo[w] == s_lo_tag) { hit = int(w); break; }
+            if (hit >= 0) {
+                s_act = 1u; s_w = uint(hit);                  // hit: stamp bump only
+            } else if (snew >= QC_WAYS) {
+                s_act = 3u;                                   // > 8 distinct this visit: drop this + tail
+            } else {
+                int vw = 0;
+                int inv = -1;
+                for (uint w = 0u; w < QC_WAYS; ++w) if (s_hi[w] == 0u) { inv = int(w); break; }
+                if (inv >= 0) vw = inv;
+                else {
+                    uint ms = 0xFFFFFFFFu;
+                    for (uint w = 0u; w < QC_WAYS; ++w) if (s_st[w] < ms) { ms = s_st[w]; vw = int(w); }
+                }
+                s_act = 2u; s_w = uint(vw);
+                s_ev = s_hi[vw] != 0u ? 1u : 0u;
+            }
+        }
+        barrier();
+        if (s_act == 3u) {
+            if (t == 0u) qc_stat(p.stats, 6u, sqn - a);       // overflow: the rest takes the exact path
+            break;
+        }
+        if (s_act == 1u) {
+            if (t == 0u) {
+                sclk += 1u;
+                s_st[s_w] = sclk;
+                GU32(p.meta).v[(set * QC_WAYS + s_w) * 4u + 2u] = sclk;
+                GU32(p.meta).v[(set * QC_WAYS + s_w) * 4u + 3u] = sq[a];
+            }
+            ++a;
+            continue;
+        }
+        // ---- fill: every thread packs its unit of the node (256 units) ----
+        const uint64_t pt = row_pt(p.tick, s_r);
+        const uint plane = t >> 7u, u7 = t & 127u;
+        const uint kvh = u7 >> 4u;
+        const uint fmt = plane == 0u ? KQ : VQ;
+        const uint64_t wayoff = p.data + (uint64_t(set) * QC_WAYS + uint64_t(s_w)) * QC_WAY_BYTES;
+        if (kvn_fmt(fmt)) {
+            // KVarN: hoisted axis loads, then the per-row gauge + codes (attn phase-1 / phase-3
+            // shape, bit-identical per-value dequant; the 4 keys of a block share its 128-key tile)
+            const uint l = u7 & 15u;
+            const Cache cc = Cache(p.base, p.page_bytes, p.slot_off, 0u, 0u, 0u, 0u);
+            const uint64_t tl = kvn_tile(cc, pt, plane, 4u * s_b, kvh);
+            const uint64_t cb = tl + uint64_t(2048u * kv_nbits(fmt));
+            vec4 aka, bka, akb, bkb;
+            if (plane == 0u) {
+                kvn_kaxes8(fmt, tl, l, aka, bka, akb, bkb);   // Ak f32 + Bk f16 slice, ONCE
+            } else {
+                aka = V4(cb + uint64_t(l) * 32ul).v[0];       // Cv f32 dims 8l..8l+3
+                akb = V4(cb + uint64_t(l) * 32ul + 16ul).v[0];
+                bka = vec4(0.0);
+                bkb = vec4(0.0);
+            }
+            for (uint tok = 0u; tok < 4u; ++tok) {
+                const uint crow = (4u * s_b + tok) & 127u;
+                float ck = 0.0, av = 0.0, bv = 0.0;
+                if (plane == 0u) ck = f16_at(cb + 768u + crow * 2u);          // Ck[t] gauge
+                else { av = f16_at(cb + 512u + crow * 2u); bv = f16_at(cb + 768u + crow * 2u); }
+                uint xw;
+                const uvec4 w = kvn_codes8(fmt, tl, crow, l, xw);
+                uint q[8];
+                kvn_codes_q(fmt, l, w, xw, q);
+                float v[8];
+                kvn_apply8(plane == 0u, aka, bka, akb, bkb, ck, av, bv, q, v);
+                QC16(wayoff + plane * QC_PLANE_BYTES + uint64_t(kvh) * 1024ul + uint64_t(tok) * 256ul + uint64_t(l) * 16ul).v[0] =
+                    uvec4(packHalf2x16(vec2(v[0], v[1])), packHalf2x16(vec2(v[2], v[3])),
+                          packHalf2x16(vec2(v[4], v[5])), packHalf2x16(vec2(v[6], v[7])));
+            }
+        } else {
+            // block format: the block-32 hoisted loader over the pool cell (same bytes, same
+            // arithmetic as every other pool reader), 32 dims packed into 64 B
+            const uint tok = (u7 >> 2u) & 3u;
+            const uint b32 = u7 & 3u;
+            const uint key = 4u * s_b + tok;
+            const uint page = U32(pt).v[key >> 8u];
+            const uint64_t pl = p.base + uint64_t(page) * p.page_bytes + p.slot_off + (plane == 0u ? 0ul : pool_plane_bytes(0u));
+            const uint idx = key & (PAGE - 1u);
+            float v32[32];
+            kv_row32(fmt, bat_data_f(pl, PAGE, fmt, kvh, idx), bat_scale_f(pl, PAGE, fmt, kvh, idx), b32, v32);
+            const uint64_t ob = wayoff + plane * QC_PLANE_BYTES + uint64_t(kvh) * 1024ul + uint64_t(tok) * 256ul + uint64_t(b32) * 64ul;
+            for (uint qq = 0u; qq < 4u; ++qq) {
+                QC16(ob).v[qq] = uvec4(
+                    packHalf2x16(vec2(v32[8u * qq], v32[8u * qq + 1u])), packHalf2x16(vec2(v32[8u * qq + 2u], v32[8u * qq + 3u])),
+                    packHalf2x16(vec2(v32[8u * qq + 4u], v32[8u * qq + 5u])), packHalf2x16(vec2(v32[8u * qq + 6u], v32[8u * qq + 7u])));
+            }
+        }
+        memoryBarrierBuffer();                                // payload visible before the tag
+        barrier();
+        if (t == 0u) {
+            const uint mw = (set * QC_WAYS + s_w) * 4u;
+            sclk += 1u;
+            GU32(p.meta).v[mw] = s_epoch;
+            GU32(p.meta).v[mw + 1u] = s_lo_tag;
+            GU32(p.meta).v[mw + 2u] = sclk;
+            GU32(p.meta).v[mw + 3u] = sq[a];
+            s_hi[s_w] = s_epoch;
+            s_lo[s_w] = s_lo_tag;
+            s_st[s_w] = sclk;
+            snew += 1u;
+            qc_stat(p.stats, 4u, 1u);                         // fills
+            if (s_ev != 0u) qc_stat(p.stats, 5u, 1u);         // evictions
+        }
+        ++a;
+    }
+}
