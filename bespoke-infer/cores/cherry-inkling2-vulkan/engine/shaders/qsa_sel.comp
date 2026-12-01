@@ -61,7 +61,7 @@ void main() {
     // EXQW: exact kme copy of attn_qsa.comp's window boundary; only blocks below it compete for the
     // K slots (ncand == nblk_g when EXQW == 0). Stale scores in [ncand, nblk_g) are never read.
     const uint kme = EXQW != 0u && pos + 1u > QW ? (pos + 1u - QW) & ~31u : 0u;
-    const uint ncand = min(kme >> 2u, nblk_g);
+    const uint ncand = EXQW != 0u ? min(kme >> 2u, nblk_g) : nblk_g;
     const uint K = p.k;
     const uint64_t selb = p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(p.kstride) * 4ul;
     if (ncand <= K) {

@@ -44,6 +44,26 @@ fn dense_wgs_min() -> u32 {
     *MIN
 }
 
+/// ROI #4 (`qsa_score`): workgroups per row when the recorded grid is capped. The shader strides its
+/// block loop by `gl_NumWorkGroups.x * 256`, so the grid is depth-independent (recorded CBs are
+/// replayed at any depth) and `nblk <= 65536` needs at most ceil(65536 / (nx*256)) waves. 64 WGs/row
+/// covers 16384 blocks per wave (4 waves at the deepest context); with a small context
+/// `min(ceil(nblk/256), QSA_SCORE_WGS)` is the old one-wave grid.
+const QSA_SCORE_WGS: u32 = 64;
+
+/// `CHERRY_QSA_SCORE_WGS`: 1..=256 overrides the cap for the A/B; 0 (and any value >= the old grid)
+/// restores the pre-ROI `ceil(nblk/256)` grid.
+fn qsa_score_wgs() -> u32 {
+    static WGS: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_QSA_SCORE_WGS").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+            Some(0) => 256,
+            Some(n) => n.clamp(1, 256),
+            None => QSA_SCORE_WGS,
+        }
+    });
+    *WGS
+}
+
 /// L-025: stable ascending-expert MoE pair order, default OFF for A/B. The permutation kernel runs right after
 /// the router; mmv6 reads ids[64 + z] as the pair index when this is on. mmv7 / grouped paths never use it.
 fn moe_sorted() -> bool {
@@ -2667,6 +2687,81 @@ pub struct SpecHand {
     pub rewind_next: bool,
     pub dctx_bail: bool,
 }
+/// One `kvarn_seal` dispatch planned by `seal_plan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SealJob {
+    slot: usize,
+    /// compacted bf16 tail-ring index (`KvCfg::tslot(slot)`), the shader's `tail slot` word
+    idx: usize,
+    t0: u32,
+    ntiles: u32,
+    hi: u32,
+}
+
+/// A round that planned no seal work must leave an earlier pending seal CB alone: `pending_seal`
+/// is only replaced, never cleared, by a `None` record (ROI #3 / L-027 R1).
+fn keep_pending<T>(pending: &mut Option<T>, rec: Option<T>) {
+    if let Some(rec) = rec {
+        *pending = Some(rec);
+    }
+}
+
+/// Pure seal planning (ROI #3), split from CB recording so an empty per-step seal allocates no
+/// command buffer. Returns the dispatches to record and the tile-0-only frontier announcements,
+/// which are host-side writes and must happen even when no dispatch is planned. The ring-window
+/// backstop lives here, before any `Rec` exists.
+fn seal_plan(
+    res: usize,
+    ks: &[usize],
+    cur: &[u32],
+    tslot: impl Fn(usize) -> usize,
+    committed: u32,
+    pass_end: u32,
+    lag: u32,
+    tail_cap: u32,
+) -> Result<(Vec<SealJob>, Vec<(usize, u32)>)> {
+    let mut jobs: Vec<SealJob> = Vec::new();
+    let mut tile0: Vec<(usize, u32)> = Vec::new();
+    for &slot in ks {
+        let cur = cur[slot];
+        // Tile 0 (the first 128 sink tokens) is NEVER sealed: its f16 rows are pinned in the tail,
+        // so the sealer / read path start at tile 1 even on a fresh sequence.
+        let cur_eff = cur.max(128);
+        // Seal tiles fully covered by [0, committed), held back by `seal_lag` (L-020a3): the
+        // most recent lag..lag+127 positions stay in exact f16 tail cells and seal only once
+        // they age past `pos - seal_lag`.
+        let hi = committed.saturating_sub(lag) / 128 * 128;
+        if std::env::var("CHERRY_KV_DEBUG").is_ok() && hi > cur_eff {
+            eprintln!("seal: res {res} slot {slot} {cur}->{cur_eff}->{hi} (committed {committed}, pass_end {pass_end})");
+        }
+        if hi > cur_eff {
+            // L-018: every seal source row comes from the f16 tail ring (the shared f32 scratch is
+            // rewritten by every visit's qkvr, so it cannot be a seal source after the batch ran).
+            // Only positions >= 128 cycle: the ring portion holds the last ring_cap rows up to pass_end.
+            let ring_cap = tail_cap.saturating_sub(128);
+            let oldest = cur_eff;
+            if pass_end as u64 > oldest as u64 + ring_cap as u64 {
+                anyhow::bail!(
+                    "kvarn seal: ring window {ring_cap} cannot cover the {}-position gap since the last seal: raise the kv spec's tail= (>= pass rows + 128)",
+                    pass_end - oldest
+                );
+            }
+            jobs.push(SealJob {
+                slot,
+                idx: tslot(slot),
+                t0: cur_eff / 128,
+                ntiles: (hi - cur_eff) / 128,
+                hi,
+            });
+        } else if hi > cur {
+            // below tile 1 there is nothing to seal; the frontier may still announce tile 0
+            // (inert to the read path, which never takes tile 0 from the pool).
+            tile0.push((slot, hi.min(128)));
+        }
+    }
+    Ok((jobs, tile0))
+}
+
 impl Engine {
     pub fn new(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>) -> Result<Engine> {
         Self::new_ex(path, pci, nres, pool_pages, None, None, None)
@@ -3300,7 +3395,10 @@ impl Engine {
                 debug_assert!(ki >= 1 && ki <= qs.cfg.kblk, "per-layer K {ki} must fit the sel stride {}", qs.cfg.kblk);
                 let ps = g.pipe("qsa_score", &[i as u32, exq, qw])?;
                 let push = Push::new().p(qi).p(qs.kc.addr).p(qs.w.addr).p(sco).p(k.tick).u(qs.nblk).u(qs.cfg.sink).u(qs.cfg.local).u(ncap);
-                rec.dispatch(g, &ps, &push, (qs.nblk.div_ceil(256), k.n as u32, 1));
+                // ROI #4: bounded grid per row; the shader strides its block loop by gl_NumWorkGroups.x,
+                // so this depth-independent grid covers any context in ceil(nblk / (nx*256)) waves.
+                let nx = qs.nblk.div_ceil(256).min(qsa_score_wgs()).max(1);
+                rec.dispatch(g, &ps, &push, (nx, k.n as u32, 1));
                 let pl = g.pipe("qsa_sel", &[i as u32, exq, qw])?;
                 let push = Push::new().p(sco).p(qs.sel.addr).p(k.tick).u(qs.nblk).u(ki).u(qs.cfg.kblk).u(i as u32).u(ncap);
                 assert_eq!(push.0.len(), 44, "qsa_sel push layout");
@@ -5240,69 +5338,55 @@ impl Engine {
         let dump = std::env::var("CHERRY_SEAL_DUMP").ok().filter(|d| c.ram.get() == 0 && !d.is_empty());
         let dfilter = std::env::var("CHERRY_SEAL_DUMP_RES").ok().and_then(|v| v.trim().parse::<usize>().ok());
         let dump_on = dump.is_some() && dfilter.map_or(true, |w| w == res);
+        let cur = c.sealed.read::<u32>(res * 8, 8);
+        let (jobs, tile0) = seal_plan(res, &ks, &cur, |s| c.kvf.tslot(s), committed, pass_end, c.kvf.seal_lag as u32, tail_cap)?;
+        // Tile-0 frontier announcements are host-side: they land even on a zero-dispatch step.
+        for &(slot, hi) in &tile0 {
+            c.sealed.write(res * 8 + slot, &[hi]);
+        }
         let mut newly: Vec<(usize, u32)> = vec![];
+        if dump_on {
+            for j in &jobs {
+                for t in j.t0..j.hi / 128 {
+                    newly.push((j.slot, t));
+                }
+            }
+        }
+        if let Some(dir) = dump.as_ref() {
+            // preserve the debug side effect even when this step seals nothing
+            std::fs::create_dir_all(dir).ok();
+        }
+        // ROI #3: no dispatches -> no CB allocation, no begin/end, no submit, no fence wait. The host
+        // frontier writes above already ran, so `sealed` stays byte-identical to the old always-record path.
+        if jobs.is_empty() {
+            return Ok(None);
+        }
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
         {
             let pt0 = c.pt.addr + (res as u64) * (MAXPAGES as u64 * 4);
-            for &slot in &ks {
-                let idx = c.kvf.tslot(slot);
-                let cur = c.sealed.read::<u32>(res * 8 + slot, 1)[0];
-                // Tile 0 (the first 128 sink tokens) is NEVER sealed: its f16 rows are pinned in the tail,
-                // so the sealer / read path start at tile 1 even on a fresh sequence.
-                let cur_eff = cur.max(128);
-                // Seal tiles fully covered by [0, committed), held back by `seal_lag` (L-020a3): the
-                // most recent lag..lag+127 positions stay in exact f16 tail cells and seal only once
-                // they age past `pos - seal_lag`.
-                let hi = committed.saturating_sub(c.kvf.seal_lag as u32) / 128 * 128;
-                if std::env::var("CHERRY_KV_DEBUG").is_ok() && hi > cur_eff {
-                    eprintln!("seal: res {res} slot {slot} {cur}->{cur_eff}->{hi} (committed {committed}, pass_end {pass_end})");
-                }
-                if hi > cur_eff {
-                    // L-018: every seal source row comes from the f16 tail ring (the shared f32 scratch is
-                    // rewritten by every visit's qkvr, so it cannot be a seal source after the batch ran).
-                    // Only positions >= 128 cycle: the ring portion holds the last ring_cap rows up to pass_end.
-                    let ring_cap = tail_cap.saturating_sub(128);
-                    let oldest = cur_eff;
-                    if pass_end as u64 > oldest as u64 + ring_cap as u64 {
-                        anyhow::bail!(
-                            "kvarn seal: ring window {ring_cap} cannot cover the {}-position gap since the last seal: raise the kv spec's tail= (>= pass rows + 128)",
-                            pass_end - oldest
-                        );
-                    }
-                    let t0 = cur_eff / 128;
-                    let ntiles = (hi - cur_eff) / 128;
-                    if dump_on {
-                        for t in t0..hi / 128 {
-                            newly.push((slot, t));
-                        }
-                    }
-                    let push = Push::new()
-                        .p(c.tail.addr)
-                        .p(c.pool_base())
-                        .p(c.page_bytes as u64)
-                        .p(c.slot_off[slot] as u64)
-                        .p(pt0)
-                        .u(tail_cap)
-                        .u(t0)
-                        .u(slot as u32)
-                        .u(res as u32)
-                        .u(idx as u32)
-                        .u(tres)
-                        .u((KVG_GAUGE.with(|g| *g) & 1u32) | (((KVG_MSE.with(|g| *g) != 0) as u32) << 1));
-                    let p = g.pipe("kvarn_seal", &c.kvf.spec(Kind::Full(slot)))?;
-                    rec.dispatch(g, &p, &push, (ntiles, 8, 2));
-                    c.sealed.write(res * 8 + slot, &[hi]);
-                } else if hi > cur {
-                    // below tile 1 there is nothing to seal; the frontier may still announce tile 0
-                    // (inert to the read path, which never takes tile 0 from the pool).
-                    c.sealed.write(res * 8 + slot, &[hi.min(128)]);
-                }
+            for j in &jobs {
+                let push = Push::new()
+                    .p(c.tail.addr)
+                    .p(c.pool_base())
+                    .p(c.page_bytes as u64)
+                    .p(c.slot_off[j.slot] as u64)
+                    .p(pt0)
+                    .u(tail_cap)
+                    .u(j.t0)
+                    .u(j.slot as u32)
+                    .u(res as u32)
+                    .u(j.idx as u32)
+                    .u(tres)
+                    .u((KVG_GAUGE.with(|g| *g) & 1u32) | (((KVG_MSE.with(|g| *g) != 0) as u32) << 1));
+                let p = g.pipe("kvarn_seal", &c.kvf.spec(Kind::Full(j.slot)))?;
+                rec.dispatch(g, &p, &push, (j.ntiles, 8, 2));
+                // dispatch recorded -> advance the frontier (a pipe failure above leaves it untouched)
+                c.sealed.write(res * 8 + j.slot, &[j.hi]);
             }
         }
         rec.end(g)?;
         if let Some(dir) = dump {
-            std::fs::create_dir_all(&dir).ok();
             let staging = self.host_arena.borrow_mut().alloc(g, 1 << 21)?;
             for &(slot, t) in &newly {
                 for kv in 0..2usize {
@@ -5885,10 +5969,10 @@ impl Engine {
         if self.card.kvf.kvarn() && res < self.card.nres {
             if self.handoff_active {
                 // L-027: record only; the CB is prepended to the next round's single submission,
-                // never dropped (R1/R3).
-                if let Some(rec) = self.seal_upto_record(res, committed as u32, pass_end as u32, "s")? {
-                    self.pending_seal = Some(rec);
-                }
+                // never dropped (R1/R3). ROI #3: a round that seals nothing returns None and must
+                // leave an earlier pending seal CB untouched.
+                let rec = self.seal_upto_record(res, committed as u32, pass_end as u32, "s")?;
+                keep_pending(&mut self.pending_seal, rec);
             } else {
                 self.seal_upto_tagged(res, committed as u32, pass_end as u32, "s")?;
             }
@@ -6782,5 +6866,123 @@ impl Engine {
     /// Host memory (GTT) for saved state / pages.
     pub fn host_alloc(&mut self, bytes: usize) -> Result<Slice> {
         self.host_arena.borrow_mut().alloc(&self.card.g, bytes)
+    }
+}
+
+/// ROI #3: pure seal planning. With the shipped KVarN recipe (`seal_lag` 256) a steady-state token
+/// step plans no dispatch; the frontier still advances at each tile-0 / tile boundary. The plan is
+/// also the single place the ring-window backstop can fire, before any `Rec` exists.
+#[cfg(test)]
+mod seal_tests {
+    use super::{keep_pending, seal_plan, SealJob};
+
+    const LAG: u32 = 256;
+    /// `KvCfg::tail_cap()` for the shipped `tail=2304`: 128 + ceil((2304 + 144) / 128) * 128.
+    const TAIL: u32 = 2688;
+
+    fn cur(vals: &[(usize, u32)]) -> Vec<u32> {
+        let mut c = vec![0u32; 8];
+        for &(slot, v) in vals {
+            c[slot] = v;
+        }
+        c
+    }
+
+    /// `tslot` maps slot s to 100 + s so the job's compacted ring index is observable.
+    fn plan(ks: &[usize], around: &[u32], committed: u32, pass_end: u32) -> (Vec<SealJob>, Vec<(usize, u32)>) {
+        seal_plan(0, ks, around, |s| 100 + s, committed, pass_end, LAG, TAIL).unwrap()
+    }
+
+    fn dispatches(jobs: &[SealJob]) -> u32 {
+        jobs.iter().map(|j| j.ntiles).sum()
+    }
+
+    #[test]
+    fn fresh_slot_below_first_tile_plans_nothing() {
+        // hi = (committed - 256) / 128 * 128 is 0 until committed reaches 384: the common per-token
+        // step, which the old code still turned into an empty CB.
+        for committed in [0u32, 1, 128, 300, 383] {
+            let (jobs, tile0) = plan(&[2], &cur(&[(2, 0)]), committed, committed);
+            assert!(jobs.is_empty(), "committed {committed}: empty CB planned");
+            assert!(tile0.is_empty(), "committed {committed}: unexpected frontier write");
+        }
+    }
+
+    #[test]
+    fn tile0_announcement_plans_no_dispatch() {
+        // seq -> 128: only the tile-0 frontier announcement. `seal_upto_record` returns Ok(None)
+        // iff the job list is empty (it records nothing), so no CB / submit / fence wait follows.
+        let (jobs, tile0) = plan(&[2], &cur(&[(2, 0)]), 384, 384);
+        assert!(jobs.is_empty());
+        assert_eq!(tile0, vec![(2, 128)]);
+    }
+
+    #[test]
+    fn one_tile_seals_from_tile_one() {
+        // sealed frontier 128 -> hi 256: tile 1 only. t0 is the sealed tile index, not the token pos.
+        let (jobs, tile0) = plan(&[2], &cur(&[(2, 128)]), 512, 512);
+        assert_eq!(
+            jobs,
+            vec![SealJob { slot: 2, idx: 102, t0: 1, ntiles: 1, hi: 256 }]
+        );
+        assert!(tile0.is_empty());
+        assert_eq!(dispatches(&jobs), 1, "Rec::dispatches must equal sum(ntiles)");
+    }
+
+    #[test]
+    fn one_job_covers_every_crossed_tile() {
+        // 128 -> 384: tiles 1 and 2 in a single dispatch (ntiles 2).
+        let (jobs, _) = plan(&[2], &cur(&[(2, 128)]), 640, 640);
+        assert_eq!(
+            jobs,
+            vec![SealJob { slot: 2, idx: 102, t0: 1, ntiles: 2, hi: 384 }]
+        );
+        assert_eq!(dispatches(&jobs), 2);
+    }
+
+    #[test]
+    fn decision_is_per_slot() {
+        // Both slots cross together: two dispatches, each with its own compacted tslot index.
+        let (jobs, _) = plan(&[2, 4], &cur(&[(2, 128), (4, 128)]), 512, 512);
+        assert_eq!(
+            jobs,
+            vec![
+                SealJob { slot: 2, idx: 102, t0: 1, ntiles: 1, hi: 256 },
+                SealJob { slot: 4, idx: 104, t0: 1, ntiles: 1, hi: 256 },
+            ]
+        );
+        // A batch where only one sequence crosses the tile boundary seals only that slot.
+        let (jobs, _) = plan(&[2, 4], &cur(&[(2, 128), (4, 256)]), 512, 512);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].slot, 2);
+        assert_eq!(jobs[0].idx, 102);
+    }
+
+    #[test]
+    fn ring_gap_bails_before_recording() {
+        // pass_end is 3840 positions past the sealed frontier, the ring window is 2688 - 128 = 2560.
+        let err = seal_plan(0, &[2], &cur(&[(2, 256)]), |s| s, 4096, 4096, LAG, TAIL)
+            .expect_err("ring gap must bail");
+        let msg = err.to_string();
+        assert!(msg.contains("ring window 2560"), "{msg}");
+        assert!(msg.contains("3840-position gap"), "{msg}");
+    }
+
+    #[test]
+    fn rollback_neither_rewrites_nor_plans() {
+        // committed behind the sealed frontier: hi < cur, no job and no backwards frontier write.
+        let (jobs, tile0) = plan(&[2], &cur(&[(2, 512)]), 384, 384);
+        assert!(jobs.is_empty());
+        assert!(tile0.is_empty());
+    }
+
+    #[test]
+    fn pending_seal_survives_an_empty_round() {
+        // Handoff mode: a zero-work round returns None; the earlier pending CB must stay queued.
+        let mut pending = Some(7u32);
+        keep_pending(&mut pending, None);
+        assert_eq!(pending, Some(7));
+        keep_pending(&mut pending, Some(9));
+        assert_eq!(pending, Some(9));
     }
 }

@@ -1125,6 +1125,11 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter == "qsa_qk" {
         fails += qsa_qk_check(&g, &mut arena)?;
     }
+    // ROI #4: qsa_score frontier guard + strided grid (partial-ncand boundaries, every grid width;
+    // also run from kv_check in the full sweep).
+    if filter == "qsa_score" {
+        fails += qsa_score_case(&g, &mut arena)?;
+    }
     // L-041: QSA block VRAM cache fixtures standalone (filters qsa_cache / qsa-cache-miss /
     // qsa-cache-collide; also run from kv_check in the full sweep).
     if filter == "qsa_cache" || filter == "qsa-cache-miss" || filter == "qsa-cache-collide" {
@@ -3532,6 +3537,209 @@ fn qsa_sel_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     Ok(bad)
 }
 
+/// ROI #4 (`qsa_score`): the workgroup-uniform `wgbase >= ncand` guard above the LDS preamble and the
+/// grid-strided block loop. This case pins:
+///   * coverage at the partial-frontier boundaries 1 / 63..257 (workgroup 0/1 edge, subgroup and quad
+///     edges) and the EXQW window edges, plus dead rows (`r >= ncap`, `r >= tick_n`);
+///   * the unchanged per-block arithmetic against an f64 CPU mirror (fixture values are exact f16/f32
+///     multiples, so the mirror is order-insensitive);
+///   * bit-exactness across grid widths 1 / 2 / 4 / 64 / 256 against the pre-ROI grid (16 WGs/row
+///     for this 4096-block fixture). A strided-loop bug double-writes (bit diff) or loses a block
+///     (sentinel survives); a barrier crossed by only part of a workgroup hangs the fence wait.
+fn qsa_score_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    // The kernel is wave64 by construction (engine `Gpu::pipe` forces requiredSubgroupSize = 64): a wave
+    // is 4 block-groups of 16 lanes, the `SQR` LDS quad layout is per 64-lane subgroup and the butterfly
+    // is an XOR over the 16-lane group inside one subgroup. On a device without 64-lane subgroups the
+    // same source computes a different (geometry-dependent) value, so the CPU-mirror comparison is only
+    // meaningful on wave64 - skip loudly rather than report a bogus mismatch (e.g. llvmpipe: 8 lanes).
+    if !g.wave64 {
+        eprintln!("{:9} skipped: kernel needs 64-lane subgroups (no wave64 on this device)", "qsa_score");
+        return Ok(0);
+    }
+    // qsa_score.comp addresses the QSA indexer blob in BYTES (QSA_LAYER_BYTES / qsa.rs):
+    // layer stride 2950160 B, q_norm_w f32[128] @2949120, w_head f32[4] @2950144.
+    const LSTRIDE: usize = 2950160;
+    const QN_OFF: usize = 2949120;
+    const WH_OFF: usize = 2950144;
+    const QLAYER: u32 = 3;
+    const NBLK: u32 = 4096;
+    const NROW: usize = 8;
+    const SENT: u32 = 0x7fc0_0bad; // NaN poison: no shader path writes this bit pattern
+    const INV_SQRT128: f64 = 0.08838834764831845;
+    let mut fails = 0usize;
+
+    // kc row `QLAYER` of resident slot 0 (kcb = kc + (res*8 + QLAYER) * nblk * 256 B): exact f16
+    // multiples of 0.25 with both signs, so relu() and the sign mix are exercised.
+    let kval = |b: usize, d: usize| (((b * 131 + d * 17) % 9) as f32 - 4.0) * 0.25;
+    let krows = QLAYER as usize + 1;
+    let mut kb = vec![0u8; krows * NBLK as usize * 128 * 2];
+    for b in 0..NBLK as usize {
+        for d in 0..128usize {
+            let off = (QLAYER as usize * NBLK as usize + b) * 128 * 2 + d * 2;
+            kb[off..off + 2].copy_from_slice(&half::f16::from_f32(kval(b, d)).to_bits().to_le_bytes());
+        }
+    }
+    let kc = arena.alloc(g, kb.len())?;
+    kc.write(0, &kb);
+
+    // qi: 8 rows x 512 f32; q_norm_w positive; w_head post-softplus positive.
+    let mut q = vec![0f32; NROW * 512];
+    for r in 0..NROW {
+        for d in 0..512usize {
+            q[r * 512 + d] = (((r * 7 + d * 3 + (d / 8) * 5) % 7) as i32 - 3) as f32 * 0.5;
+        }
+    }
+    let qi = arena.alloc(g, q.len() * 4)?;
+    qi.write(0, &q);
+    // The QSA indexer blob is addressed in BYTES by the shader (qsa.rs QSA_LAYER_BYTES: layer stride
+    // 2950160 B, q_norm_w f32[128] @2949120, w_head f32[4] @2950144), so the fixture is a byte image
+    // too - a float-indexed vec puts q_norm_w / w_head 4x past where the shader reads them (0 gain,
+    // 0 w_head, every score exactly 0).
+    let gn = |d: usize| 1.0 + (d % 5) as f32 * 0.125;
+    let whv = [0.5f32, 1.0, 1.5, 2.0];
+    let wbase = QLAYER as usize * LSTRIDE;
+    let mut w = vec![0u8; wbase + LSTRIDE];
+    for d in 0..128usize {
+        let o = wbase + QN_OFF + 4 * d;
+        w[o..o + 4].copy_from_slice(&gn(d).to_le_bytes());
+    }
+    for (h, v) in whv.iter().enumerate() {
+        let o = wbase + WH_OFF + 4 * h;
+        w[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let wb = arena.alloc(g, w.len())?;
+    wb.write(0, &w);
+
+    let score = arena.alloc(g, NROW * NBLK as usize * 4)?;
+    let poison = vec![f32::from_bits(SENT); NROW * NBLK as usize];
+    let tick = arena.alloc(g, (16 + NROW * 12) * 4)?;
+
+    let ncand_of = |pos: u32, exq: u32, qw: u32| -> u32 {
+        let nblk_g = ((pos + 1) >> 2).min(NBLK);
+        // EXQW == 0 is the legacy full-row frontier (qsa_score.comp: ncand == nblk_g)
+        if exq == 0 {
+            return nblk_g;
+        }
+        let kme = if pos + 1 > qw { (pos + 1 - qw) & !31 } else { 0 };
+        (kme >> 2).min(nblk_g)
+    };
+    // CPU mirror: the shader's raw-Q four-head RMS scale, then the 16-lane butterfly dot per head and
+    // the unchanged relu / w_head / invsqrt(128) epilogue, in f64.
+    let mirror = |r: usize, pos: u32, exq: u32, qw: u32| -> (Vec<f32>, u32) {
+        let ncand = ncand_of(pos, exq, qw);
+        let mut wh = [0f64; 4];
+        for h in 0..4usize {
+            let mut sq = 0f64;
+            for d in 0..128usize {
+                let v = q[r * 512 + h * 128 + d] as f64;
+                sq += v * v;
+            }
+            wh[h] = whv[h] as f64 / (sq / 128.0 + 1e-6).sqrt();
+        }
+        let mut out = vec![0f32; ncand as usize];
+        for b in 0..ncand as usize {
+            let mut d4 = [0f64; 4];
+            for lane in 0..16usize {
+                for j in 0..4usize {
+                    let d0 = lane * 8 + 2 * j;
+                    let d1 = d0 + 1;
+                    let (k0, k1) = (kval(b, d0) as f64, kval(b, d1) as f64);
+                    for h in 0..4usize {
+                        let q0 = q[r * 512 + h * 128 + d0] as f64 * gn(d0) as f64;
+                        let q1 = q[r * 512 + h * 128 + d1] as f64 * gn(d1) as f64;
+                        d4[h] += q0 * k0 + q1 * k1;
+                    }
+                }
+            }
+            out[b] = ((0..4).map(|h| wh[h] * d4[h].max(0.0)).sum::<f64>() * INV_SQRT128) as f32;
+        }
+        (out, ncand)
+    };
+
+    let tickw = |rows: &[u32]| -> Vec<u32> {
+        let mut t = vec![0u32; 16 + NROW * 12];
+        t[0] = rows.len() as u32;
+        t[1] = 1;
+        t[2] = rows.len() as u32;
+        for (r, &pos) in rows.iter().enumerate() {
+            t[16 + r * 12] = 0; // seq 0: every row reads kc row QLAYER of resident slot 0
+            t[16 + r * 12 + 1] = pos;
+        }
+        t
+    };
+    let run = |tickw: &[u32], exq: u32, qw: u32, ncap: u32, nx: u32| -> Result<Vec<u32>> {
+        score.write(0, &poison);
+        tick.write(0, tickw);
+        let p = g.pipe("qsa_score", &[QLAYER, exq, qw])?;
+        let push = Push::new().p(qi.addr).p(kc.addr).p(wb.addr).p(score.addr).p(tick.addr)
+            .u(NBLK).u(0u32).u(0u32).u(ncap);
+        assert_eq!(push.0.len(), 56, "qsa_score push layout");
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        rec.dispatch(g, &p, &push, (nx, tickw[0], 1));
+        qsa_submit(g, &mut rec)?;
+        Ok(score.read::<u32>(0, NROW * NBLK as usize))
+    };
+
+    let mut check = |name: &str, tickw: &[u32], exq: u32, qw: u32, ncap: u32| -> Result<()> {
+        // 4096 blocks / 256 = 16 workgroups per row: the exact pre-ROI grid for this fixture.
+        let refbits = run(tickw, exq, qw, ncap, 16)?;
+        for nx in [1u32, 2, 4, 16, 64, 256] {
+            let got = run(tickw, exq, qw, ncap, nx)?;
+            if got != refbits {
+                fails += 1;
+                let first = got.iter().zip(&refbits).position(|(a, b)| a != b);
+                eprintln!("  qsa_score {name} nx {nx}: bit diff at word {first:?}");
+            }
+        }
+        let rows = tickw[0] as usize;
+        for r in 0..NROW {
+            let row = &refbits[r * NBLK as usize..(r + 1) * NBLK as usize];
+            if r >= rows || (r as u32) >= ncap {
+                if let Some(i) = row.iter().position(|&v| v != SENT) {
+                    fails += 1;
+                    eprintln!("  qsa_score {name} row {r}: dead row written at block {i}");
+                }
+                continue;
+            }
+            let (want, ncand) = mirror(r, tickw[16 + r * 12 + 1], exq, qw);
+            for (b, &wv) in row.iter().enumerate() {
+                if b < ncand as usize {
+                    let got = f32::from_bits(wv);
+                    if !((got as f64 - want[b] as f64).abs() <= 1e-4 * (want[b].abs().max(1.0) as f64)) {
+                        fails += 1;
+                        if fails < 12 {
+                            eprintln!("  qsa_score {name} row {r} b {b}: {got:e} vs mirror {:e}", want[b]);
+                        }
+                    }
+                } else if wv != SENT {
+                    fails += 1;
+                    if fails < 12 {
+                        eprintln!("  qsa_score {name} row {r}: block {b} >= ncand {ncand} written");
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    // 1) Partial-frontier sweep at the WG / subgroup / quad edges, EXQW = 0 so ncand == nblk_g.
+    for nc in [1u32, 63, 64, 65, 127, 128, 129, 255, 256, 257] {
+        check(&format!("ncand {nc}"), &tickw(&[4 * nc - 1]), 0, 1024, 1)?;
+    }
+    // 2) EXQW window edges (kme = (pos + 1 - QW) & ~31): 0 candidates, a partial quad row, full rows.
+    for (pos, qw) in [(1023u32, 1024u32), (1055, 1024), (1100, 1024), (2047, 1024), (4095, 1024), (2047, 2048), (2100, 2048)] {
+        check(&format!("exqw pos {pos} qw {qw}"), &tickw(&[pos]), 1, qw, 1)?;
+    }
+    // 3) The row guard: rows >= ncap stay untouched even though the grid dispatches them.
+    check("ncap 6", &tickw(&[3, 255, 511, 1023, 2047, 4095, 4095, 4095]), 0, 1024, 6)?;
+    // 4) tick_n < ncap: rows past tick_n are never dispatched.
+    check("tick_n 2 ncap 8", &tickw(&[3, 1023]), 0, 1024, 8)?;
+
+    eprintln!("{:9} 19 boundary / grid cases: {}", "qsa_score", if fails == 0 { "ok" } else { "FAIL" });
+    Ok(fails)
+}
+
 fn qsa_submit(g: &Gpu, rec: &mut Rec) -> Result<()> {
     rec.end(g)?;
     let fl = g.fence()?;
@@ -4902,6 +5110,9 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         fails += bad;
         eprintln!("{:9} nblk 513 mismatches {} {}", "qsa_sel", bad, if bad == 0 { "ok" } else { "FAIL" });
     }
+
+    // 3a2b) ROI #4: qsa_score's frontier guard + strided grid over the partial-ncand boundaries.
+    fails += qsa_score_case(g, arena)?;
 
     // 3b) kv_tail is format-free: one case pins the ring addressing and the push layout
     {
