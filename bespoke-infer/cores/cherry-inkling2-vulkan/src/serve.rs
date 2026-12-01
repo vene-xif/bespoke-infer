@@ -285,6 +285,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
             let w = spec_w.min(7);
             e.spec_attach(res, cur_p, w, 0, None)?;
             e.run_cands_spec(&mk(res, cur_p, 1, 1), 1)?;
+            e.spec_note_pass(1);
             cur_p += 1;
             if do_draft {
                 let _ = e.spec_draft_round(1000, cur_p, w)?;
