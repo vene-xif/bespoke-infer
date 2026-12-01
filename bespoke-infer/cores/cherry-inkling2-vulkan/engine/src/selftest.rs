@@ -964,6 +964,176 @@ fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice)
     Ok(fails)
 }
 
+/// Q4_K 6-bit sub-block scale / min (dq.glsl:48-57), sub-block `cc` = 0..7 of a 144 B block.
+fn q4k_scale_min(blk: &[u8], cc: usize) -> (f32, f32) {
+    let b = |i: usize| blk[i] as usize;
+    let (sc, mn) = if cc < 4 {
+        (b(4 + cc) & 63, b(8 + cc) & 63)
+    } else {
+        let a = b(8 + cc);
+        ((a & 15) | ((b(cc) >> 6) << 4), (a >> 4) | ((b(4 + cc) >> 6) << 4))
+    };
+    (sc as f32, mn as f32)
+}
+
+/// Exact per-32-group reference of the FMT=3 shader arm: `dsum * (d*sc) * dx - (dmin*mn) * xsum`.
+/// `q` nibbles are 0..15 (exact i8), `x` comes from the Q8_1 block's i8 bytes / f32 dx / f32 sum.
+fn q4k_dot4_ref(row: &[u8], k: usize, qx: &[i8], dx: &[f32], xsum: &[f32]) -> f64 {
+    let mut out = 0f64;
+    for g in 0..k / 32 {
+        let cc = g & 7;
+        let j = cc >> 1;
+        let hi = cc & 1;
+        let off = (g >> 3) * 144;
+        let blk = &row[off..off + 144];
+        let d = half::f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
+        let dmin = half::f16::from_bits(u16::from_le_bytes([blk[2], blk[3]])).to_f32();
+        let (sc, mn) = q4k_scale_min(blk, cc);
+        let (d1, m1) = ((d * sc) as f64, (dmin * mn) as f64);
+        let mut dsum = 0i64;
+        for k4 in 0..8 {
+            let l0 = 4 * (k4 & 3) + 16 * (k4 >> 2);
+            let word = u32::from_le_bytes(blk[16 + 32 * j + l0..20 + 32 * j + l0].try_into().unwrap());
+            let qw = (word >> (4 * hi)) & 0x0F0F0F0F;
+            for i in 0..4 {
+                dsum += ((qw >> (8 * i)) & 255) as i64 * qx[g * 32 + l0 + i] as i64;
+            }
+        }
+        out += dsum as f64 * d1 * dx[g] as f64 - m1 * xsum[g] as f64;
+    }
+    out
+}
+
+/// ROI #18: Q4_K (fmt 3) arm of mmv7_q5_q6_dot4 vs the CPU gguf_dequant twin, at nb = 1/2/4/8 and
+/// K x M = 2304x3072, 2304x2304, 3072x1024, 2304x512. Synthetic 144 B blocks use the real 6-bit
+/// scale/min layout and 0..15 nibbles; row 0's first 32 CPU-dequantized weights are byte-checked.
+/// Activations use the x_quant.comp Q8_1 layout; the dot reference uses the shader's group math in f64.
+/// Gate: relL2 < 1e-6, 0 nonfinite (the Q5_K / Q6_K dot4 tolerance), no NaN from dead rows.
+fn q4_dot4_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    let mut seed = 0x1234_5678_9ABC_DEF0u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
+    let mut fails = 0usize;
+    for (k, m) in [(2304usize, 3072usize), (2304, 2304), (3072, 1024), (2304, 512)] {
+        ensure!(k % 256 == 0 && m >= 512, "q4_dot4 fixture needs K % 256 == 0 and M >= 512");
+        let rb = k / 256 * 144;
+        let mut wb = vec![0u8; m * rb];
+        for row in 0..m {
+            for blk in 0..k / 256 {
+                let o = row * rb + blk * 144;
+                let d = 0.125 + (blk % 4) as f32 * 0.0625;
+                let dmin = 0.03125 + (blk % 3) as f32 * 0.015625;
+                wb[o..o + 2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+                wb[o + 2..o + 4].copy_from_slice(&half::f16::from_f32(dmin).to_bits().to_le_bytes());
+                for cc in 0..8 {
+                    let sc = 2 + (next() % 14) as u8;
+                    let mn = 1 + (next() % 4) as u8;
+                    if cc < 4 {
+                        wb[o + 4 + cc] = sc;
+                        wb[o + 8 + cc] = mn;
+                    } else {
+                        wb[o + 8 + cc] = (sc & 15) | ((mn as u8) << 4);
+                        wb[o + cc] |= ((sc >> 4) as u8) << 6;
+                        wb[o + 4 + cc] |= ((mn >> 4) as u8) << 6;
+                    }
+                }
+                for j in 0..4 {
+                    for l in 0..32 {
+                        wb[o + 16 + 32 * j + l] = ((next() % 16) as u8) | (((next() % 16) as u8) << 4);
+                    }
+                }
+            }
+        }
+        // Oracle: gguf_dequant must agree with the fixture's own first sub-block decode.
+        let mut oracle = vec![0f32; k];
+        gguf_dequant::dequant(GgmlType::Q4_K, &wb[..rb], &mut oracle)?;
+        let d0 = half::f16::from_bits(u16::from_le_bytes([wb[0], wb[1]])).to_f32();
+        let dm0 = half::f16::from_bits(u16::from_le_bytes([wb[2], wb[3]])).to_f32();
+        let (sc0, mn0) = q4k_scale_min(&wb[..rb], 0);
+        for l in 0..32 {
+            let want = d0 * sc0 * (wb[16 + l] & 15) as f32 - dm0 * mn0;
+            ensure!((oracle[l] - want).abs() <= 1e-6, "q4_dot4 fixture disagrees with gguf_dequant at {l}");
+        }
+        let ws = arena.alloc(g, wb.len())?;
+        ws.write(0, &wb);
+        let ys = arena.alloc(g, 8 * m * 4)?;
+        let check_rows: Vec<usize> = if m > 64 { (0..32).chain(m - 32..m).collect() } else { (0..m).collect() };
+        for nb in [1usize, 2, 4, 8] {
+            let blocks = k / 32;
+            let mut xq = vec![0u8; nb * blocks * 40];
+            let mut qx = vec![0i8; nb * k];
+            let mut dxs = vec![0f32; nb * blocks];
+            let mut sums = vec![0f32; nb * blocks];
+            for b in 0..nb {
+                for bl in 0..blocks {
+                    let mut xs = [0f32; 32];
+                    let (mut mx, mut sum) = (0f32, 0f32);
+                    for (i, x) in xs.iter_mut().enumerate() {
+                        let v = next();
+                        *x = 0.125 + ((v >> 40) as f32 / (1u64 << 24) as f32) * 0.5;
+                        mx = mx.max(*x);
+                        sum += *x;
+                        qx[b * k + bl * 32 + i] = 1; // overwritten after dx is known
+                    }
+                    let dx = mx / 127.0;
+                    let off = (b * blocks + bl) * 40;
+                    for i in 0..32 {
+                        let q = (xs[i] / dx).round().clamp(-127.0, 127.0) as i8;
+                        xq[off + i] = q as u8;
+                        qx[b * k + bl * 32 + i] = q;
+                    }
+                    xq[off + 32..off + 36].copy_from_slice(&dx.to_le_bytes());
+                    xq[off + 36..off + 40].copy_from_slice(&sum.to_le_bytes());
+                    dxs[b * blocks + bl] = dx;
+                    sums[b * blocks + bl] = sum;
+                }
+            }
+            let xqs = arena.alloc(g, xq.len())?;
+            xqs.write(0, &xq);
+            let spec = vec![nb as u32, blocks as u32, 4, 256, 64, 4, 1, 0, 3];
+            let p = g.pipe("mmv7_q5_q6_dot4", &spec)?;
+            let push = Push::new()
+                .p(ws.addr).p(0u64).p(ys.addr).p(xqs.addr).p(0u64).p(0u64)
+                .u(rb as u32).u(k as u32).u(m as u32).u(nb as u32)
+                .u(k as u32).u(m as u32).u(1).u(0).u(0).u(0).f(1.0).u(1);
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            rec.tag = Some("q4_dot4");
+            rec.dispatch(g, &p, &push, (m.div_ceil(16) as u32, 1, 1));
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            let got: Vec<f32> = ys.read(0, nb * m);
+            let (mut num, mut den, mut bad) = (0f64, 0f64, 0usize);
+            for b in 0..nb {
+                for &r in &check_rows {
+                    let want = q4k_dot4_ref(&wb[r * rb..(r + 1) * rb], k,
+                        &qx[b * k..(b + 1) * k], &dxs[b * blocks..(b + 1) * blocks],
+                        &sums[b * blocks..(b + 1) * blocks]);
+                    let gv = got[b * m + r] as f64;
+                    if !gv.is_finite() || !want.is_finite() {
+                        bad += 1;
+                        continue;
+                    }
+                    num += (gv - want).powi(2);
+                    den += want.powi(2);
+                }
+            }
+            unsafe { g.device.destroy_fence(f, None) };
+            let rel = (num / den.max(1e-12)).sqrt();
+            let ok = rel < 1e-6 && bad == 0;
+            if !ok {
+                fails += 1;
+            }
+            eprintln!("q4_dot4 {k:4}x{m:4} nb{nb} relL2 {rel:.2e} {bad} nonfinite {}", if ok { "ok" } else { "FAIL" });
+        }
+    }
+    Ok(fails)
+}
+
 pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Option<&std::path::Path>, filter: &str) -> Result<()> {
     if filter == "ckpt" {
         // engine-level checkpoint parity (hybrid-cache overhaul): own engine boot, no kernel cases
@@ -1258,6 +1428,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     // P1 wave-rich controls: ctrl_down_ks8 + ctrl_post_w4 vs the mmv + ctrl_post triple (filter: ctrl_ks8)
     if filter.is_empty() || filter == "ctrl_ks8" {
         fails += ctrl_ks8_check(model, &g, &mut arena)?;
+    }
+    // ROI #18: Q4_K FMT=3 dot4 arm vs the CPU dequant twin (filters q4_dot4 / mmv7_q4_dot4).
+    if filter.is_empty() || filter == "q4_dot4" || filter == "mmv7_q4_dot4" {
+        fails += q4_dot4_check(&g, &mut arena)?;
     }
     ensure!(fails == 0, "{fails} kernel checks failed");
     Ok(())

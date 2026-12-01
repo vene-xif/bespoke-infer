@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 /// per workgroup and specialization flags (decode wave 1): bit 0 = codebook read through the cache instead of copied
 /// to LDS (L-004; the legacy `3100 + waves` is exactly flags = 1), bit 1 = x read globally instead of from padded LDS
 /// (XLDS = 0), bit 2 = compiler-unrolled superblock loop (UNR = 1; default rolled). 4000 + waves = mmv7.
+/// 5000 + NBB * 16 + WAVES = mmv7_q8_dot4 / mmv7_q5_q6_dot4 (NBB = xq rows staged per dispatch, WAVES =
+/// waves per workgroup); only the dedicated `dot4` tune key carries this range.
 pub type Choice = u32;
 
 pub const PERSIST_WGS: [u32; 3] = [72, 144, 288];
@@ -27,6 +29,26 @@ pub fn mmv7_choice(t: &Tensor, nb: u32, c: Choice) -> (Vec<u32>, (u32, u32, u32)
     let wv = c - 4000;
     let wgs = t.rows().div_ceil(8 * wv as usize) as u32;
     (gpu::mmv7_spec(t.fmt, nb, t.k(), wv), (wgs.min(32768), wgs.div_ceil(32768), 1))
+}
+
+/// Chunk size for a dot4 candidate: the half-chunk is clamped to one row (`nb == 1` -> 1, never 0).
+pub fn dot4_nbb(nb: u32) -> u32 {
+    (nb / 2).max(1)
+}
+
+/// (pipeline spec, workgroup grid) of a dot4 choice (`c = 5000 + NBB * 16 + WAVES`). RPW = 4, SG = 64 and
+/// XLD = 1 are fixed (kernel-kb winner config). The K-quant shader needs all NINE words: `t.fmt` at index 8
+/// selects the Q4_K / Q5_K / Q6_K extraction arm; dropping it silently runs the Q5_K arm.
+pub fn mmv7_dot4_choice(t: &Tensor, c: Choice) -> (Vec<u32>, (u32, u32, u32)) {
+    let d = c - 5000;
+    let nbb = d / 16;
+    let waves = d % 16;
+    let mut spec = vec![nbb, (t.k() / 32) as u32, 4, 64 * waves, 64, waves, 1, 0];
+    if matches!(t.fmt, 3 | 4 | 5) {
+        spec.push(t.fmt);
+    }
+    let wgs = t.rows().div_ceil(4 * waves as usize) as u32;
+    (spec, (wgs, 1, 1))
 }
 /// True for either mmv6 encoding (`2000..3000` = SGN 1, `3000..4000` = SGN 0).
 pub fn mmv6_family(ch: Choice) -> bool {
@@ -156,13 +178,17 @@ fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crat
 /// 25: MoE candidates are timed with the Infinity Cache flushed between reps (256 MiB read sweep;
 /// `CHERRY_TUNE_COLD=0` opts out, dense keys keep the warm loop), plus `SGN=1` (sign into the grid value) mmv6
 /// arms at `2000 + flags*100 + waves` for MoE fmt 6-9 - bit-identical arms, cold-ranked.
-const CANDIDATES_VERSION: u32 = 25;
+/// 26: `q` / `gate` dense keys are split (`-q` / `-gate` tag), dense >= 512-row weights are ranked with the
+/// existing `ic_flush` cold eviction (ROI #8 scratch, no second shader), and the dedicated `-dot4` key sweeps
+/// `5000 + NBB*16 + WAVES` chunk/wave choices with synthetic Q8_1 activations.
+const CANDIDATES_VERSION: u32 = 26;
 
 /// Tune key; `situ` = the fused MoE gate_up SiTU choice (mmv6 SITU = 1 only, so it tunes separately:
-/// a non-SITU best choice need not be best with the fused epilogue).
-pub fn key(t: &Tensor, moe: bool, nb: u32, situ: bool) -> String {
+/// a non-SITU best choice need not be best with the fused epilogue). `tag` splits only the dense `q` / `gate`
+/// roles (and carries the `dot4` family); MoE / prefill / every other role keep the shared key.
+pub fn key_t(t: &Tensor, moe: bool, nb: u32, situ: bool, tag: &str) -> String {
     format!(
-        "v{CANDIDATES_VERSION}-f{}-k{}-m{}-rb{}-{}-nb{}{}{}",
+        "v{CANDIDATES_VERSION}-f{}-k{}-m{}-rb{}-{}-nb{}{}{}{}",
         t.fmt,
         t.k(),
         t.rows(),
@@ -170,8 +196,13 @@ pub fn key(t: &Tensor, moe: bool, nb: u32, situ: bool) -> String {
         if moe { "moe" } else { "dense" },
         nb,
         if situ { "-situ" } else { "" },
-        if t.soa.is_some() { "-soa" } else { "" }
+        if t.soa.is_some() { "-soa" } else { "" },
+        if tag.is_empty() { String::new() } else { format!("-{tag}") }
     )
+}
+
+pub fn key(t: &Tensor, moe: bool, nb: u32, situ: bool) -> String {
+    key_t(t, moe, nb, situ, "")
 }
 
 impl Tune {
@@ -240,7 +271,7 @@ fn cold_flush(g: &Gpu, arena: &mut Arena) -> Option<(Slice, Slice, u32)> {
 /// Time candidates for tensor `t` (dense with `nb` rows, or expert mode with 8 pairs) and return the fastest choice.
 /// `situ` (decode wave 1): only mmv6 candidates, dispatched with SITU = 1 (`M` = gate rows, like the engine's fused
 /// gate_up push). An mmv6-ineligible situ tensor returns 0, which makes the engine fall back to mmv_moe + situ.
-pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, situ: bool) -> Result<Choice> {
+pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, situ: bool, dot4: bool) -> Result<Choice> {
     let mut a = Arena::new(Place::DeviceOnly, 0);
     let mut h = Arena::new(Place::Device, 0);
     let k = t.k();
@@ -327,6 +358,50 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
             cands.push(4000 + wv);
         }
     }
+    // v26: the dedicated `-dot4` key sweeps chunk/wave specialization of the Q8_1 dot4 family on the real
+    // dense tensor. `nb/2` is clamped to one row (nb = 1 must yield NBB = 1, never 0). Only this key carries
+    // 5000..6000 choices; the ordinary key keeps its mmv/mmv3/mmv4/mmv6/mmv7 ladder and can never fall through.
+    let dense_dot4 = !moe && !situ && t.soa.is_none() && (1..=8).contains(&nb) && t.rows() >= 512
+        && (t.fmt == 2 && k % 32 == 0 || matches!(t.fmt, 3 | 4 | 5) && k % 256 == 0);
+    let dot4_on = dot4 && dense_dot4 && std::env::var("CHERRY_TUNE_DOT4").map_or(true, |v| v.trim() != "0");
+    let xq = if dot4_on {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ ((k as u64) << 17) ^ nb as u64;
+        let mut bytes = vec![0u8; nb as usize * (k / 32) * 40];
+        for b in 0..nb as usize {
+            for blk in 0..k / 32 {
+                let mut xs = [0f32; 32];
+                let (mut mx, mut sum) = (0f32, 0f32);
+                for x in &mut xs {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    *x = 0.125 + ((seed >> 40) as f32 / (1u64 << 24) as f32) * 0.5;
+                    mx = mx.max(*x);
+                    sum += *x;
+                }
+                let dx = mx / 127.0;
+                let off = (b * (k / 32) + blk) * 40;
+                for (i, x) in xs.iter().enumerate() {
+                    bytes[off + i] = (x / dx).round().clamp(-127.0, 127.0) as i8 as u8;
+                }
+                bytes[off + 32..off + 36].copy_from_slice(&dx.to_le_bytes());
+                bytes[off + 36..off + 40].copy_from_slice(&sum.to_le_bytes());
+            }
+        }
+        let s = h.alloc(g, bytes.len())?;
+        s.write(0, &bytes);
+        let mut seen = Vec::new();
+        for w in [2u32, 4, 8] {
+            for n in [nb, dot4_nbb(nb)] {
+                let c = 5000 + n * 16 + w;
+                if !seen.contains(&c) {
+                    cands.push(c);
+                    seen.push(c);
+                }
+            }
+        }
+        Some(s)
+    } else {
+        None
+    };
     if !situ && t.soa.is_none() && (nb == 1 || moe) {
         for r in [4u32, 8, 16] {
             let sp = gpu::mmv4_spec(t.row_bytes, k, r as usize);
@@ -335,22 +410,30 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
             }
         }
     }
-    // v25: cold ranking for MoE keys only. The flush and the candidate share ONE Rec and ONE submit; the
-    // full barrier `Rec::dispatch` emits after every ungrouped dispatch orders the two kernels (no extra
-    // `Rec::barrier` needed). `ic_flush` has its own profile tag, so the candidate timing is looked up by
-    // pipeline name below. Dense keys keep the byte-identical warm loop.
+    // v25/v26: cold ranking for MoE keys and eligible dense keys. The flush and the candidate share ONE Rec
+    // and ONE submit; `Rec::dispatch`'s full barrier after every ungrouped dispatch orders the two kernels.
+    // `ic_flush` (ROI #8 scratch, reused as-is) has its own profile tag, so the candidate timing is looked up
+    // by pipeline name below, never by `values().next()`.
     let cold_on = std::env::var("CHERRY_TUNE_COLD").map_or(true, |v| v.trim() != "0");
+    let dense_cold = dense_dot4 && cold_on;
     let mut flush_arena = Arena::new(Place::DeviceOnly, 0);
-    let flush = if moe && cold_on { cold_flush(g, &mut flush_arena) } else { None };
+    let flush = if (moe || dense_cold) && cold_on { cold_flush(g, &mut flush_arena) } else { None };
     let flush_pipe = flush.map(|_| g.pipe("ic_flush", &[])).transpose()?;
     let flush_push = flush.map(|(src, sink, _)| Push::new().p(src.addr).p(sink.addr).u((src.bytes / 4) as u32));
     for c in cands {
-        let (pipe, grid, push) = if c == 0 {
+        let (pipe, grid, push) = if (5000..6000).contains(&c) {
+            let Some(xq) = xq else { unreachable!("dot4 choice without an xq region") };
+            let (spec, grid) = mmv7_dot4_choice(t, c);
+            let pname = if t.fmt == 2 { "mmv7_q8_dot4" } else { "mmv7_q5_q6_dot4" };
+            let pipe = g.pipe(pname, &spec)?;
+            let push = mk_push(t, &x, &y, &xq, &ids, ones, tabs, k, m, spec[0]);
+            (pipe, grid, push)
+        } else if c == 0 {
             let pipe = g.pipe("mmv", &[t.fmt, if moe { 1 } else { nb }, moe as u32, 0])?;
             let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, m, if moe { pairs } else { nb });
             (pipe, (m.min(32768) as u32, m.div_ceil(32768) as u32, pairs), push)
         } else if c >= 100 {
-            let (spec, grid) = if c >= 4000 {
+            let (spec, grid) = if (4000..5000).contains(&c) {
                 mmv7_choice(t, nb, c)
             } else if mmv6_family(c) {
                 // tune_one's synthetic ids hold 64 routing entries with no ids[64+] permutation scratch.
@@ -362,7 +445,7 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
             } else {
                 mmv4_choice(t, moe, c, pairs)
             };
-            let pname = if c >= 4000 { "mmv7" } else if mmv6_family(c) { "mmv6" } else { "mmv4" };
+            let pname = if (4000..5000).contains(&c) { "mmv7" } else if mmv6_family(c) { "mmv6" } else { "mmv4" };
             let pipe = g.pipe(pname, &spec)?;
             // situ: M / ldy = the gate row count (rows / 2), like the engine's fused push; the SoA plane offsets
             // follow `tabs` on mmv6 only (constant_id 13 layout), and beta / lb ride last
@@ -454,5 +537,55 @@ mod tune_tests {
         assert_eq!(mmv6_min_wgs(&t, 2116, 8, 1000), 2101);
         assert_eq!(mmv6_min_wgs(&t, 3116, 8, 1000), 3101);
         assert_eq!(mmv6_min_wgs(&t, 4002, 8, 1000), 4002);
+    }
+
+    fn q4k() -> Tensor {
+        Tensor {
+            addr: 0,
+            ty: GgmlType::Q4_K,
+            fmt: 3,
+            dims: vec![2304, 3072],
+            row_bytes: 144 * (2304 / 256),
+            expert_bytes: 0,
+            soa: None,
+        }
+    }
+
+    #[test]
+    fn key_t_appends_only_the_requested_role_tag() {
+        let t = q4k();
+        let base = key(&t, false, 4, false);
+        assert_eq!(base, key_t(&t, false, 4, false, ""));
+        assert_eq!(key_t(&t, false, 4, false, "q"), format!("{base}-q"));
+        assert_eq!(key_t(&t, false, 4, false, "gate"), format!("{base}-gate"));
+        assert_eq!(key_t(&t, false, 4, false, "dot4"), format!("{base}-dot4"));
+        assert_ne!(key_t(&t, false, 4, false, "q"), key_t(&t, false, 4, false, "gate"));
+        assert_eq!(key(&t, true, 8, true), key_t(&t, true, 8, true, ""));
+    }
+
+    #[test]
+    fn dot4_choice_encodes_nbb_waves_and_keeps_fmt_at_spec_index_8() {
+        let t = q4k();
+        for (n, w) in [(1u32, 2u32), (2, 4), (4, 8), (8, 2)] {
+            let (spec, grid) = mmv7_dot4_choice(&t, 5000 + n * 16 + w);
+            assert_eq!(spec.len(), 9, "the K-quant dot4 shader needs all nine constants");
+            assert_eq!((spec[0], spec[3], spec[4], spec[5]), (n, 64 * w, 64, w));
+            assert_eq!(spec[8], 3, "t.fmt must never be dropped from the fallback spec");
+            assert_eq!(grid, (3072u32.div_ceil(4 * w), 1, 1));
+        }
+        let q8 = q4k();
+        let mut q8 = q8.clone();
+        q8.fmt = 2;
+        q8.row_bytes = 2304 / 32 * 34;
+        assert_eq!(mmv7_dot4_choice(&q8, 5000 + 8 * 16 + 4).0.len(), 8);
+        assert!(!mmv6_family(5000) && !mmv6_family(5136));
+    }
+
+    #[test]
+    fn dot4_half_chunk_never_becomes_zero() {
+        assert_eq!(dot4_nbb(1), 1);
+        assert_eq!(dot4_nbb(2), 1);
+        assert_eq!(dot4_nbb(4), 2);
+        assert_eq!(dot4_nbb(8), 4);
     }
 }

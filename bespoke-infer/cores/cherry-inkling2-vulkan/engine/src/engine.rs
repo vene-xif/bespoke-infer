@@ -419,6 +419,13 @@ fn mmv7_q56_dot4() -> bool {
     std::env::var("CHERRY_MMV7_Q56_DOT4").map_or_else(|_| mmv7_q8_dot4(), |v| v != "0")
 }
 
+/// ROI #18: Q4_K (fmt 3) arm of `mmv7_q5_q6_dot4.comp`. Verified on RX 6900 XT: selftest q4_dot4
+/// 16/16 (relL2 3.5e-8..5.1e-8), 32k spec-check W=0,1,3 0/64 mismatches, paired bench-ram 32768
+/// 13.97/14.00 ms vs 14.00/14.14 ms baseline. ON by default with `mmv7_q56_dot4()`; `=0` opts out.
+fn mmv7_q4_dot4() -> bool {
+    std::env::var("CHERRY_MMV7_Q4_DOT4").map_or_else(|_| mmv7_q56_dot4(), |v| v != "0")
+}
+
 /// gemm_mmq v5 (prefill wave 5): v4 numerics (16/16 bit-identical on the 6900 XT), coalesced
 /// Q8_0/Q6_K/NVFP4 staging, 16-entry FP4 nibble LUT and an RM spec constant (0 spilled VGPRs).
 /// ON by default with CHERRY_MMQ=1; CHERRY_NO_MMQ_V5=1 falls back to gemm_mmq v4 for a clean A/B.
@@ -1979,19 +1986,35 @@ impl K<'_> {
         }
     }
 
+    /// Only these two dense roles get their own tune key: every other projection shares one shape key
+    /// (attn_rel is visited 48x/step and must not inflate the key space, LOG L-004).
+    fn dense_tag(label: &str) -> &'static str {
+        match label {
+            "q" => "q",
+            "gate" => "gate",
+            _ => "",
+        }
+    }
+
     /// Tuned kernel for a mat-vec shape (times candidates on first use; persisted per card).
     fn choice(&self, t: &Tensor, moe: bool, nb: u32) -> Result<crate::tune::Choice> {
-        self.choice_s(t, moe, nb, false)
+        self.choice_s(t, moe, nb, false, "")
+    }
+
+    /// Same shape with a role tag (`q` / `gate`) or the dedicated `dot4` family key.
+    fn choice_t(&self, t: &Tensor, moe: bool, nb: u32, tag: &str) -> Result<crate::tune::Choice> {
+        self.choice_s(t, moe, nb, false, tag)
     }
 
     /// As `choice`, with the fused SiTU epilogue as part of the tune key (decode wave 1): the `gate_up` SITU = 1
     /// dispatch gets its own optimal (WAVES, TLDS, XLDS, UNR) instead of inheriting the non-SITU choice.
-    fn choice_s(&self, t: &Tensor, moe: bool, nb: u32, situ: bool) -> Result<crate::tune::Choice> {
-        let key = crate::tune::key(t, moe, nb, situ);
+    /// `tag` is appended AFTER `-situ` / `-soa`; only `choice_t` passes a non-empty tag.
+    fn choice_s(&self, t: &Tensor, moe: bool, nb: u32, situ: bool, tag: &str) -> Result<crate::tune::Choice> {
+        let key = crate::tune::key_t(t, moe, nb, situ, tag);
         if let Some(&c) = self.c.tune.borrow().map.get(&key) {
             return Ok(c);
         }
-        let c = crate::tune::tune_one(&self.c.g, t, moe, nb, self.c.bufs.tabs.addr, self.c.bufs.ones.addr, situ)?;
+        let c = crate::tune::tune_one(&self.c.g, t, moe, nb, self.c.bufs.tabs.addr, self.c.bufs.ones.addr, situ, tag == "dot4")?;
         let mut tu = self.c.tune.borrow_mut();
         tu.map.insert(key, c);
         tu.dirty = true;
@@ -2002,7 +2025,7 @@ impl K<'_> {
     /// never against the raw tune value (AUX_NO_MMV7/3 and the batch>1 mmv6 rewrite fold in here).
     fn mmv_eff(&self, t: &Tensor, label: &'static str, nb: u32) -> Result<crate::tune::Choice> {
         if self.emu { return Ok(0); }
-        let ch = self.choice(t, false, nb)?;
+        let ch = self.choice_t(t, false, nb, Self::dense_tag(label))?;
         let ch = if label == "q" && nb == 1 && !self.pf() { crate::tune::mmv6_min_wgs(t, ch, 1, dense_wgs_min()) } else { ch };
         let ch = if (100..4000).contains(&ch) && nb > 1 { 0 } else { ch };
         let ch = if nb > 1 && ((4000..5000).contains(&ch) && std::env::var("AUX_NO_MMV7").is_ok()
@@ -2017,9 +2040,16 @@ impl K<'_> {
     fn mmv_pipe(&self, t: &Tensor, moe: bool, nb: u32, ch: crate::tune::Choice, pairs: u32, sorted: bool) -> Result<(Arc<gpu::Pipe>, (u32, u32, u32))> {
         let m = t.rows();
         let g2 = |wgs: usize| ((wgs.min(32768)) as u32, wgs.div_ceil(32768) as u32, if moe { pairs } else { 1 });
+        if ch >= 5000 {
+            // A dot4 choice is decoded by mmv_l_q4 only (it needs the Q8_1 xq base under p.tick). It must
+            // never flow into the 4000.. mmv7 / mmv6 / mmv3 ladder: decode it to a canonical kernel here.
+            let safe = if !moe && !self.emu && t.soa.is_none() && t.rows() >= 64
+                && crate::gpu::mmv7_fmt(t.fmt) && t.k() % 256 == 0 { 4004 } else { 0 };
+            return self.mmv_pipe(t, moe, nb, safe, pairs, sorted);
+        }
         Ok(if ch == 0 {
             (self.g().pipe("mmv", &[t.fmt, if moe { 1 } else { nb }, moe as u32, self.emu_mode(t.fmt)])?, g2(m))
-        } else if ch >= 4000 {
+        } else if (4000..5000).contains(&ch) {
             let (spec, grid) = crate::tune::mmv7_choice(t, nb, ch);
             (self.g().pipe("mmv7", &spec)?, grid)
         } else if crate::tune::mmv6_family(ch) {
@@ -2072,18 +2102,17 @@ impl K<'_> {
         if (self.pf() || self.n >= 2 && pf_fam("dense")) && !acc && !self.emu && t.k() % 64 == 0 {
             return self.gemm(rec, t, x, y, label);
         }
-        // L-037: dense projections with enough rows to fill the dot4 grid (q 3072, o 2304,
+        // L-037 / ROI #18: dense projections with enough rows to fill the dot4 grid (q 3072, o 2304,
         // k / v / kdyn / vdyn >= 512) run the Q8_1 dot4 kernels at decode/verify batch sizes:
-        // Q8_0 -> mmv7_q8_dot4, Q5_K / Q6_K -> mmv7_q5_q6_dot4 (K % 256 for the 176 / 210 B
-        // block rows). n in 1..=8 keeps
-        // the chunk loop below at ONE dispatch (chunk 16 -> nb = next_pow2(n) <= 8, NB = 1 legal at
-        // n = 1: 768 B LDS, 48 staging slots, nb = min(1, n - b0) = 1), so the quantization
-        // happens exactly once per visit and single-row decode stays bit-identical to verify.
+        // Q8_0 -> mmv7_q8_dot4, Q4_K (opt-in) / Q5_K / Q6_K -> mmv7_q5_q6_dot4 with FMT = t.fmt.
+        // n in 1..=8: the canonical chunk is one dispatch; a tuned dot4 choice may split it into
+        // row-disjoint chunks staged from the SAME xq region (the kernel clamps stores per chunk).
         // Hoisted regions are D-wide for q4_pf; a caller-supplied region may be any K % 32 == 0
         // (o's K = 3072), with the caller proving the region's byte extent at the dispatch site.
         let q4 = !acc && !self.emu && !self.pf() && !pf_fam("dense")
             && t.rows() >= 512 && (1..=8).contains(&self.n)
             && (t.fmt == 2 && mmv7_q8_dot4() && t.k() % 32 == 0
+                || t.fmt == 3 && mmv7_q4_dot4() && t.k() % 256 == 0
                 || matches!(t.fmt, 4 | 5) && mmv7_q56_dot4() && t.k() % 256 == 0)
             && (xq_pre == 0 || t.k() % 32 == 0);
         let xq = if !q4 {
@@ -2099,37 +2128,59 @@ impl K<'_> {
         rec.tag = Some(label);
         if xq != 0 {
             // spec (constant_id order): [NB, G = K/32, RPW, WGS = SG * WAVES, SG, WAVES, XLD, DBG
-            // (, FMT = t.fmt for the K-quant kernel)];
-            // grid = ceil(rows / (RPW * WAVES)), NB = next_pow2(n) covers the chunk (the kernel
-            // clamps stores to b < min(NB, n - b0); staging reads of the extra xq rows stay
-            // inside the xq buffer and are dropped).
+            // (, FMT = t.fmt for the K-quant kernel - ALL 9 words, including on the canonical fallback)];
+            // grid = ceil(rows / (RPW * WAVES)). NB = next_pow2(n) is the canonical single chunk.
             let nb4 = self.n.next_power_of_two() as u32;
             let g4 = (t.k() / 32) as u32;
-            let p4 = if t.fmt == 2 {
-                self.g().pipe("mmv7_q8_dot4", &[nb4, g4, 4, 256, 64, 4, 1, 0])?
+            let (mut nbb, mut waves) = (nb4, 4u32);
+            if std::env::var("CHERRY_TUNE_DOT4").map_or(true, |v| v.trim() != "0") {
+                let ch4 = self.choice_t(t, false, nb4, "dot4")?;
+                if (5000..6000).contains(&ch4) {
+                    let d = ch4 - 5000;
+                    nbb = d / 16;
+                    waves = d % 16;
+                }
+            }
+            // Defensive decode: a corrupt tune entry must not build a zero-NB or 0-wave pipeline.
+            nbb = nbb.clamp(1, nb4);
+            if !matches!(waves, 2 | 4 | 8) {
+                waves = 4;
+            }
+            let spec = if t.fmt == 2 {
+                vec![nbb, g4, 4, 64 * waves, 64, waves, 1, 0]
             } else {
-                self.g().pipe("mmv7_q5_q6_dot4", &[nb4, g4, 4, 256, 64, 4, 1, 0, t.fmt])?
+                vec![nbb, g4, 4, 64 * waves, 64, waves, 1, 0, t.fmt]
             };
-            let push = Push::new()
-                .p(t.addr)
-                .p(0u64) // x: unused - activations arrive as the Q8_1 blocks under tick
-                .p(y)
-                .p(xq) // tick: Q8_1 X base, n rows x G blocks of 40 bytes (x_quant layout)
-                .p(0u64) // ids / scale: unused
-                .p(0u64)
-                .u(t.row_bytes as u32)
-                .u(t.k() as u32)
-                .u(t.rows() as u32)
-                .u(self.n as u32)
-                .u(t.k() as u32) // ldx: unused
-                .u(t.rows() as u32) // ldy
-                .u(1)
-                .u(0)
-                .u(0) // b0: n <= 8 -> single chunk
-                .u(0) // acc: q4 implies !acc
-                .f(1.0)
-                .u(1);
-            rec.dispatch(self.g(), &p4, &push, (t.rows().div_ceil(16) as u32, 1, 1));
+            let p4 = if t.fmt == 2 {
+                self.g().pipe("mmv7_q8_dot4", &spec)?
+            } else {
+                self.g().pipe("mmv7_q5_q6_dot4", &spec)?
+            };
+            let grid = (t.rows().div_ceil(4 * waves as usize) as u32, 1, 1);
+            let mut b0 = 0u32;
+            while b0 < self.n as u32 {
+                let push = Push::new()
+                    .p(t.addr)
+                    .p(0u64) // x: unused - activations arrive as the Q8_1 blocks under tick
+                    .p(y)
+                    .p(xq) // tick: Q8_1 X base, n rows x G blocks of 40 bytes (x_quant layout)
+                    .p(0u64) // ids / scale: unused
+                    .p(0u64)
+                    .u(t.row_bytes as u32)
+                    .u(t.k() as u32)
+                    .u(t.rows() as u32)
+                    .u(self.n as u32)
+                    .u(t.k() as u32) // ldx: unused
+                    .u(t.rows() as u32) // ldy
+                    .u(1)
+                    .u(0)
+                    .u(b0)
+                    .u(0) // acc: q4 implies !acc
+                    .f(1.0)
+                    .u(1);
+                rec.dispatch(self.g(), &p4, &push, grid);
+                b0 += nbb;
+            }
             rec.tag = None;
             return Ok(());
         }
@@ -2143,7 +2194,7 @@ impl K<'_> {
         let chunk = 16;
         while b0 < self.n {
             let nb = (self.n - b0).min(chunk).next_power_of_two() as u32;
-            let ch = if v2 { self.choice(t, false, nb)? } else { 0 };
+            let ch = if v2 { self.choice_t(t, false, nb, Self::dense_tag(label))? } else { 0 };
             // L-025: A/B only (default off). q gains 0.7 ms/step but the associated pipeline change costs more
             // elsewhere (gate 0.12 -> 0.59, whole step +0.2); kept behind CHERRY_DENSE_WGS_MIN for re-measurement.
             let ch = if label == "q" && nb == 1 && !self.pf() && v2
@@ -2211,7 +2262,7 @@ impl K<'_> {
         }
         // Only the two hoist paths consume these regions; identical gates to x_quant_pf / q4_pf.
         let pf_hoist = (self.pf() || self.n >= 2 && pf_fam("dense")) && mmq_active() && mmq_xq();
-        let d4_hoist = (mmv7_q8_dot4() || mmv7_q56_dot4()) && !self.pf() && !pf_fam("dense")
+        let d4_hoist = (mmv7_q8_dot4() || mmv7_q56_dot4() || mmv7_q4_dot4()) && !self.pf() && !pf_fam("dense")
             && (1..=8).contains(&self.n);
         if !pf_hoist && !d4_hoist {
             return None;
@@ -2278,7 +2329,7 @@ impl K<'_> {
     /// regions would exceed the xq scratch) and eligible GEMVs stay on the tuned path. Mutually
     /// exclusive with x_quant_pf (prefill forwards to gemm before any dot4 gate).
     pub fn q4_pf(&self, rec: &mut Rec, nrm: [u64; 3], fused: Option<[u64; 3]>) -> Result<[u64; 3]> {
-        if !((mmv7_q8_dot4() || mmv7_q56_dot4()) && !self.pf() && !self.emu && !pf_fam("dense")
+        if !((mmv7_q8_dot4() || mmv7_q56_dot4() || mmv7_q4_dot4()) && !self.pf() && !self.emu && !pf_fam("dense")
             && (1..=8).contains(&self.n))
         {
             return Ok([0u64; 3]);
@@ -2611,7 +2662,7 @@ impl K<'_> {
         }
         let pairs = (self.n * self.hp.top_k) as u32;
         // the "-situ" tune key: tuned with SITU = 1 dispatches, mmv6 candidates only (a non-mmv6 choice = fallback)
-        let ch = self.choice_s(t, true, 1, true)?;
+        let ch = self.choice_s(t, true, 1, true, "")?;
         let ch = if crate::tune::mmv6_family(ch) { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
         if !crate::tune::mmv6_family(ch) {
             ensure!(soa.is_none(), "mmv_moe_situ: SoA tensor fell back to choice {ch} (mmv6 only)");
@@ -3970,7 +4021,8 @@ impl Engine {
                 let q4_ok = !k.pf() && !(k.n >= 2 && pf_fam("dense")) && !k.emu && !self.prof
                     && (1..=8).contains(&k.n) && ot.rows() >= 512
                     && (ot.fmt == 2 && mmv7_q8_dot4() && ot.k() % 32 == 0
-                        || matches!(ot.fmt, 4 | 5) && mmv7_q56_dot4() && ot.k() % 256 == 0);
+                        || matches!(ot.fmt, 4 | 5) && mmv7_q56_dot4() && ot.k() % 256 == 0
+                        || ot.fmt == 3 && mmv7_q4_dot4() && ot.k() % 256 == 0);
                 if q4_ok {
                     xq_o = b.xq.addr + Q4_PF_MAX as u64;
                 }

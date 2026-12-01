@@ -1,0 +1,22 @@
+---
+task: ROI #18 on cherry / gfx1030 - cold-DRAM dense tune, q/gate tune-key split, dot4 NB/WAVES sweep and Q4_K (fmt 3) arm of mmv7_q5_q6_dot4 (CANDIDATES_VERSION 25 -> 26)
+platform: gfx1030
+stage: refine
+state: unknown
+action: reuse ROI #8 ic_flush.comp for dense >= 512-row tune ranking, add key_t/choice_t q/gate + dot4 tags, sweep 5000+NBB*16+WAVES on a dedicated key, and add a Q4_K extraction arm guarded by strict CHERRY_MMV7_Q4_DOT4=1
+compiled: yes
+correct: unknown
+tolerance: CPU dequant byte agreement on the Q4_K fixture; selftest --filter q4_dot4 relL2 < 1e-6 and 0 nonfinite (GPU not run here)
+latency_ms: unknown
+speedup_vs_baseline: unknown
+verifier: glslc -O --target-env=vulkan1.3 -Ishaders shaders/mmv7_q5_q6_dot4.comp + spirv-val --target-env vulkan1.3 --scalar-block-layout; cargo build --release --manifest-path .../cherry-inkling2-vulkan/Cargo.toml; cargo test --manifest-path .../engine/Cargo.toml --lib
+verdict: inconclusive
+---
+
+**Evidence:** No second eviction shader was created: the existing `ic_flush.comp` scratch (ROI #8, 256/192/144 MiB with 768 MiB VRAM headroom) is now also interleaved with dense candidates when `!moe && !situ && soa.is_none() && rows >= 512 && nb in 1..=8 && fmt in 2..=5`, still gated by `CHERRY_TUNE_COLD != 0`. The candidate timing remains a named lookup in `rec.profile`, never `values().next()`. `key_t` appends `-q` / `-gate` / `-dot4` only where requested; `choice()` and all MoE/prefill call sites keep the old key. The `-dot4` key times `5000 + NBB*16 + WAVES` (`NBB in {nb, max(nb/2,1)}`, `WAVES in {2,4,8}`) with synthetic Q8_1 xq bytes laid out exactly as `x_quant.comp`; `mmv7_dot4_choice` builds 8 words for Q8_0 and all 9 words (including `t.fmt` at index 8) for Q4_K/Q5_K/Q6_K. `mmv_pipe` explicitly decodes any `>= 5000` choice to a canonical mmv7/mmv kernel, so a dot4 code can never fall into the mmv7/mmv6/mmv3 ladder. The engine fallback and tuned path both pass the full 9-word spec to `mmv7_q5_q6_dot4`, and chunked dispatches step `b0 += NBB` with `n = self.n`, so the kernel's `min(NB, n-b0)` store clamp keeps chunks row-disjoint. The FMT=3 shader arm reuses the FMT=4 scale/min decode with a 144 B block step and Q4_K nibbles at `+16+32*j+l0` shifted by `4*hi`; a throwaway Python decode of 200 random blocks matched `gguf_dequant`'s Q4_K CPU twin with max abs diff 0.0 for all 256 values. Static gates: `spirv-val` green, release build 0 warnings, `cargo test --lib` 31/31 green (3 new tune tests pin `key_t`, the 5000 encoding / FMT index 8, and `dot4_nbb(1) == 1`).
+
+**Why it worked or failed:** Eight back-to-back tune dispatches leave a 1-8 MB dense weight in the 128 MB Infinity Cache, while the engine re-reads it cold behind MoE traffic; interleaving the ROI #8 sweep removes that bias without a new scratch allocator or shader. The dot4 family was previously hardcoded to `NB = next_pow2(n), WAVES = 4`; the dedicated key lets the tuner choose smaller chunks and wider grids independently of the q/gate fallback choice. The red-team fixes matter: `nb/2` at `nb = 1` would emit `NBB = 0` (zero-LDS kernel), dropping `t.fmt` from the K-quant spec would silently run the Q5_K arm on Q4_K bytes, and letting 5000+ reach `mmv7_choice` would underflow its wave decode. Q4_K stays strictly opt-in (`CHERRY_MMV7_Q4_DOT4=1`, default 0) until the GPU gates land; the same predicate gates `q4_pf`, the fused-xq region hoist and the `o` pre-xq region so Q4_K readers only get Q8_1 bytes when the shader arm is enabled.
+
+**When to apply:** gfx1030 with free VRAM for the existing flush scratch, dense fmt 2/3/4/5 weights at rows >= 512 with `nb in 1..=8` and the format's K alignment. `CHERRY_TUNE_COLD=0` restores the warm ranking; `CHERRY_TUNE_DOT4=0` forces the canonical `[nb, g, 4, 256, 64, 4, 1, 0(, fmt)]` single dispatch; `CHERRY_MMV7_Q4_DOT4=1` is required for fmt 3. Tune cache must be regenerated (v26 keys); never hand-edit it.
+
+**When not to apply:** MoE/SoA/SiTU and tiny-M shapes keep their existing keys and warm ranking (key space stays small: only q/gate get role tags). Do not use a 5000+ choice outside `mmv_l_q4`'s xq path, and do not promote Q4_K dot4 by default without the owner's `selftest --filter q4_dot4`, `shaderstats` (0 spills / 0 scratch, VGPR <= FMT=4 + 4, LDS = FMT=4) and paired `bench-ram 32768` A/B. GPU numbers, KL and spec-check are owner gates and were not run in this static-only task.

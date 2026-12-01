@@ -1,5 +1,5 @@
 #version 460
-// mmv7_q5_q6_dot4.comp -- K-quant weights (Q5_K / Q6_K) x repo-x_quant Q8_1 activations,
+// mmv7_q5_q6_dot4.comp -- K-quant weights (Q4_K / Q5_K / Q6_K) x repo-x_quant Q8_1 activations,
 // batched mat-vec via v_dot4_i32_i8 (dotPacked4x8EXT), gfx1030. Same SG/RPW/XLD design as
 // mmv7_q8_dot4.comp (one lane per 32-weight group, LDS-staged Q8_1 blocks, xor-mask reduction).
 //
@@ -8,6 +8,9 @@
 //   q byte = low nibble at blk+48+32*j+l0 shifted by 4*hi, OR high bit at blk+16+l0 bit c (<<4).
 //   q in 0..31 (fits signed i8), so 8 dot4 over the 32 bytes give the integer dot with XQ.
 //   y += fma(float(dot), d1*dx, 0) - m1*xsum; xsum is the f32 sum of the 32 x values (x_quant +36).
+// FMT=3 Q4_K (144 B / 256 weights): the Q5_K scale/min layout (6-bit sc/mn at +4, sub-block cc = g&7) with
+//   nibbles at +16+32*j+l0 (j = cc>>1), half hi = cc&1 selecting low / high nibble; payload 0..15 is exact
+//   signed i8 (dq.glsl:96-105, gemm_mmq.comp:97). No qh plane, same dsum / -dmin*mn*xsum arm as FMT=4.
 // FMT=5 Q6_K (210 B / 256 weights): per 32-value group n = (g>>2)&1, quarter = g&3:
 //   two 16-value halves, scales sc0/sc1 = signed i8 at blk+192+8*n+2*quarter(+1) times f16(blk+208).
 //   q byte = low nibble (blk+64*n+32*(quarter&1)+16*h+4*k4, shift 4*(quarter>=2)) |
@@ -109,10 +112,11 @@ void main() {
             uint wp[8];
             float ws[2];                        // one scale per 16-value half (Q6_K), Q5_K uses ws[0]
             float wmn = 0.0;                    // Q5_K: -dmin*mn
-            if (FMT == 4u) {
+            if (FMT == 4u || FMT == 3u) {
                 uint sc, mn;
                 uint cc = g & 7u, j = cc >> 1u, hi = cc & 1u;
-                uint64_t blk = wr + uint64_t(g >> 3) * 176u;
+                uint64_t step = FMT == 4u ? 176u : 144u; // Q5_K / Q4_K block bytes
+                uint64_t blk = wr + uint64_t(g >> 3) * step;
                 if (cc < 4u) {
                     sc = u8(blk + 4u + cc) & 63u;
                     mn = u8(blk + 8u + cc) & 63u;
@@ -125,9 +129,14 @@ void main() {
                 wmn = f16_at(blk + 2u) * float(mn);
                 [[unroll]] for (uint k4 = 0u; k4 < 8u; ++k4) {
                     uint l0 = 4u * (k4 & 3u) + 16u * (k4 >> 2u);
-                    uint ql = U32(blk + 48u + 32u * j + l0).v[0];
-                    uint qh = U32(blk + 16u + l0).v[0];
-                    wp[k4] = ((ql >> (4u * hi)) & 0x0F0F0F0Fu) | (((qh >> cc) & 0x01010101u) << 4u);
+                    if (FMT == 4u) {
+                        uint ql = U32(blk + 48u + 32u * j + l0).v[0];
+                        uint qh = U32(blk + 16u + l0).v[0];
+                        wp[k4] = ((ql >> (4u * hi)) & 0x0F0F0F0Fu) | (((qh >> cc) & 0x01010101u) << 4u);
+                    } else {
+                        // Q4_K: 0..15 nibbles at +16, one 32-value half per j; exact i8 payload.
+                        wp[k4] = (U32(blk + 16u + 32u * j + l0).v[0] >> (4u * hi)) & 0x0F0F0F0Fu;
+                    }
                 }
             } else {                            // FMT == 5: Q6_K
                 uint n = (g >> 2) & 1u, quarter = g & 3u;
@@ -155,8 +164,8 @@ void main() {
                 uint dx, xsum;
                 load_xq(b, g, ib, xb, xstride, xa, xb4, dx, xsum);
                 float xd = uintBitsToFloat(dx);
-                if (FMT == 4u) {
-                    // Q5_K: one sc/mn per 32 values -> 8 dots and one fma + min term.
+                if (FMT != 5u) {
+                    // Q4_K / Q5_K: one sc/mn per 32 values -> 8 dots and one fma + min term.
                     int dsum = 0;
                     [[unroll]] for (uint k4 = 0u; k4 < 8u; ++k4) {
                         uvec4 xh = k4 < 4u ? xa : xb4;
