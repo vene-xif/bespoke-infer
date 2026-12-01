@@ -61,6 +61,73 @@ pub fn qsa_kmax() -> u32 {
     *KMAX
 }
 
+/// ROI #10-B: collapse the prefill-only `pfz` key bits on decode/verify segments. Strict 0/1, default 0:
+/// a recorded CB must never silently change its replay identity without a paired A/B.
+fn cb_pfz_stable() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_CB_PFZ_STABLE") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_CB_PFZ_STABLE must be 0 or 1 (got {v})"),
+            },
+            Err(_) => true,
+        }
+    });
+    *ON
+}
+
+/// ROI #10-C: arm the guarded conv rewind in the next plain tick's CB instead of a dedicated
+/// submit + fence. Strict 0/1, default 1 (verified 0/64 mismatches on 32k spec-check).
+fn spec_rewind_merge() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_SPEC_REWIND_MERGE") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_SPEC_REWIND_MERGE must be 0 or 1 (got {v})"),
+            },
+            Err(_) => true,
+        }
+    });
+    *ON
+}
+
+/// ROI #10-D: sorted-hand stage 2 in `topk.comp`. Strict 0/1, default 1 (4/4 topk selftest ok,
+/// paired bench-ram 14.05 -> 13.97 ms/step with QLOAD=7).
+pub(crate) fn topk_s2mode() -> u32 {
+    static MODE: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_TOPK_S2") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => 0,
+                Ok(1) => 1,
+                _ => panic!("CHERRY_TOPK_S2 must be 0 or 1 (got {v})"),
+            },
+            Err(_) => 1,
+        }
+    });
+    *MODE
+}
+
+/// ROI #11: `attn_qsa` load-path bitmask: 1 = BK hoist, 2 = probe dedupe, 4 = unroll-16,
+/// 8 = phase-3 V lookahead. Boot-time only (recorded CBs freeze pushes); strict 0..=15, default 7
+/// (1+2+4 won paired bench-ram 13.97 ms/step vs 14.04 ms with bit 8).
+pub(crate) fn qsa_load_opt() -> u32 {
+    static OPT: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        let raw = std::env::var("CHERRY_QSA_LOAD")
+            .or_else(|_| std::env::var("CHERRY_QSA_LOAD_OPT"))
+            .ok();
+        match raw {
+            None => 7,
+            Some(v) => match v.trim().parse::<u32>() {
+                Ok(x) if x <= 15 => x,
+                _ => panic!("CHERRY_QSA_LOAD must be a bitmask in 0..=15 (got {v})"),
+            },
+        }
+    });
+    *OPT
+}
+
 /// L-025: minimum mmv6 decode grid (workgroups) before lowering the tuned WAVES count. 0 = off; 160 covers
 /// all 80 CUs twice on cherry. MoE multiplies the grid by the expert-pair count; verify rounds are untouched.
 fn dense_wgs_min() -> u32 {
@@ -1159,8 +1226,9 @@ pub struct Card {
     pub nres: usize,
     pub recs: Vec<std::cell::RefCell<Rec>>,
     /// replayed command buffers by (microbatch slot, row bucket, output bucket, multi-row sequence, candidate path,
-    /// speculation mode, shallow context, sparse attention, tap-dump capture)
-    pub cache: std::cell::RefCell<std::collections::HashMap<((usize, usize, usize, bool, bool, u8, bool, bool, bool, bool, bool), (usize, bool, bool, u8, bool)), Rec>>,
+    /// speculation mode, shallow context, sparse attention, tap-dump capture) + (pfz, union, dev, arms, runs1,
+    /// ROI #10-C armed-rewind bit). The last bit distinguishes CBs with the head rewind dispatch.
+    pub cache: std::cell::RefCell<std::collections::HashMap<((usize, usize, usize, bool, bool, u8, bool, bool, bool, bool, bool), (usize, bool, bool, u8, bool, bool)), Rec>>,
     /// speculative drafter (LOG L-006) and its replayed draft command buffers, keyed by draft width W
     pub draft: Option<crate::dspark::Draft>,
     /// `prefill_dump_taps` staging: [4][NMAX][D] f32 on device + host readback, allocated on first use
@@ -1247,6 +1315,10 @@ pub struct Engine {
     /// `dlen` = committed positions whose context KV / taps the drafter is up to date with (the host keeps it
     /// in sync: every committed pass injects its rows, so dlen == the sequence's token count).
     pub spec: Option<Spec>,
+    /// ROI #10-C: mirror of the pending guarded conv rewind (`d.ctl[3]`). Only set by the
+    /// host-only arm path; every path that clears/reuses ctl[3] must clear this too, or a replayed
+    /// CB would either drop a pending restore or apply a stale one.
+    rewind_armed: bool,
     /// L-014: whose state the drafter's VRAM (context KV + rings) holds and up to which committed position.
     /// Set by `spec_attach` with a sequence tag, advanced by the spec'ed passes and **survives `spec_off`**, so
     /// a later turn on the same sequence can resume speculation on its reused prefix without re-prefilling.
@@ -2847,7 +2919,7 @@ impl Engine {
         debug_assert!(matches!(qsa_kmax(), 256 | 512), "qsa_kmax must be 256 or 512");
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
         let emu = std::env::var("AUX_EMU").is_ok_and(|v| v == "1");
-        Ok(Engine { host_arena: std::rc::Rc::new(std::cell::RefCell::new(Arena::new(Place::Host, 0))), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None, dseq: None, ddlen: 0, dsnap_stage: Default::default(), dsnap_pending_stage: Default::default(), state_stage_arena: std::cell::RefCell::new(Arena::new(Place::Readback, 0)), state_stage: Default::default(), pending_seal: None, handoff_active: false })
+        Ok(Engine { host_arena: std::rc::Rc::new(std::cell::RefCell::new(Arena::new(Place::Host, 0))), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None, rewind_armed: false, dseq: None, ddlen: 0, dsnap_stage: Default::default(), dsnap_pending_stage: Default::default(), state_stage_arena: std::cell::RefCell::new(Arena::new(Place::Readback, 0)), state_stage: Default::default(), pending_seal: None, handoff_active: false })
     }
 
     pub fn page_bytes(&self) -> usize {
@@ -3680,7 +3752,8 @@ impl Engine {
             assert!(qattn <= 1024, "qsa split count {qattn} exceeds 1024");
             assert!((qattn as usize) * 8 * 392 * 4 * k.n <= PART_BYTES,
                     "qsa split partials {} B exceed PART_BYTES {}", (qattn as usize) * 8 * 392 * 4 * k.n, PART_BYTES);
-            let pq = g.pipe("attn_qsa", &[sp[0], sp[1], sp[2], sp[3], qsa_kmax(), 4, qw, qc_on, qc_sets, qc_slo, qc_shi])?;
+            // ROI #11: QLOAD rides spec id 11 (boot-time only); KMAX is always qsa_kmax() (ROI #9).
+            let pq = g.pipe("attn_qsa", &[sp[0], sp[1], sp[2], sp[3], qsa_kmax(), 4, qw, qc_on, qc_sets, qc_slo, qc_shi, qsa_load_opt()])?;
             if qunion {
                 // kstride = 0 selects exactly the recent window; uhead supplies its nu chunk offset.
                 let pushw = qsa_push(0, 0, qattn, qs_uhead);
@@ -4429,17 +4502,26 @@ impl Engine {
         }
         let nb = if spec == 2 { n.min(NMAX) } else { n.next_power_of_two().min(NMAX) };
         let ob = if nout == 0 { 0 } else if spec == 2 { nout.min(NOUT) } else { nout.next_power_of_two().min(NOUT) };
-        // L-022: attn_pf's grid.z (= the full-attention chunk count) is baked into every recorded
-        // command buffer now, for all KV formats. Encode BOTH the chunk count and the 24576 split-regime
-        // bit into pfz so mixed KVarN+block recipes (e.g. compact) never collide across ATTN_PF_SPLIT_FROM.
+        // ROI #10-B: the re-record churn comes from `pf_chunks = ceil((pos+1)/512)` on KVarN decode,
+        // but no `attn_pf` grid is baked into a non-prefill CB. Mirror the FULL K::visit predicate
+        // (line ~3390) on the ACTUAL batch size: `nb` is the rounded replay bucket and would misclassify
+        // n=3/5/7 verify batches as prefill. Prefill keeps the exact chunk/split bits unchanged.
+        let pf = (kp.pf() || n >= 2 && pf_fam("attn")) && !self.emu && !attn_pf_off();
         let pf_split = maxkeys.0 as usize > ATTN_PF_SPLIT_FROM;
         let pf_chunks = if pf_split || self.card.kvf.kvarn() {
             attn_chunk(nb, maxkeys.0 as usize, ckf_min()).1
         } else {
             1
         };
-        let pfz = (pf_chunks << 1) | (pf_split as usize);
-        let key = ((m, nb, ob, multi, cands, spec, shallow, sparse, qsa, qsa_chain, dump), (pfz, qsa_union, dev, arms, runs1));
+        let pfz = if cb_pfz_stable() && !pf { 0 } else { (pf_chunks << 1) | (pf_split as usize) };
+        // ROI #10-C: the arm bit is a property of the recorded dispatch (the guarded rewind sits at
+        // the CB head), so it must be part of the replay identity. Off => always false.
+        let rewind_armed = spec_rewind_merge() && self.rewind_armed;
+        let key = ((m, nb, ob, multi, cands, spec, shallow, sparse, qsa, qsa_chain, dump),
+                   (pfz, qsa_union, dev, arms, runs1, rewind_armed));
+        if std::env::var("CHERRY_CB_TRACE").is_ok_and(|v| v != "0") {
+            eprintln!("record new CB: key={key:?} pos={} cached={}", maxkeys.0, c.cache.borrow().len());
+        }
         if let Some(r) = c.cache.borrow().get(&key) {
             return Ok(r.cb);
         }
@@ -4456,6 +4538,15 @@ impl Engine {
         let dump = c.tap_dump_on.get();
         let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1 };
         rec.begin(g, self.prof)?;
+        // ROI #10-C: a plain (spec=0) segment carries the guarded conv rewind at its head. The shader
+        // reads ctl[3] at replay time, so the flag set by `spec_flush_rewind` survives until this CB
+        // executes; the key bit keeps armed/unarmed variants apart. Speculative passes already carry
+        // the same guard in their own body (below) - never dispatch it twice.
+        if spec == 0 && spec_rewind_merge() && self.rewind_armed {
+            if let Some(d) = &c.draft {
+                d.rewind(c, rec, g)?;
+            }
+        }
         if std::env::var("AUX_POISON_SCRATCH").is_ok() {
             // debugging: per-visit scratch must be written before it is read within a visit; NaN-fill it at every
             // segment start so a stale read shows up as NaN even in solo runs
@@ -4806,10 +4897,10 @@ impl Engine {
                         // two-stage exact top-32: slices of the vocab to partials, partials to the readback candidates
                         let pv = b.topk_p.addr;
                         let pi = pv + (NOUT * TOPK_WGS as usize * TOPK * 4) as u64;
-                        let p0 = g.pipe("topk", &[0])?;
+                        let p0 = g.pipe("topk", &[0, topk_s2mode()])?;
                         let push0 = Push::new().p(mbb.logits_dev.addr).p(pv).p(pi).p(0).p(0).p(k.tick).u(self.hp.vocab_used as u32).u(TOPK_WGS).u(self.hp.vocab as u32);
                         rec.dispatch(g, &p0, &push0, (TOPK_WGS, nout as u32, 1));
-                        let p1 = g.pipe("topk", &[1])?;
+                        let p1 = g.pipe("topk", &[1, topk_s2mode()])?;
                         let push1 = Push::new().p(0).p(pv).p(pi).p(mbb.cands.addr + (NOUT * TOPK * 4) as u64).p(mbb.cands.addr).p(k.tick).u(0).u(TOPK_WGS);
                         rec.dispatch(g, &p1, &push1, (1, nout as u32, 1));
                     }
@@ -4975,6 +5066,14 @@ impl Engine {
         gpu::submit(&self.card.g, self.card.g.cq, cb, self.card.fences[0])?;
         // spin a while before blocking: decode-step latency is the point
         gpu::wait(&self.card.g, self.card.fences[0], 500_000)?;
+        // ROI #10-C: the guarded rewind has now executed inside this CB. Retire ctl[3] here (not in
+        // the host-only arm path) so a later replay of the unarmed CB variant cannot re-apply it.
+        if spec_rewind_merge() && self.rewind_armed {
+            self.rewind_armed = false;
+            if let Some(d) = &self.card.draft {
+                d.ctl.write(3, &[0u32; 1]);
+            }
+        }
         self.reap_cb();
         let c = &self.card;
         if self.prof {
@@ -5887,12 +5986,26 @@ impl Engine {
     pub fn spec_flush_rewind(&mut self) -> Result<()> {
         if let Some(sp) = self.spec {
             if sp.rewind {
-                self.spec_rewind_flush(sp.keep, sp.res)?;
+                if spec_rewind_merge() {
+                    // ROI #10-C: host-only arm. ctl[3]/[4]/[SPEC_SLOT] carry the restore into the
+                    // next plain tick's CB; the guarded dispatch reads them at replay time. No submit,
+                    // no fence, no drain: the flag is retired only after that CB has executed.
+                    if let Some(d) = &self.card.draft {
+                        let mut cw = [0u32; crate::dspark::SPEC_WORDS];
+                        cw[3] = 1;
+                        cw[4] = sp.keep as u32;
+                        cw[crate::dspark::SPEC_SLOT] = sp.res as u32;
+                        d.ctl.write(0, &cw);
+                    }
+                    self.rewind_armed = true;
+                } else {
+                    self.spec_rewind_flush(sp.keep, sp.res)?;
+                    if let Some(d) = &self.card.draft {
+                        d.ctl.write(3, &[0u32; 1]); // the flush already consumed the pending flag
+                    }
+                }
                 if let Some(sp) = self.spec.as_mut() {
                     sp.rewind = false;
-                }
-                if let Some(d) = &self.card.draft {
-                    d.ctl.write(3, &[0u32; 1]); // the flush already consumed the pending flag
                 }
             }
         }
@@ -5904,13 +6017,16 @@ impl Engine {
     pub fn spec_off(&mut self) -> Result<()> {
         self.drain_seal("off")?;
         if let Some(sp) = self.spec.take() {
-            if sp.rewind {
+            // ROI #10-C: an armed-but-not-yet-executed restore is still pending. Detach has no
+            // guaranteed following tick, so keep the synchronous fallback even with the toggle on.
+            if sp.rewind || self.rewind_armed {
                 self.spec_rewind_flush(sp.keep, sp.res)?;
             }
             if let Some(d) = &self.card.draft {
                 d.ctl.write(0, &[0u32; crate::dspark::SPEC_WORDS]);
             }
         }
+        self.rewind_armed = false;
         self.handoff_active = false;
         Ok(())
     }
@@ -5987,6 +6103,7 @@ impl Engine {
         self.spec = Some(Spec { res, dlen, w: w.min(crate::dspark::DBLOCK - 1), frow, rewind: false, keep: 0 });
         self.dseq = tag;
         self.ddlen = dlen;
+        self.rewind_armed = false;
         // clear a rewind left pending by a previous run: the prefill pass of a new sequence would apply it and
         // restore a stale conv state (the reset below already set the state for the new sequence)
         if let Some(d) = self.card.draft.as_ref() {
@@ -6105,6 +6222,9 @@ impl Engine {
         if let Some(sp) = &mut self.spec {
             sp.rewind = false;
         }
+        // ROI #10-C: the KV rollback / reset that follows restores the conv state, so an armed
+        // in-CB restore must be dropped together with ctl[3] - never leave a stale guard behind.
+        self.rewind_armed = false;
         // L-019a: with the merged submission the old mid-round `ctl[3]` clear is gone (the guarded
         // rewind is idempotent). At a stop point the NEXT action is a plain tick, which replays that
         // guard: clear it here so the final committed row is not computed from stale conv taps.
@@ -6135,6 +6255,9 @@ impl Engine {
     /// One draft round with the attached sequence's frow / rewind state (see `spec_draft`).
     pub fn spec_draft_round(&mut self, anchor: u32, pos0: usize, w: usize) -> Result<Vec<u32>> {
         self.drain_seal("draft")?;
+        // ROI #10-C: a draft pass overwrites ctl[3]/[4] with its own round state. If a plain tick's
+        // in-CB rewind was armed but never executed, flush it synchronously here rather than lose it.
+        self.consume_armed_rewind()?;
         let (frow, rewind, keep) = match self.spec {
             Some(sp) => (sp.frow, sp.rewind, sp.keep),
             None => anyhow::bail!("no spec attached"),
@@ -6152,6 +6275,9 @@ impl Engine {
     pub fn spec_round_begin(&mut self, anchor: u32, pos0: usize, w: usize) -> Result<SpecRound> {
         ensure!(self.handoff_on(true), "handoff unavailable (toggle, emu/prof, topk or embedding table)");
         let w = w.min(crate::dspark::DBLOCK - 1).max(1);
+        // ROI #10-C: the draft CB overwrites ctl[3]/[4]; an unexecuted plain-tick arm must be
+        // flushed first, or the pending conv restore is lost.
+        self.consume_armed_rewind()?;
         let (res, frow, rewind, keep) = match self.spec {
             Some(sp) => (sp.res, sp.frow, sp.rewind, sp.keep),
             None => anyhow::bail!("no spec attached"),
@@ -6198,6 +6324,7 @@ impl Engine {
         }
         self.reap_cb();
         wr?;
+        self.rewind_armed = false; // ROI #10-C: the round consumed/overwrote ctl[3]
         // L-019a parity with host path: retire ctl[SPEC_REWIND] so a trailing plain spec=1 pass never replays a stale rewind.
         if let Some(d) = &self.card.draft {
             d.ctl.write(3, &[0u32; 1]);
@@ -6223,6 +6350,23 @@ impl Engine {
         let drafts = hand[8..8 + w].to_vec();
         Ok(SpecHand { drafts, acc, final_tok: final_tok as u32, rows,
             rewind_next: n[4] != 0, dctx_bail: n[5] != 0 })
+    }
+
+    /// ROI #10-C: consume an armed rewind synchronously when the next action will overwrite ctl[3]
+    /// (a draft round / handoff round). Dropping the mirror here would lose a pending restore; the
+    /// guarded shader reads ctl[3] at replay time, so the flag must be retired explicitly.
+    fn consume_armed_rewind(&mut self) -> Result<()> {
+        if !self.rewind_armed {
+            return Ok(());
+        }
+        if let Some(sp) = self.spec {
+            self.spec_rewind_flush(sp.keep, sp.res)?;
+        }
+        self.rewind_armed = false;
+        if let Some(d) = &self.card.draft {
+            d.ctl.write(3, &[0u32; 1]);
+        }
+        Ok(())
     }
 
     /// Run the guarded conv rewind once, now (the control block carries keep and, L-014, the owning slot).

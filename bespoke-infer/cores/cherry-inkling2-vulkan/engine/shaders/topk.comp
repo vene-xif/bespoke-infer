@@ -8,6 +8,10 @@
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint STAGE = 0u;
+// ROI #10-D: 0 = current linear 8-pair scan (default until paired A/B), 1 = one bitonic-sorted
+// hand per thread. Both feed the SAME best_pair reduction and keep the exact value-desc / id-asc /
+// NaN-last order. Spec constant (not push): recorded CBs freeze pushes.
+layout(constant_id = 1) const uint S2MODE = 0u;
 layout(push_constant, scalar) uniform P {
     uint64_t logits;   // stage 0: [nout][vocab] f32 (device)
     uint64_t part;     // stage 0 write / stage 1 read: partial values [nout][nwg][32]
@@ -59,6 +63,11 @@ uint64_t best_pair(uint s, uint ci) {
     return (uint64_t(bs) << 32u) | uint64_t(bc);
 }
 
+// ROI #10-D: ascending compare-exchange on (sortable key, raw value) register pairs. Token pasting
+// keeps every index constant after expansion: no dynamically indexed private array (scratch) on
+// gfx1030, and the raw float travels with its key so bit-exact values reach p.vals.
+#define S2_CM(i, j) { if (k##j < k##i) { uint64_t tk_ = k##i; float tv_ = rv##i; k##i = k##j; rv##i = rv##j; k##j = tk_; rv##j = tv_; } }
+
 void main() {
     uint r = gl_WorkGroupID.y;
     if (r >= tick_nout(p.tick)) return;
@@ -109,24 +118,68 @@ void main() {
         v[j] = F32(p.part).v[k];
         id[j] = U32(p.pid).v[k];
     }
-    for (uint k = 0u; k < 32u; ++k) {
-        float lv = v[0];
-        uint slv = sortv(lv);
-        uint li = id[0];
-        for (uint j = 1u; j < 8u; ++j) {
-            uint sj = sortv(v[j]);
-            if (sj > slv || (sj == slv && id[j] < li)) {
-                lv = v[j];
-                slv = sj;
-                li = id[j];
+    if (S2MODE == 0u) {
+        // shipped path, kept verbatim for the default binary
+        for (uint k = 0u; k < 32u; ++k) {
+            float lv = v[0];
+            uint slv = sortv(lv);
+            uint li = id[0];
+            for (uint j = 1u; j < 8u; ++j) {
+                uint sj = sortv(v[j]);
+                if (sj > slv || (sj == slv && id[j] < li)) {
+                    lv = v[j];
+                    slv = sj;
+                    li = id[j];
+                }
+            }
+            if (((uint64_t(slv) << 32u) | uint64_t(0xFFFFFFFFu - li)) == best_pair(slv, 0xFFFFFFFFu - li)) {
+                stf(p.vals, uint64_t(r * 32u + k), lv);
+                U32(p.ids).v[r * 32u + k] = li;
+                for (uint j = 0u; j < 8u; ++j) {
+                    if (id[j] == li) v[j] = SENT;
+                }
             }
         }
-        if (((uint64_t(slv) << 32u) | uint64_t(0xFFFFFFFFu - li)) == best_pair(slv, 0xFFFFFFFFu - li)) {
+        return;
+    }
+    // ROI #10-D sorted hand: pack every pair into the EXACT key best_pair compares, so descending
+    // key order is value desc, ties by lower id, NaNs last. Sort ONCE per thread, then offer the
+    // largest key to the unchanged subgroup/WG reduction in each of the 32 rounds.
+    uint64_t k0 = (uint64_t(sortv(v[0])) << 32u) | uint64_t(0xFFFFFFFFu - id[0]);
+    uint64_t k1 = (uint64_t(sortv(v[1])) << 32u) | uint64_t(0xFFFFFFFFu - id[1]);
+    uint64_t k2 = (uint64_t(sortv(v[2])) << 32u) | uint64_t(0xFFFFFFFFu - id[2]);
+    uint64_t k3 = (uint64_t(sortv(v[3])) << 32u) | uint64_t(0xFFFFFFFFu - id[3]);
+    uint64_t k4 = (uint64_t(sortv(v[4])) << 32u) | uint64_t(0xFFFFFFFFu - id[4]);
+    uint64_t k5 = (uint64_t(sortv(v[5])) << 32u) | uint64_t(0xFFFFFFFFu - id[5]);
+    uint64_t k6 = (uint64_t(sortv(v[6])) << 32u) | uint64_t(0xFFFFFFFFu - id[6]);
+    uint64_t k7 = (uint64_t(sortv(v[7])) << 32u) | uint64_t(0xFFFFFFFFu - id[7]);
+    float rv0 = v[0], rv1 = v[1], rv2 = v[2], rv3 = v[3];
+    float rv4 = v[4], rv5 = v[5], rv6 = v[6], rv7 = v[7];
+    // 6-stage bitonic network (24 compare-exchanges), ascending; k7 is the largest hand.
+    S2_CM(0, 1); S2_CM(3, 2); S2_CM(4, 5); S2_CM(7, 6);
+    S2_CM(0, 2); S2_CM(1, 3); S2_CM(6, 4); S2_CM(7, 5);
+    S2_CM(0, 1); S2_CM(2, 3); S2_CM(5, 4); S2_CM(7, 6);
+    S2_CM(0, 4); S2_CM(1, 5); S2_CM(2, 6); S2_CM(3, 7);
+    S2_CM(0, 2); S2_CM(1, 3); S2_CM(4, 6); S2_CM(5, 7);
+    S2_CM(0, 1); S2_CM(2, 3); S2_CM(4, 5); S2_CM(6, 7);
+    // exhausted threads offer a SENT value with a HIGH junk id (never 0): complementing the id
+    // makes it lose every real key, including a NaN partial, without changing the tie rule.
+    uint64_t jk = uint64_t(0xFFFFFFFFu - (0xF0000000u + t));
+    for (uint k = 0u; k < 32u; ++k) {
+        uint64_t hk = k7;
+        float lv = rv7;
+        uint s = uint(hk >> 32u), ci = uint(hk);
+        if (hk == best_pair(s, ci)) {
             stf(p.vals, uint64_t(r * 32u + k), lv);
-            U32(p.ids).v[r * 32u + k] = li;
-            for (uint j = 0u; j < 8u; ++j) {
-                if (id[j] == li) v[j] = SENT;
-            }
+            U32(p.ids).v[r * 32u + k] = 0xFFFFFFFFu - ci;
+            k7 = k6; rv7 = rv6;
+            k6 = k5; rv6 = rv5;
+            k5 = k4; rv5 = rv4;
+            k4 = k3; rv4 = rv3;
+            k3 = k2; rv3 = rv2;
+            k2 = k1; rv2 = rv1;
+            k1 = k0; rv1 = rv0;
+            k0 = jk;  rv0 = SENT;
         }
     }
 }

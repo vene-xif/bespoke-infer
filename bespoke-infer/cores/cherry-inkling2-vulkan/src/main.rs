@@ -1059,6 +1059,10 @@ fn main() -> Result<()> {
                 let pos = (depth + si) as u32;
                 let t1 = std::time::Instant::now();
                 e.run(&Batch { rows: vec![(0usize, pos, 1000 + si as u32)], outs: vec![0], img_rows: vec![] })?;
+                // ROI #10-B proof: opt-in per-step trace for the 512-token re-record spike A/B.
+                if std::env::var("CHERRY_STEP_TRACE").is_ok_and(|v| v != "0") {
+                    eprintln!("step {si} pos {pos} ms {:.3}", t1.elapsed().as_secs_f64() * 1e3);
+                }
                 if si >= warm {
                     tavg += t1.elapsed().as_secs_f64();
                 }

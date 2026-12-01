@@ -50,6 +50,11 @@ layout(constant_id = 7) const uint QCACHE = 0u;
 layout(constant_id = 8) const uint QC_SETS = 128u;
 layout(constant_id = 9) const uint QCS_LO = 0u;
 layout(constant_id = 10) const uint QCS_HI = 0u;
+// ROI #11: boot-time load-path bitmask (spec constant, never a push - recorded CBs freeze pushes).
+// bit 1 = BK block-key LDS hoist, bit 2 = BW single cache probe per 4-key block, bit 4 =
+// unroll-16 cached-K dequant, bit 8 = phase-3 V lookahead. 0 (default until paired A/B) keeps the
+// shipped paths; QCACHE == 0 dead-strips every new cache branch independently of these bits.
+layout(constant_id = 11) const uint QLOAD = 0u;
 
 shared vec4 QS[3][32];
 shared float S[3][KMAX];
@@ -67,6 +72,64 @@ uint64_t tail_row(uint res, uint kv, uint kvh, uint key) {
 uint qsa_key(uint gs, uint n_sel, uint kme, uint64_t selb) {
     return gs < 4u * n_sel ? 4u * uint(GI32(selb + uint64_t(gs >> 2u) * 4ul).v[0]) + (gs & 3u)
                            : kme + (gs - 4u * n_sel);
+}
+
+// ROI #11 E1/E2: one LDS entry per 4-key BLOCK OF THIS CHUNK, scaled to qsa_kmax() (KMAX/4).
+// BK = raw sel block id or 0xFFFFFFFF for a window/invalid block; BW = cache way or 0xFFFFFFFF
+// for a miss/not-cacheable block. BW is written for EVERY block slot before any lookup.
+shared uint BK[KMAX / 4u];
+shared uint BW[KMAX / 4u];
+
+// One slot -> key derivation for all three consumers. The E1 red-team fix is the sentinel branch:
+// a -1 sel id must stay a huge/phantom key (invalid), never become a window key via wrapping.
+uint qsa_key_bk(uint gs, uint slot, uint n_sel, uint kme, uint64_t selb) {
+    if ((QLOAD & 1u) == 0u) return qsa_key(gs, n_sel, kme, selb);
+    if (gs >= 4u * n_sel) return kme + (gs - 4u * n_sel);
+    uint bkv = BK[slot >> 2u];
+    return bkv == 0xFFFFFFFFu ? 0xFFFFFFFFu : 4u * bkv + (gs & 3u);
+}
+
+// ROI #11 E5: one-key lookahead for the phase-3 stride-16 walk. Mode 2 (KVarN tile state machine)
+// and skipped slots (VSC sentinel) are never prefetched. Only 16-B-aligned f16 rows are staged:
+// mode 1 (tail / cache payload), mode 0 with VQ == 7, mode 3 with the batch fmt == 7.
+void qsa_pf_v(uint slot, uint l, uint nk, out uint64_t ad, out uint sc, out uint mode, out uvec4 w, out bool ok) {
+    ad = 0ul; sc = 0u; mode = 0xFFFFFFFFu; w = uvec4(0u); ok = false;
+    if (slot >= nk) return;
+    uint vsc = VSC[slot];
+    if (vsc == 0xFFFFFFFFu) return;
+    uint m = vsc >> 30u;
+    if (m == 2u) return;
+    ad = VAD[slot];
+    sc = vsc & ((1u << 30u) - 1u);
+    mode = m;
+    if (m == 1u || (m == 0u && VQ == 7u) || (m == 3u && kv_fmt_bb(1u) == 7u)) {
+        w = U4(ad + l * 16u).v[0];
+        ok = true;
+    }
+}
+
+// ROI #11 E4: bit 4 unrolls the 16 cached-K tail reads. Same tail_row8 values and the same
+// d0/d1/d2 add order; the rolled body is retained verbatim for the default binary.
+void qsa_cached_k(uint64_t krow, inout float d0, inout float d1, inout float d2) {
+    if ((QLOAD & 4u) != 0u) {
+        [[unroll]] for (uint l = 0u; l < 16u; ++l) {
+            float v[8];
+            tail_row8(krow, l, v);
+            vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
+            d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
+            d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
+            d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+        }
+    } else {
+        for (uint l = 0u; l < 16u; ++l) {
+            float v[8];
+            tail_row8(krow, l, v);
+            vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
+            d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
+            d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
+            d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
+        }
+    }
 }
 
 void main() {
@@ -111,7 +174,6 @@ void main() {
     }
     uint nk = min(KMAX, total - s0);
     if (t < 96u) QS[t >> 5][t & 31] = V4(p.q + (uint64_t(r) * 3072u + (g * 3u + (t >> 5)) * 128u) * 4u).v[t & 31u];
-    barrier();   // QS is written by threads 0..95 and read by all of phase 1
     // slot -> key: slots [0, 4*n_sel) walk the sel block list (4 consecutive slots per block = its 4
     // contiguous keys), slots past it walk the exact window. L-021b measured sharing row 0's sel[]
     // across verify rows: attn_qsa -45 % but 8/12 greedy mismatches, so it stays per-row and exact.
@@ -119,6 +181,35 @@ void main() {
     // L-041: BAR stats block address (spec constants 9/10): a fixed per-replay-key address, so it
     // may ride the spec; only head-group g == 0 bumps (a key belongs to exactly one (c, g, r)).
     const uint64_t qcs = uint64_t(QCS_LO) | (uint64_t(QCS_HI) << 32);
+    barrier();   // QS is written by threads 0..95 and read by all of phase 1
+    // ROI #11 E1/E2: ONE block-key load and ONE cache probe per 4-key block, before the score loop.
+    // E1 is QCACHE-independent (BK is also used by V staging / phase-3 KVarN). The -1 sentinel is
+    // tested BEFORE any shift/clamp so a phantom block never aliases the exact window.
+    if ((QLOAD & 3u) != 0u) {
+        for (uint slot = t; slot < nk; slot += 256u) {
+            if ((slot & 3u) == 0u) {
+                uint gs = s0 + slot;
+                uint bkv = 0xFFFFFFFFu;
+                if (gs < 4u * n_sel) {
+                    int raw = GI32(selb + uint64_t(gs >> 2u) * 4ul).v[0];
+                    if (raw >= 0) bkv = uint(raw);
+                }
+                if ((QLOAD & 1u) != 0u) BK[slot >> 2u] = bkv;
+                uint bw = 0xFFFFFFFFu;  // E2 fix: miss sentinel written for EVERY block in [0, nk)
+                if ((QLOAD & 2u) != 0u && QCACHE != 0u && gs < 4u * n_sel && bkv != 0xFFFFFFFFu) {
+                    if (4u * bkv + 3u < sealed && (!kvn_fmt(KQ) || bkv >= 32u)) {
+                        uint slot_id = row_seq(p.tick, r) * 8u + p.slot;
+                        uint qset = qc_hash(slot_id, bkv) % QC_SETS;
+                        int qw = qc_lookup(p.qc_meta, qset, row_epoch(p.tick, r), qc_tag_lo(slot_id, bkv));
+                        if (qw >= 0) bw = uint(qw);
+                        if (g == 0u) qc_stat(qcs, qw >= 0 ? 2u : 3u, 4u);  // per-key stats, best effort
+                    }
+                }
+                if ((QLOAD & 2u) != 0u) BW[slot >> 2u] = bw;
+            }
+        }
+        barrier();
+    }
     // phase 1: scores for the chunk's keys (K row loads exactly as attn3: pool fast path / batch planes)
     float mloc[3] = float[](-1e30, -1e30, -1e30);
     for (uint u = 0u; u < KMAX / 256u; ++u) {
@@ -127,7 +218,7 @@ void main() {
         bool valid = slot < nk;
         uint key = 0u;
         if (valid) {
-            key = qsa_key(gs, n_sel, kme, selb);
+            key = qsa_key_bk(gs, slot, n_sel, kme, selb);
             if (gs < 4u * n_sel) valid = key < kme;   // at/past the window: the window walk reads it, not this slot
         }
         float s[3] = float[](-1e30, -1e30, -1e30);
@@ -141,26 +232,33 @@ void main() {
             // the epoch cannot match. HIT payload = trunc16 of the same dequant every reader runs
             // (approximate-parity contract 1.4); MISS falls through untouched - fail-open (1.8).
             bool qhit = false;
+            int qw = -1;
             if (QCACHE != 0u && gs < 4u * n_sel) {
-                const uint bsel = key >> 2u;
-                if (4u * bsel + 3u < sealed && (!kvn_fmt(KQ) || bsel >= 32u)) {
+                if ((QLOAD & 2u) != 0u) {
+                    // E2: the pre-pass probed this block once. BW is written for EVERY block slot
+                    // in [0, nk), so 0xFFFFFFFF means "miss / not cacheable", never garbage.
+                    qw = int(BW[slot >> 2u]);
+                    qhit = qw >= 0;
+                    // stats were counted once per 4 keys in the pre-pass (best effort)
+                } else {
+                    const uint bsel = key >> 2u;
+                    if (4u * bsel + 3u < sealed && (!kvn_fmt(KQ) || bsel >= 32u)) {
+                        const uint slot_id = row_seq(p.tick, r) * 8u + p.slot;
+                        const uint qset = qc_hash(slot_id, bsel) % QC_SETS;
+                        qw = qc_lookup(p.qc_meta, qset, row_epoch(p.tick, r), qc_tag_lo(slot_id, bsel));
+                        if (qw >= 0) {
+                            qhit = true;
+                            if (g == 0u) qc_stat(qcs, 2u, 1u);   // hits_keys
+                        } else if (g == 0u) qc_stat(qcs, 3u, 1u);   // misses_keys
+                    }
+                }
+                if (qhit) {
+                    const uint bsel = key >> 2u;
                     const uint slot_id = row_seq(p.tick, r) * 8u + p.slot;
                     const uint qset = qc_hash(slot_id, bsel) % QC_SETS;
-                    const int qw = qc_lookup(p.qc_meta, qset, row_epoch(p.tick, r), qc_tag_lo(slot_id, bsel));
-                    if (qw >= 0) {
-                        qhit = true;
-                        if (g == 0u) qc_stat(qcs, 2u, 1u);   // hits_keys
-                        const uint64_t krow = p.qc_data + (uint64_t(qset) * QC_WAYS + uint64_t(uint(qw))) * QC_WAY_BYTES +
-                            uint64_t(g) * 1024ul + uint64_t(key & 3u) * 256ul;
-                        for (uint l = 0u; l < 16u; ++l) {   // the tail-cell reader, same dot order as the tail branch
-                            float v[8];
-                            tail_row8(krow, l, v);
-                            vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
-                            d0 += dot(a, QS[0][2u * l]) + dot(b, QS[0][2u * l + 1u]);
-                            d1 += dot(a, QS[1][2u * l]) + dot(b, QS[1][2u * l + 1u]);
-                            d2 += dot(a, QS[2][2u * l]) + dot(b, QS[2][2u * l + 1u]);
-                        }
-                    } else if (g == 0u) qc_stat(qcs, 3u, 1u);   // misses_keys (this fill dispatch did not cache it)
+                    const uint64_t krow = p.qc_data + (uint64_t(qset) * QC_WAYS + uint64_t(uint(qw))) * QC_WAY_BYTES +
+                        uint64_t(g) * 1024ul + uint64_t(key & 3u) * 256ul;
+                    qsa_cached_k(krow, d0, d1, d2);
                 }
             }
             if (!qhit && key >= 128u && key < sealed && kvn_fmt(KQ)) {
@@ -317,25 +415,30 @@ void main() {
     // is the invalid-slot sentinel (mode 3 with a 1 GiB scale offset is unreachable).
     for (uint j = t; j < nk; j += 256u) {
         uint gs = s0 + j;
-        uint key = qsa_key(gs, n_sel, kme, selb);
+        uint key = qsa_key_bk(gs, j, n_sel, kme, selb);
         bool vkey = !(gs < 4u * n_sel && key >= kme) && key <= pos;
         if (!vkey) { VAD[j] = 0ul; VSC[j] = 0xFFFFFFFFu; continue; }
         if (QCACHE != 0u && gs < 4u * n_sel) {
-            // L-041: the way filled (or hit) in phase 1 still carries the same epoch this dispatch
-            // (the pool is static between the phases) - re-lookup is deterministic; the V payload
-            // sits at +QC_PLANE_BYTES inside the way, laid out exactly like a tail row, so the
-            // existing mode-1 reader (tail_row8) serves it unchanged.
+            // ROI #11 E2: the way filled (or hit) in phase 1 still carries the same epoch this
+            // dispatch (the pool is static between the phases); replay BW instead of probing tags
+            // a second time. The V payload sits at +QC_PLANE_BYTES inside the way, laid out exactly
+            // like a tail row, so the existing mode-1 reader (tail_row8) serves it unchanged.
             const uint bsel = key >> 2u;
-            if (4u * bsel + 3u < sealed && (!kvn_fmt(KQ) || bsel >= 32u)) {
+            int qw = -1;
+            if ((QLOAD & 2u) != 0u) {
+                qw = int(BW[j >> 2u]);
+            } else if (4u * bsel + 3u < sealed && (!kvn_fmt(KQ) || bsel >= 32u)) {
                 const uint slot_id = row_seq(p.tick, r) * 8u + p.slot;
                 const uint qset = qc_hash(slot_id, bsel) % QC_SETS;
-                const int qw = qc_lookup(p.qc_meta, qset, row_epoch(p.tick, r), qc_tag_lo(slot_id, bsel));
-                if (qw >= 0) {
-                    VAD[j] = p.qc_data + (uint64_t(qset) * QC_WAYS + uint64_t(uint(qw))) * QC_WAY_BYTES + QC_PLANE_BYTES +
-                        uint64_t(g) * 1024ul + uint64_t(key & 3u) * 256ul;
-                    VSC[j] = 1u << 30;
-                    continue;
-                }
+                qw = qc_lookup(p.qc_meta, qset, row_epoch(p.tick, r), qc_tag_lo(slot_id, bsel));
+            }
+            if (qw >= 0) {
+                const uint slot_id = row_seq(p.tick, r) * 8u + p.slot;
+                const uint qset = qc_hash(slot_id, bsel) % QC_SETS;
+                VAD[j] = p.qc_data + (uint64_t(qset) * QC_WAYS + uint64_t(uint(qw))) * QC_WAY_BYTES + QC_PLANE_BYTES +
+                    uint64_t(g) * 1024ul + uint64_t(key & 3u) * 256ul;
+                VSC[j] = 1u << 30;
+                continue;
             }
         }
         if (key < sealed && (key >= 128u || !kvn_fmt(VQ))) {
@@ -377,33 +480,53 @@ void main() {
     float a[3][8];
     [[unroll]] for (uint h = 0u; h < 3u; ++h)
         [[unroll]] for (uint e = 0u; e < 8u; ++e) a[h][e] = 0.0;
+    // ROI #11 E5: one 16-B dequant chunk in flight, fixed registers (no LDS, no dynamic indexing).
+    uint64_t pf_ad = 0ul;
+    uint pf_sc = 0u, pf_mode = 0xFFFFFFFFu, pf_slot = 0xFFFFFFFFu;
+    uvec4 pf_w = uvec4(0u);
+    bool pf_ok = false;
     for (uint j = grp; j < nk; j += 16u) {
-        if (VSC[j] == 0xFFFFFFFFu) continue;   // L-021c: skipped / -1 / OOB key: no V read, no NaN
-        float vf[8];
         uint64_t vd = VAD[j];
-        uint mode = VSC[j] >> 30;
-        if (mode == 0u) {
-            kv_row8(VQ, vd, vd + (VSC[j] & ((1u << 30) - 1u)), l, vf);
-        } else if (mode == 1u) {
-            tail_row8(vd, l, vf);
-        } else if (mode == 2u) {
-            // KVarN tile: the row-in-tile index is the key's position inside its 128-key tile
-            uint crow = qsa_key(s0 + j, n_sel, kme, selb) & 127u;
-            uint64_t vcb = vd + uint64_t(2048u * kv_nbits(VQ));
-            if (vd != prev_vd) {   // tile change: reload this thread's Cv slice from the new tile
-                cva = V4(vcb + l * 32u).v[0];
-                cvb = V4(vcb + l * 32u + 16u).v[0];
-                prev_vd = vd;
+        uint vsc = VSC[j];
+        float vf[8];
+        // Consume the staged chunk ONLY for the slot it was prefetched for, and only if the
+        // prefetch-time mode / scale / address still match the current slot (else reload).
+        // Sentinels are never consumed (and never prefetched).
+        bool use_pf = (QLOAD & 8u) != 0u && pf_ok && pf_slot == j && vsc != 0xFFFFFFFFu
+                   && (vsc >> 30u) == pf_mode && (vsc & ((1u << 30u) - 1u)) == pf_sc && vd == pf_ad;
+        if (use_pf) f16_unpack8(pf_w, vf);
+        // Issue the NEXT key's load before this key's accumulation (the latency-hiding step).
+        if ((QLOAD & 8u) != 0u) {
+            qsa_pf_v(j + 16u, l, nk, pf_ad, pf_sc, pf_mode, pf_w, pf_ok);
+            pf_slot = j + 16u;
+        }
+        if (vsc == 0xFFFFFFFFu) continue;   // L-021c: skipped / -1 / OOB key: no V read, no NaN
+        uint mode = vsc >> 30u;
+        if (!use_pf) {   // a matching staged chunk already filled vf; otherwise use the exact loaders
+            if (mode == 0u) {
+                kv_row8(VQ, vd, vd + (vsc & ((1u << 30u) - 1u)), l, vf);
+            } else if (mode == 1u) {
+                tail_row8(vd, l, vf);
+            } else if (mode == 2u) {
+                // KVarN tile (never prefetched): the row-in-tile index is the key's position inside
+                // its 128-key tile. E1 provides the block key without a third global sel[] read.
+                uint crow = qsa_key_bk(s0 + j, j, n_sel, kme, selb) & 127u;
+                uint64_t vcb = vd + uint64_t(2048u * kv_nbits(VQ));
+                if (vd != prev_vd) {   // tile change: reload this thread's Cv slice from the new tile
+                    cva = V4(vcb + l * 32u).v[0];
+                    cvb = V4(vcb + l * 32u + 16u).v[0];
+                    prev_vd = vd;
+                }
+                float av = f16_at(vcb + 512u + crow * 2u), bv = f16_at(vcb + 768u + crow * 2u);
+                uint xw;
+                uvec4 w = kvn_codes8(VQ, vd, crow, l, xw);
+                uint q[8];
+                kvn_codes_q(VQ, l, w, xw, q);
+                float cf[8] = float[8](cva.x, cva.y, cva.z, cva.w, cvb.x, cvb.y, cvb.z, cvb.w);
+                [[unroll]] for (uint e = 0u; e < 8u; ++e) vf[e] = cf[e] * (av * float(q[e]) + bv);
+            } else {
+                kv_row8(kv_fmt_bb(1u), vd, vd + (vsc & ((1u << 30u) - 1u)), l, vf);
             }
-            float av = f16_at(vcb + 512u + crow * 2u), bv = f16_at(vcb + 768u + crow * 2u);
-            uint xw;
-            uvec4 w = kvn_codes8(VQ, vd, crow, l, xw);
-            uint q[8];
-            kvn_codes_q(VQ, l, w, xw, q);
-            float cf[8] = float[8](cva.x, cva.y, cva.z, cva.w, cvb.x, cvb.y, cvb.z, cvb.w);
-            [[unroll]] for (uint e = 0u; e < 8u; ++e) vf[e] = cf[e] * (av * float(q[e]) + bv);
-        } else {
-            kv_row8(kv_fmt_bb(1u), vd, vd + (VSC[j] & ((1u << 30) - 1u)), l, vf);
         }
         float s0e = S[0][j], s1e = S[1][j], s2e = S[2][j];
         [[unroll]] for (uint e = 0u; e < 8u; ++e) {

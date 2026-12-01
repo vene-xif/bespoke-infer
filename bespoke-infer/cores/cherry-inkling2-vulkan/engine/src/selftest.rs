@@ -732,48 +732,48 @@ fn topk_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     let cands = arena.alloc(g, NOUT * TOPK * 2 * 4)?;
     let tick = arena.alloc(g, 256)?;
     tick.write(0, &[1u32, 0, nout as u32, 0]);
-    let mut rec = Rec::new(g, false)?;
-    rec.begin(g, false)?;
-    let pv = part.addr;
-    let pi = pv + (NOUT * TOPK_WGS as usize * TOPK * 4) as u64;
-    let p0 = g.pipe("topk", &[0])?;
-    let push0 = Push::new().p(lgs.addr).p(pv).p(pi).p(0).p(0).p(tick.addr).u(vocab as u32).u(TOPK_WGS).u(vocab as u32);
-    rec.dispatch(g, &p0, &push0, (TOPK_WGS, nout as u32, 1));
-    let p1 = g.pipe("topk", &[1])?;
-    let push1 = Push::new().p(0).p(pv).p(pi).p(cands.addr + (NOUT * TOPK * 4) as u64).p(cands.addr).p(tick.addr).u(0).u(TOPK_WGS);
-    rec.dispatch(g, &p1, &push1, (1, nout as u32, 1));
-    rec.end(g)?;
-    let f = g.fence()?;
-    gpu::submit(g, g.cq, rec.cb, f)?;
-    gpu::wait(g, f, 0)?;
+    // ROI #10-D: the ties / NaN / two-row CPU oracle runs for BOTH stage-2 modes, regardless of the
+    // boot toggle, so the opt-in path is verified even when the default binary ships S2MODE=0.
     let mut fails = 0usize;
-    for r in 0..nout {
-        let got_id: Vec<u32> = cands.read(r * TOPK, TOPK);
-        let got_v: Vec<f32> = cands.read(NOUT * TOPK + r * TOPK, TOPK);
-        let row = &lg[r * vocab..(r + 1) * vocab];
-        let key = |i: usize| -> f32 {
-            let v = row[i];
-            if v.is_nan() {
-                SENT
-            } else {
-                v
-            }
-        };
-        let mut idx: Vec<u32> = (0..vocab as u32).collect();
-        idx.sort_unstable_by(|&a, &b| key(b as usize).partial_cmp(&key(a as usize)).unwrap().then(a.cmp(&b)));
-        let mut bad = 0usize;
-        for (k, &id) in got_id.iter().enumerate() {
-            if id != idx[k] || got_v[k] != key(id as usize) {
-                if bad < 4 {
-                    eprintln!("topk row {r} pos {k}: gpu ({}, {:#x}) vs cpu ({}, {})", id, got_v[k].to_bits(), idx[k], key(idx[k] as usize));
+    for mode in [0u32, 1u32] {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let pv = part.addr;
+        let pi = pv + (NOUT * TOPK_WGS as usize * TOPK * 4) as u64;
+        let p0 = g.pipe("topk", &[0, mode])?;
+        let push0 = Push::new().p(lgs.addr).p(pv).p(pi).p(0).p(0).p(tick.addr).u(vocab as u32).u(TOPK_WGS).u(vocab as u32);
+        rec.dispatch(g, &p0, &push0, (TOPK_WGS, nout as u32, 1));
+        let p1 = g.pipe("topk", &[1, mode])?;
+        let push1 = Push::new().p(0).p(pv).p(pi).p(cands.addr + (NOUT * TOPK * 4) as u64).p(cands.addr).p(tick.addr).u(0).u(TOPK_WGS);
+        rec.dispatch(g, &p1, &push1, (1, nout as u32, 1));
+        rec.end(g)?;
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        for r in 0..nout {
+            let got_id: Vec<u32> = cands.read(r * TOPK, TOPK);
+            let got_v: Vec<f32> = cands.read(NOUT * TOPK + r * TOPK, TOPK);
+            let row = &lg[r * vocab..(r + 1) * vocab];
+            let key = |i: usize| -> f32 {
+                let v = row[i];
+                if v.is_nan() { SENT } else { v }
+            };
+            let mut idx: Vec<u32> = (0..vocab as u32).collect();
+            idx.sort_unstable_by(|&a, &b| key(b as usize).partial_cmp(&key(a as usize)).unwrap().then(a.cmp(&b)));
+            let mut bad = 0usize;
+            for (k, &id) in got_id.iter().enumerate() {
+                if id != idx[k] || got_v[k] != key(id as usize) {
+                    if bad < 4 {
+                        eprintln!("topk S2MODE={mode} row {r} pos {k}: gpu ({}, {:#x}) vs cpu ({}, {})", id, got_v[k].to_bits(), idx[k], key(idx[k] as usize));
+                    }
+                    bad += 1;
                 }
-                bad += 1;
             }
+            fails += (bad > 0) as usize;
+            eprintln!("topk   S2MODE={mode} row {r} vocab {vocab}: top-{TOPK} {}", if bad == 0 { "ok" } else { "FAIL" });
         }
-        fails += (bad > 0) as usize;
-        eprintln!("topk   row {r} vocab {vocab}: top-{TOPK} {}", if bad == 0 { "ok" } else { "FAIL" });
+        unsafe { g.device.destroy_fence(f, None) };
     }
-    unsafe { g.device.destroy_fence(f, None) };
     Ok(fails)
 }
 
@@ -3039,7 +3039,7 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
         let sel_s = arena.alloc(g, 8 * nsel * 4)?; // engine layout: sel[(row*8+slot)*kstride + i] - row 0, this slot
         sel_s.write(slot * nsel, sel);
         let part = arena.alloc(g, 8 * nch * 392 * 4)?;
-        let spec = [f.kf, f.vf, f.kbf, f.vbf, kmax as u32, 4, QW];
+        let spec = [f.kf, f.vf, f.kbf, f.vbf, kmax as u32, 4, QW, crate::engine::qsa_load_opt()];
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
         let p = g.pipe("attn_qsa", &spec)?;
@@ -3351,7 +3351,7 @@ fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::
     };
     let attn_run = |rec: &mut Rec, part: &crate::gpu::Slice, sel_s: &crate::gpu::Slice, nsel: usize, tk: &crate::gpu::Slice, qc: u32| -> Result<()> {
         let nch = nch_of(nsel);
-        let pq = g.pipe("attn_qsa", &[f.kf, f.vf, f.kbf, f.vbf, kmax as u32, 4, QW, qc, SETS, stats.addr as u32, (stats.addr >> 32) as u32])?;
+        let pq = g.pipe("attn_qsa", &[f.kf, f.vf, f.kbf, f.vbf, kmax as u32, 4, QW, qc, SETS, stats.addr as u32, (stats.addr >> 32) as u32, crate::engine::qsa_load_opt()])?;
         let push = Push::new()
             .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tk.addr).p(tail_s.addr)
             .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel_s.addr)
@@ -4399,7 +4399,7 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
     part_u.write(0, &vec![0f32; n * 8 * nch_cap * 392]);
     let att_b = arena.alloc(g, n * 3072 * 4)?;
     let att_u = arena.alloc(g, n * 3072 * 4)?;
-    let spec = [f.kf, f.vf, f.kbf, f.vbf, kmax as u32, 4, QW];
+    let spec = [f.kf, f.vf, f.kbf, f.vbf, kmax as u32, 4, QW, crate::engine::qsa_load_opt()];
     let scale = 0.1f32;
     let qsa_push = |kstride: u32, nsel: u32, nch: u32, uhead: u64| {
         let push = Push::new()

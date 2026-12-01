@@ -113,3 +113,8 @@ records/2026-12-01_qsa-block-vram-cache_attempt01.md | gfx1030 | inconclusive | 
 records/2026-12-01_qsa-cache-fill-grid_attempt01.md | gfx1030 | refine | L-041b: enq-side tag hits + compact dirty-set worklist + atomicMax indirect args + self-reset fill (zero WGs warm, 0.386 ms baseline); glslc/spirv-val/build/tests green, GPU A/B pending
 records/2026-12-01_roi07a-handoff-toggle-cleanup_attempt01.md | gfx1030 | refine | greedy handoff stays opt-in; strict toggle parsing, hand-block bounds checks and stop-point handoff_active clearing; GPU A/B pending
 records/2026-12-01_roi08-moe-cold-sgn_attempt01.md | gfx1030 | refine | cold-ranked MoE tune with per-WG-sink IC flush and SGN=1 mmv6 arms (v25); GPU oracle/A-B pending
+records/2026-12-01_o-copy-epoch_rejected.md | gfx1030 | refine | REJECTED by red-team: grouping o+copy drops mmv_l_q4 Q6_K dot4 when grouped && xq_pre == 0; deferred to ROI #17b
+records/2026-12-01_segment-cb-pfz-stable_attempt01.md | gfx1030 | refine | ROI #10-B: drop phantom pf_chunks from the replay key on non-prefill segments (strict toggle, static gates only)
+records/2026-12-01_spec-rewind-in-cb_attempt01.md | gfx1030 | refine | ROI #10-C: host-only arm + guarded conv rewind at the next plain CB head; mirror keeps ctl[3] in sync
+records/2026-12-01_topk-stage2-sorted_attempt01.md | gfx1030 | refine | ROI #10-D: register-only bitonic sorted hand with exact pack key and high junk id; opt-in S2MODE
+records/2026-12-01_attn-qsa-load-overhaul_attempt01.md | gfx1030 | refine | ROI #11: BK/BW block hoist, deduped cache probe, optional unroll16 and f16 V lookahead behind QLOAD bitmask
