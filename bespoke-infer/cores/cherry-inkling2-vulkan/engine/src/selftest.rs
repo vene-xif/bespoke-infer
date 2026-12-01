@@ -403,6 +403,7 @@ fn situ_fuse_check(g: &Gpu, arena: &mut Arena, tabs: &crate::gpu::Slice, model: 
         .p(w.addr).p(xs.addr).p(gotb.addr).p(tick.addr).p(idb.addr).p(scale.addr)
         .u(rb as u32).u(k as u32).u(ff as u32).u(TOP_K as u32).u(k as u32).u(ff as u32)
         .u(TOP_K as u32).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr)
+        .soa(None) // L-042: the plane offsets sit between tabs and beta / lb (gpu.rs push_layout)
         .f(model.hp.situ_beta).f(model.hp.situ_lb);
     rec.dispatch(g, &pf, &push, grid);
     rec.end(g)?;
@@ -433,6 +434,7 @@ fn situ_fuse_check(g: &Gpu, arena: &mut Arena, tabs: &crate::gpu::Slice, model: 
             .p(w.addr).p(xs.addr).p(vgot.addr).p(tick.addr).p(idb.addr).p(scale.addr)
             .u(rb as u32).u(k as u32).u(ff as u32).u(TOP_K as u32).u(k as u32).u(ff as u32)
             .u(TOP_K as u32).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr)
+            .soa(None) // L-042: soa_a / soa_b / soa_c precede beta / lb on every mmv6 SITU = 1 push
             .f(model.hp.situ_beta).f(model.hp.situ_lb);
         rec.dispatch(g, &pv, &push, grid);
         rec.end(g)?;
@@ -523,7 +525,7 @@ fn soa_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Re
                     let mut push = Push::new()
                         .p(wc.addr).p(xs.addr).p(yc.addr).p(tick.addr).p(idb.addr).p(scale.addr)
                         .u(rb as u32).u(k as u32).u(m as u32).u(TOP_K as u32).u(k as u32).u(m as u32)
-                        .u(TOP_K as u32).u(canon_eb as u32).u(0).u(0).f(1.0).u(TOP_K as u32).p(tabs.addr);
+                        .u(TOP_K as u32).u(canon_eb as u32).u(0).u(0).f(1.0).u(TOP_K as u32).p(tabs.addr).soa(None);
                     if situ == 1 {
                         push = push.f(model.hp.situ_beta).f(model.hp.situ_lb);
                     }
@@ -547,7 +549,9 @@ fn soa_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Re
                     let b: Vec<f32> = ys.read(0, TOP_K * rows);
                     let bad = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
                     let nonzero = a.iter().filter(|v| v.is_finite() && **v != 0.0).count();
-                    let ok = bad == 0 && nonzero >= TOP_K * m / 2 && b.iter().all(|v| v.is_finite());
+                    // situ_act clamps ~half of symmetric random gate inputs to 0 (binomial around TOP_K * m / 2).
+                    let min_nz = if situ == 1 { TOP_K * m / 4 } else { TOP_K * m / 2 };
+                    let ok = bad == 0 && nonzero >= min_nz && b.iter().all(|v| v.is_finite());
                     fails += !ok as usize;
                     eprintln!(
                         "soa     fmt {fmt:2} {name:34} mmv6 situ{situ} w{wv} t{}: {bad} bit-different, {nonzero} finite nonzero {}",
@@ -578,7 +582,9 @@ fn soa_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Re
             arms.push(("mmq5 A256", vec![9, 0, 16, 4, 64, 1, 1, 0, 0, 0, 4], 64));
         }
         for (label, base, tm) in arms {
-            let kern = if label.starts_with("gemm2") { "gemm2" } else { "gemm_mmq_v5" };
+            // mmq4 specs are v4-shaped (XQ is the 10th constant; the pushed SOA is the 11th); the same word on
+            // gemm_mmq_v5 would be RM, silently dispatching a canonical decode of plane bytes
+            let kern = if label.starts_with("gemm2") { "gemm2" } else if label.starts_with("mmq4") { "gemm_mmq" } else { "gemm_mmq_v5" };
             let spec = base.clone();
             let mut spec_soa = base.clone();
             spec_soa.push(1);
@@ -825,8 +831,9 @@ fn moe_dedup_check(model: &Model, g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice)
             .u(rb_dn as u32).u(k_dn as u32).u(rows_dn as u32).u(np as u32).u(k_dn as u32).u(rows_dn as u32)
             .u(1).u(eb as u32).u(0).u(0).f(1.0).u(top_k as u32).p(tabs.addr)
             .f(model.hp.situ_beta).f(model.hp.situ_lb)
-            .p(items.addr).p(list.addr);
-        ensure!(push.0.len() == 128, "moe_dedup: mmv6_moe_dedup push layout");
+            .p(items.addr).p(list.addr)
+            .soa(None); // L-042: the plane offsets follow `list` (gpu.rs push_layout)
+        ensure!(push.0.len() == 140, "moe_dedup: mmv6_moe_dedup push layout");
         rec.dispatch(g, &pp, &push, (gx_dn, crate::engine::DEDUP_GRID_ITEMS, 1));
         submit(rec)?;
         let ids0: Vec<u32> = ids_ref.read(0, np);

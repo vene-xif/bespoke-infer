@@ -161,8 +161,10 @@ impl Tensor {
     }
 }
 
-/// Load-time SoA repack of `ffn_gate_up_exps` (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS). Default ON;
-/// `CHERRY_GATE_UP_SOA=0` uploads the canonical GGUF bytes for a clean engine A/B (bit-identical either way).
+/// Load-time SoA repack of `ffn_gate_up_exps` (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS). Default OFF
+/// (`CHERRY_GATE_UP_SOA=1` opts in): bit-identical 70/70 selftest and +6% in IC-resident single-expert
+/// microbench, but on full 48-layer GDDR6-streaming decode the 3-plane split is +0.1–0.2 ms/step slower
+/// (17.3 vs 17.2 ms W=0, 26.1 vs 25.9 ms W=3) and +1.3s slower to load (6.4s vs 5.1s).
 pub fn gate_up_soa_on() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         // AUX_EMU=1 calibrates against llama.cpp through the canonical-byte emulation kernels (mmv choice 0),
@@ -170,7 +172,7 @@ pub fn gate_up_soa_on() -> bool {
         if std::env::var("AUX_EMU").is_ok_and(|v| v == "1") {
             return false;
         }
-        std::env::var("CHERRY_GATE_UP_SOA").map_or(true, |v| v != "0")
+        std::env::var("CHERRY_GATE_UP_SOA").is_ok_and(|v| v == "1")
     });
     *ON
 }
