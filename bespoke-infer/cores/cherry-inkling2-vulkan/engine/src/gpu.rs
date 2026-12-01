@@ -684,6 +684,16 @@ pub fn mmv7_spec(fmt: u32, nb: u32, k: usize, waves: u32) -> Vec<u32> {
 
 /// Index of the SITU flag in mmv6 specialization vectors (shader constant_id 12).
 pub const MMV6_SITU_IDX: usize = 12;
+/// Index of the SoA plane-layout flag in mmv6 specialization vectors (shader constant_id 13). Specs built without
+/// it keep the shader default 0 (canonical GGUF bytes).
+pub const MMV6_SOA_IDX: usize = 13;
+/// Append the SoA flag to an mmv6 specialization vector (`mmv6_spec*` return exactly `MMV6_SOA_IDX` entries, so the
+/// flag lands on constant_id 13). Pipelines cache on the whole vector: a SoA and a canonical spec never alias.
+pub fn mmv6_spec_soa(mut spec: Vec<u32>, soa: bool) -> Vec<u32> {
+    debug_assert_eq!(spec.len(), MMV6_SOA_IDX);
+    spec.push(soa as u32);
+    spec
+}
 /// mmv6 specialization: [fmt, moe, groups, tables in LDS, waves, workgroup size, unroll, sign mode, x layout, knock-out, rows per wave, sorted pairs, situ]
 pub fn mmv6_spec(fmt: u32, moe: bool, k: usize, waves: u32) -> Vec<u32> {
     mmv6_spec_tl(fmt, moe, k, waves, None, false)
@@ -747,6 +757,15 @@ impl Push {
         self.align(4);
         self.0.extend_from_slice(&v.to_le_bytes());
         self
+    }
+    /// The three expert-local SoA plane offsets (`soa_a, soa_b, soa_c`): zeros for canonical tensors, so every
+    /// push has the same length whatever the layout. Ordering is fixed per shader: after `tabs` in mmv6 (beta /
+    /// lb follow for SITU = 1), after `list` in mmv6_moe_dedup, after `acc` in the prefill GEMMs.
+    pub fn soa(mut self, s: Option<crate::model::Soa>) -> Push {
+        let (a, b, c) = s.map_or((0, 0, 0), |v| (v.a, v.b, v.c));
+        self = self.u(a);
+        self = self.u(b);
+        self.u(c)
     }
 }
 
@@ -1080,5 +1099,40 @@ impl HostMem {
         };
         ensure!(ptr != libc::MAP_FAILED, "mmap of {} MiB failed", bytes >> 20);
         Ok(HostMem { ptr: ptr as *mut u8, bytes })
+    }
+}
+
+#[cfg(test)]
+mod push_layout {
+    use super::Push;
+    use crate::model::Soa;
+
+    /// Pin the SoA push ABI against the shaders' push_constant blocks: the plane offsets follow `tabs` in mmv6
+    /// (beta / lb last), `list` in mmv6_moe_dedup and `acc` in gemm2 / gemm_mmq / gemm_mmq_v5. A silent shift would
+    /// hand the offsets to another field with no compile error (garbage bytes, not a crash).
+    #[test]
+    fn soa_offsets_sit_after_tabs_list_acc() {
+        let s = Some(Soa { a: 0x1111, b: 0x2222, c: 0x3333 });
+        let at = |p: &Push, off: usize| u32::from_le_bytes(p.0[off..off + 4].try_into().unwrap());
+        // mmv6 / tune::mk_push: 6 u64 (48) + 10 u32 (88) + alpha + nmul (96) + tabs (104)
+        let base = || {
+            Push::new()
+                .p(0).p(0).p(0).p(0).p(0).p(0)
+                .u(0).u(0).u(0).u(0).u(0).u(0).u(0).u(0).u(0).u(0)
+                .f(1.0).u(0).p(0)
+        };
+        let mmv6 = base().soa(s);
+        assert_eq!(mmv6.0.len(), 116, "mmv6 push: tabs then soa_a/b/c");
+        assert_eq!((at(&mmv6, 104), at(&mmv6, 108), at(&mmv6, 112)), (0x1111, 0x2222, 0x3333));
+        let situ = base().soa(s).f(1.0).f(0.0);
+        assert_eq!(situ.0.len(), 124, "mmv6 SITU push: ... soa_a/b/c, beta, lb");
+        // mmv6_moe_dedup: ... tabs, beta, lb, items, list, soa_a/b/c
+        let dedup = base().f(0.0).f(0.0).p(0).p(0).soa(s);
+        assert_eq!(dedup.0.len(), 140, "dedup push: list then soa_a/b/c");
+        assert_eq!((at(&dedup, 128), at(&dedup, 132), at(&dedup, 136)), (0x1111, 0x2222, 0x3333));
+        // prefill (gemm2 / gemm_mmq / gemm_mmq_v5): 8 u64 + 9 u32, then soa_a/b/c
+        let pre = Push::new().p(0).p(0).p(0).p(0).p(0).p(0).p(0).p(0).u(0).u(0).u(0).u(0).u(0).u(0).u(0).u(0).u(0).soa(s);
+        assert_eq!(pre.0.len(), 112, "prefill push: acc then soa_a/b/c");
+        assert_eq!((at(&pre, 100), at(&pre, 104), at(&pre, 108)), (0x1111, 0x2222, 0x3333));
     }
 }

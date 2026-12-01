@@ -123,15 +123,29 @@ pub fn fmt_of(ty: GgmlType) -> Result<u32> {
     })
 }
 
+/// Expert-local byte offsets of the SoA planes of a repacked `ffn_gate_up_exps` tensor (`d` is always at 0).
+/// Appended to the mmv6 / dedup / prefill pushes as `soa_a, soa_b, soa_c`; the shaders read the planes with
+/// `U64v` (8-byte aligned `uvec2`) / `U32` / `U16` loads instead of the 2-byte-granular canonical helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Soa {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Tensor {
     pub addr: u64,
     pub ty: GgmlType,
     pub fmt: u32,
     pub dims: Vec<usize>,
+    /// canonical GGUF row bytes (`98*SB`, `82*SB`, ...): prefill LDS sizing and every legacy formula keep it
     pub row_bytes: usize,
-    /// bytes of one expert (stacked expert tensors)
+    /// bytes of one expert (stacked expert tensors); for a repacked tensor this is the SoA expert size, which the
+    /// production shapes keep exactly equal to the canonical one (`soa_plan` refuses anything else)
     pub expert_bytes: usize,
+    /// SoA plane offsets; `Some` only for a repacked `ffn_gate_up_exps` tensor
+    pub soa: Option<Soa>,
 }
 
 impl Tensor {
@@ -140,6 +154,10 @@ impl Tensor {
     }
     pub fn rows(&self) -> usize {
         self.dims.get(1).copied().unwrap_or(1)
+    }
+    /// Shader specialization flag: 1 = the tensor's bytes are in the SoA plane layout.
+    pub fn soa_flag(&self) -> u32 {
+        self.soa.is_some() as u32
     }
 }
 
@@ -190,10 +208,24 @@ impl Model {
             ensure!(names.len() > before, "no tensors for layer {il}");
         }
         names.extend(globals.iter().map(|n| (None, n.to_string())));
+        // SoA repack decisions are made per tensor name BEFORE the plan is committed: a repacked expert keeps the
+        // canonical byte count, but the plan must still size the tensor from the repack, not from `nbytes`.
+        let soa_of = |n: &str| -> Option<(Soa, usize)> {
+            if !n.ends_with(".ffn_gate_up_exps.weight") || !gate_up_soa_on() {
+                return None;
+            }
+            let info = self.gguf.info(n).ok()?;
+            soa_plan(fmt_of(info.ty).ok()?, &info.dims)
+        };
         let mut plan = Plan::new();
         for (_, n) in &names {
+            let info = self.gguf.info(n)?;
             // 64 bytes of slack: the staged mat-vecs load whole 16-byte quads past a row's end
-            plan.add(self.gguf.info(n)?.nbytes + 64);
+            let bytes = match soa_of(n) {
+                Some((_, eb)) => eb * info.dims[2],
+                None => info.nbytes,
+            };
+            plan.add(bytes + 64);
         }
         let mut arena = Arena::new(Place::Device, 0);
         let slices = plan.commit(g, &mut arena)?;
@@ -201,11 +233,29 @@ impl Model {
         for ((il, n), s) in names.iter().zip(slices) {
             let info = self.gguf.info(n)?.clone();
             let data = self.gguf.bytes(n)?;
-            s.write(0, data);
-            out.bytes += data.len();
+            let fmt = fmt_of(info.ty)?;
             let row_bytes = info.row_bytes();
-            let expert_bytes = if info.dims.len() == 3 { row_bytes * info.dims[1] } else { 0 };
-            let t = Tensor { addr: s.addr, ty: info.ty, fmt: fmt_of(info.ty)?, dims: info.dims.clone(), row_bytes, expert_bytes };
+            let mut expert_bytes = if info.dims.len() == 3 { row_bytes * info.dims[1] } else { 0 };
+            let mut soa = None;
+            // per-expert streaming keeps the repack scratch at one expert (<= 2.04 MiB)
+            let repacked = if soa_of(n).is_some() { soa_repack(fmt, &info.dims, data) } else { None };
+            match repacked {
+                Some((sp, bytes, eb)) => {
+                    let nexp = info.dims[2];
+                    ensure!(bytes.len() == nexp * eb, "{n}: repacked {} bytes != {nexp} x {eb}", bytes.len());
+                    for e in 0..nexp {
+                        s.sub(e * eb, eb).write(0, &bytes[e * eb..(e + 1) * eb]);
+                    }
+                    expert_bytes = eb;
+                    soa = Some(sp);
+                    out.bytes += bytes.len();
+                }
+                None => {
+                    s.write(0, data);
+                    out.bytes += data.len();
+                }
+            }
+            let t = Tensor { addr: s.addr, ty: info.ty, fmt, dims: info.dims.clone(), row_bytes, expert_bytes, soa };
             match il {
                 Some(il) => {
                     let pre = format!("blk.{il}.");

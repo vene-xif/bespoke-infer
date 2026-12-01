@@ -16,6 +16,8 @@
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32 { uint v[]; };
+// 64-bit SoA plane fetches (mmv6 / mmv6_moe_dedup): one Aligned-8 OpLoad -> global_load_dwordx2
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64v { uvec2 v[]; };
 // Data written by an earlier dispatch of the same submission and read with a workgroup-uniform index (routing ids,
 // weights, work items): coherent, so ACO emits vector glc loads instead of scalar loads, which can hit stale
 // scalar-cache lines across dispatches (pipelined decode read old routing: wrong logits, intermittently).

@@ -3047,3 +3047,37 @@ branches were `else if (kvn_fmt(KQ) && key < base)` / `else`, so they still ran 
 to the exact dot for every hit. All three fallback branches now carry `!qhit`; the V staging paths
 already had an exclusive `if (qhit) ... else` chain. Re-verified: glslc + spirv-val 4/4, release
 build 0 warnings, `cargo test -p bespoke-cherry-inkling2` 16/16. No GPU command run.
+
+---
+
+## L-042 · `ffn_gate_up_exps` load-time SoA repack (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS): one Aligned-8 plane fetch per 8-lane row group (zero extra VRAM, bit-identical, GPU gates pending)
+
+- **Date:** 2026-12-01
+- **Change:** `CHERRY_GATE_UP_SOA` (default `1`) repacks every `ffn_gate_up_exps` expert at load into expert-local
+  byte-major planes: `d` (2 B per 256-weight superblock) at 0, then plane A (`[qs 64][aux 32]` for IQ3, `[qs 4][sign 4]`
+  x 8 for IQ2_S, `qs` for IQ2_XS / IQ2_XXS), then plane B (IQ2_S `[qh, sc]` x 8, IQ2_XS `scales[8]`). Every plane start
+  and per-superblock chunk is 32 B aligned and the production shape needs ZERO padding: IQ3 2,032,128 B, IQ2_S
+  1,700,352, IQ2_XS 1,534,464, IQ2_XXS 1,368,576 B per expert == the canonical bytes (`model::soa_plan` refuses any shape
+  whose SoA expert size differs, because `expert_bytes` is also the split-K partial-sum stride). `row_bytes` stays the
+  canonical GGUF row width; only `soa`-aware kernels use the plane offsets.
+  Consumers: `mmv6` (constant_id 13 + `soa_a/b/c` after `tabs`, `group_dot_soa` = the canonical FP expression at plane
+  addresses), `mmv6_moe_dedup` (constant_id 9, offsets after `list`, push 128 -> 140), and prefill `gemm2` (RAW = 1
+  staging into the dword-aligned canonical order + `dq16r`), `gemm_mmq` v4 / `gemm_mmq_v5` (RAW = 1 staging, plus the
+  A256 tile's RAW = 0 global reads). SoA tensors are barred from mmv / mmv3 / mmv4 / mmv7 and from the grouped gate_up
+  arm (`g_gu` off: per-row mmv6 is bit-identical); the tuner keeps mmv6 only (key carries `-soa`, `CANDIDATES_VERSION`
+  24). `CHERRY_GATE_UP_SOA=0` restores the canonical upload for the A/B.
+- **Why:** 8-lane row group, per 32-weight group, IQ3: 7 global loads (three `u16`-pair rebuilds) -> 3 (`h16` + one
+  `Aligned-8` `uvec2` + one `u32`); IQ2_S 7 -> 3, IQ2_XS 6 -> 3, IQ2_XXS 5 -> 2, and the row-group sector split
+  disappears. Gate_up is 692.3 MiB/step of decode (22.6 % of the bytes, 304-335 GB/s measured on the roofline audit).
+- **Not changed:** decode math, reduction order, SiTU epilogue, dedup semantics, prefill numerics (byte copies only:
+  no value retyped, no scale folded).
+- **Verification performed (no GPU):** host permutation/stride/plane-offset and staged-LDS dialect equality for all
+  four formats (byte-level simulation of `soa_repack` + the shader's per-group reads, zero mismatches, production and
+  generic `rows = 32` shapes); `glslc -O --target-env=vulkan1.3` + `spirv-val --scalar-block-layout` green on
+  `mmv6.comp`, `mmv6_moe_dedup.comp` (+ body), `gemm2.comp`, `gemm_mmq.comp`, `gemm_mmq_v5.comp`; every SoA grid fetch is
+  one `OpLoad %v2uint ... Aligned 8`; `cargo build --release -p cherry-inkling2-vulkan` 0 warnings;
+  `cargo test -p bespoke-cherry-inkling2` green.
+- **Owner gates before adoption (ground rule 4):** `selftest --filter soa` (canonical vs SoA `memcmp`, all four
+  formats, SITU 0/1, TLDS 0/1, WAVES 1/2/4/8, plus prefill gemm2/v4/v5/A256 bit-diff), `selftest --filter gemm_mmq`,
+  `spec-check --widths 0,1,3,7` (0 mismatches), KL gate, `bench-mmv` `mmv6 soa wN` arms vs canonical (adopt at >= 10 %
+  on `moe_gate_up_situ`, >= 2 % whole step; otherwise `CHERRY_GATE_UP_SOA=0` and record the loss).
