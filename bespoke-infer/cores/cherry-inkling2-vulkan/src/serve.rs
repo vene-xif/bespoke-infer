@@ -269,14 +269,52 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
         outs: (n - outs..n).collect(),
         img_rows: vec![],
     };
-    // prefill buckets, then decode buckets (a single GPU: one microbatch per call is all warmup needs)
+    // prefill buckets, then decode buckets (a single GPU: one microbatch per call is all warmup needs).
+    // Ascending order lets us piggyback mid-depth (pos=256: shallow=false, qsa_chain=false) and
+    // deep-QSA (pos=2048: shallow=false, qsa_chain=true) decode + verify + drafter + rewind_armed
+    // CB/pipeline warmup directly onto the prefills we already run — zero extra prefill cost.
     let trace = std::env::var("AUX_TRACE").is_ok();
-    for &n in &[2048usize, 1024, 512, 256, 128, 64, 32, 16] {
+    let warm_depth = |e: &mut Engine, res: usize, p0: usize, do_draft: bool| -> Result<()> {
+        if e.topk {
+            e.run_cands(&mk(res, p0, 1, 1))?;
+        } else {
+            e.run(&mk(res, p0, 1, 1))?;
+        }
+        if e.has_draft() && spec_w > 0 && e.topk {
+            let w = spec_w.min(7);
+            e.spec_attach(res, p0, w, 0, None)?;
+            e.run_cands_spec(&mk(res, p0, 1, 1), 1)?;
+            if do_draft {
+                let _ = e.spec_draft_round(1000, p0, w)?;
+            }
+            for wi in 1..=w {
+                let drafts = vec![7u32; wi];
+                let mut rows = vec![(res, p0 as u32, 1000u32)];
+                rows.extend((0..wi).map(|j| (res, (p0 + 1 + j) as u32, drafts[j])));
+                let outs: Vec<usize> = (0..wi + 1).collect();
+                e.run_cands_spec(&Batch { rows, outs, img_rows: vec![] }, 2)?;
+            }
+            // Arm a dummy rejected-draft rewind so the ROI #10-C rewind_armed=true CB is cached at boot.
+            e.spec_after_round(2, 0)?;
+            e.spec_flush_rewind()?;
+            e.run_cands(&mk(res, p0, 1, 1))?;
+            e.spec_off()?;
+        }
+        Ok(())
+    };
+    for &n in &[16usize, 32, 64, 128, 256, 512, 1024, 2048] {
         if trace {
             eprintln!("[warmup] prefill {n}");
         }
         rearm(e, 0)?;
         e.run(&mk(0, 0, n, 1))?;
+        if n == 256 {
+            // shallow=false, qsa_chain=false (conversations between 256 and 1024 tokens)
+            warm_depth(e, 0, 256, false)?;
+        } else if n == 2048 {
+            // shallow=false, qsa_chain=true (+ DFlash-2 drafter pipelines)
+            warm_depth(e, 0, 2048, true)?;
+        }
     }
     for &n in &[1usize, 2, 4, 8] {
         // the decode buckets run in the same mode the worker will use (L-005: candidate path when enabled)
@@ -314,6 +352,9 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
             rearm(e, res)?;
             e.run_cands_spec(&Batch { rows, outs, img_rows: vec![] }, 2)?;
         }
+        e.spec_after_round(2, 0)?;
+        e.spec_flush_rewind()?;
+        e.run_cands(&mk(res, 0, 1, 1))?;
         e.spec_off()?;
     }
     for s in seqs {
