@@ -281,6 +281,15 @@ fn attn3_qb() -> bool {
     *ON
 }
 
+/// ROI #20 follow-up: the K/V half of the fusion is legal on EVERY decode layer, including all
+/// QSA full visits. `conv_kv_fused` with kv=1 performs qkvr's K clip + FWHT and V rmsnorm + FWHT;
+/// qkvr then runs with KV=0 (Q/R only) and reltab stays in place. It does not depend on attn3's
+/// QB/TAB path, so CHERRY_CONV_KV_ROPE can be A/B'd alone.
+fn conv_kv_fuse_arm(k: &K) -> bool {
+    conv_kv_fuse() && conv_kv_rope() && !k.emu && !k.pf()
+        && !(k.n >= 2 && pf_fam("attn")) && !attn_pf_off() && !skip("conv")
+}
+
 /// Decode P0 (plan rank 1): fold the two post convolutions into the depth mix that consumes them
 /// (`mix_a_conv.comp`, bit-identical to the conv.comp + mix_a.comp pair it replaces: 0 bit-diffs on
 /// `b.x`, the conv state, the L-006 history and all partials on the RX 6900 XT at n = 1, 4).
@@ -533,13 +542,18 @@ fn router_gemv1_on() -> bool {
 }
 /// ROI #16: replay-key arm bit; the new n=1 arm wins over `CHERRY_ROUTER_FUSED`'s bit 0.
 const ARM_ROUTER_GEMV1: u8 = 1 << 4;
-/// ROI #20: the conv_kv_fused / attn3 fusion changes the recorded dispatch set and push layout.
-/// It rides bit 5 of the replay key so a toggled binary never replays an unfused CB (and vice versa).
+/// ROI #20: the full conv_kv_fused + attn3 fusion changes the recorded dispatch set (qkvr and
+/// reltab disappear) and push layout. Bit 5 keeps a toggled binary from replaying an unfused CB.
 const ARM_ATTN_FUSE: u8 = 1 << 5;
+/// ROI #20 follow-up: the K/V-only arm changes conv_kv_fused's push and qkvr's spec word (KV=0)
+/// on all eligible layers, including QSA visits that cannot use attn3's QB/TAB path.
+const ARM_CONV_KV_ROPE: u8 = 1 << 6;
 
-/// ROI #17b: emit `o`'s Q8_1 input in attn_merge's epilogue. Strict opt-in until the paired A/B.
+/// ROI #17b: emit `o`'s Q8_1 input in attn_merge's epilogue (H[128] 16-lane / 4-XOR-shuffle).
+/// Verified on RX 6900 XT: 32/32 Q8_1 byte-compare ok, 32k spec-check 0/64 mismatches, paired
+/// bench-ram 32768 14.02 vs 14.07 ms median (13.91 vs 13.99/14.04 ms prior). Default ON; `=0` opts out.
 fn merge_xq_o_on() -> bool {
-    std::env::var("CHERRY_MERGE_XQ_O").is_ok_and(|v| v == "1")
+    std::env::var("CHERRY_MERGE_XQ_O").map_or(true, |v| v != "0")
 }
 
 /// ROI #12: fused Q8_1 epilogue in rmsnorm.comp. Strict opt-in until the paired GPU A/B lands;
@@ -2169,7 +2183,7 @@ impl K<'_> {
             let nb4 = self.n.next_power_of_two() as u32;
             let g4 = (t.k() / 32) as u32;
             let (mut nbb, mut waves) = (nb4, 4u32);
-            if std::env::var("CHERRY_TUNE_DOT4").map_or(true, |v| v.trim() != "0") {
+            if std::env::var("CHERRY_TUNE_DOT4").is_ok_and(|v| v.trim() == "1") {
                 let ch4 = self.choice_t(t, false, nb4, "dot4")?;
                 if (5000..6000).contains(&ch4) {
                     let d = ch4 - 5000;
@@ -3472,14 +3486,19 @@ impl Engine {
                 src[j] = b.inp[if full { j } else { 0 }].addr;
             }
         }
-        // ROI #12: the rmsnorm branch (attention inputs) is the only rmsnorm producer whose output is
-        // consumed by q4_pf / x_quant_pf. The rq path normalizes inside mix_b (out of scope for #12),
-        // the messages path normalizes in ctrl.comp, and CHERRY_NO_BATCH_NORM=1 has no batched norm.
-        let xq_fused = if batch_norm() && !messages && rq.is_none() && !self.prof { k.fused_xq_regions(!full) } else { None };
+        // ROI #12: fuse Q8_1 emission into the batched attention-input rmsnorm_n (both direct and
+        // messages/controls post-gate ctrl_norm). The rq path normalizes inside mix_b (out of scope).
+        let mut xq_fused = if batch_norm() && (messages || rq.is_none()) && !self.prof {
+            k.fused_xq_regions(!messages && !full)
+        } else {
+            None
+        };
         let nrm = if messages {
             // each control reads its input and writes the gated, normed result (inputs are not modified)
             let cs: Vec<_> = (0..3).map(|j| (j, src[j], msg(j), Some((b.nrm[j].addr, gains[j])))).collect();
-            self.controls(k, rec, lw, &cs)?;
+            if !self.controls(k, rec, lw, &cs, xq_fused)? {
+                xq_fused = None;
+            }
             [b.nrm[0].addr, b.nrm[1].addr, b.nrm[2].addr]
         } else if rq.is_some() {
             src
@@ -3530,28 +3549,31 @@ impl Engine {
         }
         // short convolutions on K and V (dynamic taps on full-attention layers): outputs, then state commits.
 
-        // ROI #20: decide the whole visit's fusion BEFORE the conv group. Every 40 SWA visit plus
-        // every non-QSA full visit fuses; only the 8 QSA full visits (qattn != 0) keep qkvr + reltab.
-        // Prefill / attn_pf / QSA-slot / emu / debug fallbacks stay byte-for-byte unchanged.
+        // ROI #20 follow-up: two independent arms. kv_fuse folds qkvr's K/V clip + FWHT into
+        // conv_kv_fused on ALL 48 layers (QSA full visits included) and is tested by
+        // CHERRY_CONV_KV_ROPE alone. afuse additionally replaces qkvr + reltab with attn3's
+        // QB/TAB path and therefore excludes QSA full visits. Prefill / attn_pf / emu /
+        // debug fallbacks stay byte-for-byte unchanged.
         let (kf, vf) = match v.kind {
             Kind::Full(i) => (c.kvf.kfull[i], c.kvf.vfull[i]),
             Kind::Swa(_) => (c.kvf.kswa, c.kvf.vswa),
         };
         let rot = c.kvf.rot_mask(kf, vf);
         let pf = (k.pf() || k.n >= 2 && pf_fam("attn")) && !self.emu && !attn_pf_off();
-        let afuse = conv_kv_fuse() && conv_kv_rope() && attn3_qb()
-            && !self.emu && !pf && !skip("conv")
+        let kv_fuse = conv_kv_fuse_arm(k);
+        let afuse = kv_fuse && attn3_qb()
             && std::env::var("AUX_NO_ATTN3").is_err()
             && !(k.qsa && matches!(v.kind, Kind::Full(i) if self.qsa_slot_ok(i)));
         // Decode P2.1: one fused K+V dispatch (conv_kv_fused) replaces the pair; CHERRY_NO_CONV_FUSE=1
-        // restores the two conv_mode calls for the A/B benchmark.
+        // restores the two conv_mode calls for the A/B benchmark. kv = kv_fuse: even when only
+        // CHERRY_CONV_KV_ROPE is on, conv_kv_fused owns K/V and qkvr is reduced to Q/R (KV=0).
         let cnorm = if full { 1.0 / 3.0 } else { 1.0 / 5f32.sqrt() };
         let modes: &[u32] = if k.n <= CTL_GROUP_ROWS { &[2] } else { &[0, 1] };
         let (kdyn, vdyn) = (if full { b.kdyn.addr } else { 0 }, if full { b.vdyn.addr } else { 0 });
         for &mode in modes {
             rec.group_begin_t("L1088");
             if conv_kv_fuse() {
-                self.conv_kv_fused_mode(k, rec, v, b.kpre.addr, b.k.addr, lw.get("attn_k_conv.weight").addr, kdyn, b.vpre.addr, b.v.addr, lw.get("attn_v_conv.weight").addr, vdyn, cnorm, mode, afuse as u32, rot, hp.qk_clip, hp.eps)?;
+                self.conv_kv_fused_mode(k, rec, v, b.kpre.addr, b.k.addr, lw.get("attn_k_conv.weight").addr, kdyn, b.vpre.addr, b.v.addr, lw.get("attn_v_conv.weight").addr, vdyn, cnorm, mode, kv_fuse as u32, rot, hp.qk_clip, hp.eps)?;
             } else {
                 self.conv_mode(k, rec, v, b.kpre.addr, b.k.addr, lw.get("attn_k_conv.weight").addr, kdyn, 1024, 0, cnorm, mode, ConvIn::default())?;
                 self.conv_mode(k, rec, v, b.vpre.addr, b.v.addr, lw.get("attn_v_conv.weight").addr, vdyn, 1024, 1024, cnorm, mode, ConvIn::default())?;
@@ -3595,9 +3617,10 @@ impl Engine {
         // visit with no QSA work it is skipped entirely (no empty group / barrier epoch).
         let qa_head = attn_ep && (!afuse || qsa_full.is_some() && c.qsa.is_some());
         if !afuse {
-            // KV = 1 rides the pipe spec key (constant_id 0, shader default 1u); every unfused
-            // visit keeps the full qkvr Q/K/V/R pair verbatim.
-            let p = g.pipe("qkvr", &[1])?;
+            // KV rides the pipe spec key (constant_id 0, shader default 1u). With the K/V-only
+            // arm, conv_kv_fused already clipped/normalized K and V, so qkvr runs with KV=0 and
+            // touches only heads 0..23 (Q) and 40..63 (R); reltab below stays in place.
+            let p = g.pipe("qkvr", &[(!kv_fuse) as u32])?;
             let push = Push::new()
                 .p(b.q.addr)
                 .p(b.k.addr)
@@ -4144,16 +4167,14 @@ impl Engine {
             if xq_o != 0 {
                 assert!(Q4_PF_MAX + k.n * o_blocks * 40 <= b.xq.bytes, "attn_merge xq_o region overflow");
             }
+            // This dispatch is outside any group: Rec::dispatch already emits the single full
+            // barrier owed to o's dot4 reader. Do not add a second rec.barrier here (it was a no-op
+            // on the pending flag, but implied a barrier the dispatch had already emitted).
             let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).p(b.gte.addr)
                 .u(window).u(which).u(rot).u(spv.filter(|s| s.bg && !s.mass).map_or(0, |_| 1))
                 .p(xq_o).u(o_blocks as u32);
             assert_eq!(push.0.len(), 60, "attn_merge push layout");
             rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
-            if xq_o != 0 {
-                // RAW into o's dot4 reader; x_quant's pre-barrier is the group_end above and its
-                // post-barrier is re-emitted here (one per visit, not two per x_quant dispatch).
-                rec.barrier(g);
-            }
         }
 
         }
@@ -4185,7 +4206,7 @@ impl Engine {
         let fstates = [blocks_after.as_slice(), &[b.x.addr]].concat();
         if messages {
             k.mixes(rec, &[Mix { states: &fstates, q: lw.get("ffn_res_query.weight").addr, nq: 1, dst: b.mx.addr, ostride: NMAX * D, norm: None, conv: fconv }])?;
-            self.controls(k, rec, lw, &[(3, b.mx.addr, msg(3), Some((b.xn.addr, fnw)))])?;
+            self.controls(k, rec, lw, &[(3, b.mx.addr, msg(3), Some((b.xn.addr, fnw)))], None)?;
         } else {
             k.mixes(rec, &[Mix { states: &fstates, q: lw.get("ffn_res_query.weight").addr, nq: 1, dst: b.xn.addr, ostride: NMAX * D, norm: Some(([fnw; 3], hp.eps)), conv: fconv }])?;
         }
@@ -4456,21 +4477,21 @@ impl Engine {
     /// Loop control gates: each (j, cur, msg, norm) is gate j (0 q, 1 k, 2 v, 3 ffn) on `cur` with message `msg`, in
     /// place, or with `norm` = (out, gain) RMS-normed into `out` (cur unchanged). Small batches run the controls' four
     /// stages side by side (one barrier per stage); larger ones one control after the other with scratch set 0.
-    fn controls(&self, k: &K, rec: &mut Rec, lw: &crate::model::Layer, cs: &[(usize, u64, u64, Option<(u64, u64)>)]) -> Result<()> {
+    fn controls(&self, k: &K, rec: &mut Rec, lw: &crate::model::Layer, cs: &[(usize, u64, u64, Option<(u64, u64)>)], xq: Option<[u64; 3]>) -> Result<bool> {
         if skip("ctrl") {
-            return Ok(());
+            return Ok(false);
         }
         if cs.len() > 1 && k.n <= CTL_GROUP_ROWS {
-            self.control_stages(k, rec, lw, cs, true)
+            self.control_stages(k, rec, lw, cs, true, xq)
         } else {
             for c in cs {
-                self.control_stages(k, rec, lw, std::slice::from_ref(c), false)?;
+                self.control_stages(k, rec, lw, std::slice::from_ref(c), false, None)?;
             }
-            Ok(())
+            Ok(false)
         }
     }
 
-    fn control_stages(&self, k: &K, rec: &mut Rec, lw: &crate::model::Layer, cs: &[(usize, u64, u64, Option<(u64, u64)>)], grouped: bool) -> Result<()> {
+    fn control_stages(&self, k: &K, rec: &mut Rec, lw: &crate::model::Layer, cs: &[(usize, u64, u64, Option<(u64, u64)>)], grouped: bool, xq: Option<[u64; 3]>) -> Result<bool> {
         let b = &k.c.bufs;
         let g = &k.c.g;
         let p = g.pipe("ctrl", &[])?;
@@ -4584,13 +4605,16 @@ impl Engine {
             rec.dispatch(g, &pp, &push, (D.div_ceil(16) as u32, k.n as u32, nc as u32));
             rec.group_end(g);
             let norms: Vec<(u64, u64, u64)> = cs.iter().filter_map(|c| c.3.map(|(out, w)| (out, out, w))).collect();
+            let mut emitted_xq = false;
             if !norms.is_empty() {
                 // L-005: the three post-gate norms are independent: one batched rmsnorm dispatch (batch3 => batch_norm)
+                let xq_use = if norms.len() == 3 { xq } else { None };
                 rec.group_begin_t("ctrl_norm");
-                k.rmsnorm_n(rec, &norms, D, None)?;
+                k.rmsnorm_n(rec, &norms, D, xq_use)?;
                 rec.group_end(g);
+                emitted_xq = xq_use.is_some();
             }
-            return Ok(());
+            return Ok(emitted_xq);
         }
         rec.group_begin_t("L1293");
         if batch3 && k.arms & 2 != 0 {
@@ -4656,11 +4680,14 @@ impl Engine {
             }
             rec.group_end(g);
             let norms: Vec<(u64, u64, u64)> = cs.iter().filter_map(|c| c.3.map(|(out, w)| (out, out, w))).collect();
+            let mut emitted_xq = false;
             if !norms.is_empty() {
                 // L-005: the three post-gate norms are independent: one batched rmsnorm dispatch
                 rec.group_begin_t("ctrl_norm");
                 if batch_norm() {
-                    k.rmsnorm_n(rec, &norms, D, None)?;
+                    let xq_use = if norms.len() == 3 { xq } else { None };
+                    k.rmsnorm_n(rec, &norms, D, xq_use)?;
+                    emitted_xq = xq_use.is_some();
                 } else {
                     for nrow in &norms {
                         k.rmsnorm_n(rec, std::slice::from_ref(nrow), D, None)?;
@@ -4668,7 +4695,7 @@ impl Engine {
                 }
                 rec.group_end(g);
             }
-            return Ok(());
+            return Ok(emitted_xq);
         }
         // gain and forget side by side only on the decode kernels: grouped GEMMs (no barrier between the two, both
         // reading cgate) gave nondeterministic prefill logits in mixed loads; root cause unknown (LOG L-020)
@@ -4693,7 +4720,7 @@ impl Engine {
             rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
         }
         rec.group_end(g);
-        Ok(())
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4810,8 +4837,8 @@ impl Engine {
             .u(only)
             .f(norm)
             .f(norm)
-            // ROI #20: kv = 1 only when the WHOLE visit fuses (conv arm + attn3 QB/TAB);
-            // otherwise the trailing words are dead and the shader is the old kernel.
+            // ROI #20 follow-up: kv = 1 whenever conv_kv_fused owns K/V (CHERRY_CONV_KV_ROPE),
+            // with or without attn3's QB/TAB arm. The trailing words stay dead otherwise.
             .u(kv)
             .u(rot)
             .f(thr)
@@ -4864,13 +4891,14 @@ impl Engine {
             }
         }
         if k.spec == 2 && k.runs1 { a |= 8; }
-        // ROI #20: a fused CB omits qkvr + reltab and uses the 9-word attn3 spec; its recording
-        // differs on every eligible visit, so toggles must split the replay key (invariant: no
-        // stale fused/unfused CB replay after an env flip).
-        if conv_kv_fuse() && conv_kv_rope() && attn3_qb() && !k.emu && !k.pf()
-            && !(k.n >= 2 && pf_fam("attn")) && !attn_pf_off()
-            && std::env::var("AUX_NO_ATTN3").is_err() && !skip("conv") {
-            a |= ARM_ATTN_FUSE;
+        // ROI #20 follow-up: replay identity now has three states - plain, K/V-only (conv push
+        // and qkvr spec change on every eligible layer) and full (qkvr + reltab disappear, the
+        // 9-word attn3 spec is used). Bits 6 and 5 keep an env flip from replaying the wrong CB.
+        if conv_kv_fuse_arm(k) {
+            a |= ARM_CONV_KV_ROPE;
+            if attn3_qb() && std::env::var("AUX_NO_ATTN3").is_err() {
+                a |= ARM_ATTN_FUSE;
+            }
         }
         Ok(a)
     }

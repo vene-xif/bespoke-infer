@@ -7,7 +7,8 @@
 // shared ce, and the accumulator row is streamed once per head using them.
 // ROI #17a: the three strided walks are 4x unrolled for load-level parallelism. Every max/exp/multiply/add is
 // still evaluated in the original ascending-c order (no tree folds, no fma reassociation).
-// ROI #17b: the epilogue can also emit o's Q8_1 input (xq_o != 0), 128 channels = 4 blocks per WG.
+// ROI #17b: the epilogue can also emit o's Q8_1 input (xq_o != 0), 128 channels = 4 blocks per WG,
+// staged through the existing H[128] scratch and quantized by only 16 lanes with x_quant's XOR-1/2 tree.
 #extension GL_EXT_control_flow_attributes : enable
 #include "common.glsl"
 // partials are written by the attention kernel just before: coherent reads (the max / sum of a head use a uniform index)
@@ -117,53 +118,39 @@ void main() {
     uint64_t oi = uint64_t(r) * 3072u + h * 128u + d;
     float v = o * sigmoid(ldf(p.gate, oi));
     stf(p.dst, oi, v);
-    if (p.xq_o != 0u && d < 4u * p.o_blocks) {
-        // 128 channels per WG = four 32-channel Q8_1 blocks. blk is uniform over each 32-lane part,
-        // part is the 8-lane group inside it; the blk bound protects a mismatched grid (selftest).
-        uint blk = gl_WorkGroupID.y * 4u + (d >> 5u);
+    if (p.xq_o != 0u) {
+        // Reuse the already-allocated FWHT scratch: after `o = H[d] * nrm` no lane reads H again.
+        // The push is workgroup-uniform, so all 128 lanes stage their post-gate value behind one barrier.
+        H[d] = v;
+        barrier();
+    }
+    if (p.xq_o != 0u && d < 16u) {
+        // 16 active lanes = 4 Q8_1 blocks x 4 parts; blk_loc/part are fixed per 4-lane group,
+        // which never crosses a subgroup (32 or 64 lanes). x_quant.comp's exact math follows.
+        uint blk_loc = d >> 2u;
+        uint blk = gl_WorkGroupID.y * 4u + blk_loc;
+        uint part = d & 3u;
         if (blk < p.o_blocks) {
-            uint part = (d >> 3u) & 3u;
             uint64_t dst = p.xq_o + (uint64_t(r) * uint64_t(p.o_blocks) + uint64_t(blk)) * 40ul;
-            // Gather the eight values of this part with XOR masks 1/2/4 (same lane order as x_quant.comp).
-            // Every lane of the part sees the same vector; only the part's lane 0 stores packed bytes.
             float vv[8];
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) vv[j] = H[blk_loc * 32u + part * 8u + j];
+            float mx = 0.0, sum = 0.0;
             [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-                float x = v;
-                if ((j & 1u) != 0u) x = subgroupShuffleXor(x, 1u);
-                if ((j & 2u) != 0u) x = subgroupShuffleXor(x, 2u);
-                if ((j & 4u) != 0u) x = subgroupShuffleXor(x, 4u);
-                vv[j] = x;
+                mx = max(mx, abs(vv[j]));
+                sum += vv[j];
             }
-            // x_quant.comp's per-lane math (sequential max/sum over its eight values). Only the
-            // first lane of each part carries that total; the other 28 lanes carry the identities
-            // (-3e38 for max, -0.0 for sum), so the 32-lane XOR-1/2/4/8/16 butterfly folds the
-            // four parts in x_quant's (p0+p1)+(p2+p3) order with identical f32 bits.
-            float local_mx = 0.0, local_sum = 0.0;
-            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-                local_mx = max(local_mx, abs(vv[j]));
-                local_sum += vv[j];
-            }
-            bool lead = (d & 7u) == 0u;
-            // All 8 lanes of a part visit the same 8 values so local_mx is identical across the part
-            // (and stays NaN if inputs are NaN, matching x_quant instead of maxNum(NaN, -3e38) = -3e38).
-            // XOR 8 and 16 then combine the 4 parts in x_quant's exact (p0,p1),(p2,p3) order.
-            float mx = local_mx;
-            float sum = lead ? local_sum : -0.0;
-            mx = max(mx, subgroupShuffleXor(mx, 8u));
-            mx = max(mx, subgroupShuffleXor(mx, 16u));
+            // xor 1 / 2 stay inside the 4-lane part: same reduction tree, argument order and
+            // NaN / signed-zero behaviour as x_quant.comp (no xor 4/8/16 shuffles or identities).
+            mx = max(mx, subgroupShuffleXor(mx, 1u));
+            mx = max(mx, subgroupShuffleXor(mx, 2u));
             sum += subgroupShuffleXor(sum, 1u);
             sum += subgroupShuffleXor(sum, 2u);
-            sum += subgroupShuffleXor(sum, 4u);
-            sum += subgroupShuffleXor(sum, 8u);
-            sum += subgroupShuffleXor(sum, 16u);
             float dx = mx / 127.0, inv = dx > 0.0 ? 1.0 / dx : 0.0;
             int q[8];
             [[unroll]] for (uint j = 0u; j < 8u; ++j) q[j] = clamp(int(round(vv[j] * inv)), -127, 127);
-            if ((d & 7u) == 0u) {
-                U32(dst + uint64_t(2u * part) * 4ul).v[0] = pack4(q[0], q[1], q[2], q[3]);
-                U32(dst + uint64_t(2u * part + 1u) * 4ul).v[0] = pack4(q[4], q[5], q[6], q[7]);
-            }
-            if ((d & 31u) == 0u) {
+            U32(dst + uint64_t(2u * part) * 4ul).v[0] = pack4(q[0], q[1], q[2], q[3]);
+            U32(dst + uint64_t(2u * part + 1u) * 4ul).v[0] = pack4(q[4], q[5], q[6], q[7]);
+            if (part == 0u) {
                 F32(dst + 32ul).v[0] = dx;
                 F32(dst + 36ul).v[0] = sum;
             }

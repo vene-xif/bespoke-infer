@@ -53,10 +53,31 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     uint nsl = gl_NumWorkGroups.x;
     {
+        // Direct non-coherent F32 loads (same buffer reference as ldf), four slices in flight.
+        // Every add stays in ascending k order: s0 += a0; s0 += a1; s0 += a2; s0 += a3;
+        // so each row's 72-slice partial sum is byte-invariant with the scalar walk.
+        uint64_t base = uint64_t(r) * uint64_t(nsl) * 60u;
         float s0 = 0.0, s1 = 0.0;
-        for (uint k = 0u; k < nsl; ++k) {
-            s0 += ldf(p.part, uint64_t((uint64_t(r) * nsl + k) * 60u + t));
-            if (t < 28u) s1 += ldf(p.part, uint64_t((uint64_t(r) * nsl + k) * 60u + t + 32u));
+        uint k = 0u;
+        for (; k + 3u < nsl; k += 4u) {
+            uint64_t o = base + uint64_t(k) * 60u;
+            float a0 = F32(p.part + (o + uint64_t(t)) * 4ul).v[0];
+            float a1 = F32(p.part + (o + 60u + uint64_t(t)) * 4ul).v[0];
+            float a2 = F32(p.part + (o + 120u + uint64_t(t)) * 4ul).v[0];
+            float a3 = F32(p.part + (o + 180u + uint64_t(t)) * 4ul).v[0];
+            s0 += a0; s0 += a1; s0 += a2; s0 += a3;
+            if (t < 28u) {
+                float b0 = F32(p.part + (o + 32u + uint64_t(t)) * 4ul).v[0];
+                float b1 = F32(p.part + (o + 92u + uint64_t(t)) * 4ul).v[0];
+                float b2 = F32(p.part + (o + 152u + uint64_t(t)) * 4ul).v[0];
+                float b3 = F32(p.part + (o + 212u + uint64_t(t)) * 4ul).v[0];
+                s1 += b0; s1 += b1; s1 += b2; s1 += b3;
+            }
+        }
+        for (; k < nsl; ++k) {
+            uint64_t o = base + uint64_t(k) * 60u;
+            s0 += F32(p.part + (o + uint64_t(t)) * 4ul).v[0];
+            if (t < 28u) s1 += F32(p.part + (o + 32u + uint64_t(t)) * 4ul).v[0];
         }
         tot[t] = s0;
         if (t < 28u) tot[t + 32u] = s1;

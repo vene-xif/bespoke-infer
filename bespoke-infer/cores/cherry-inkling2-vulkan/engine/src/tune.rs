@@ -181,7 +181,9 @@ fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crat
 /// 26: `q` / `gate` dense keys are split (`-q` / `-gate` tag), dense >= 512-row weights are ranked with the
 /// existing `ic_flush` cold eviction (ROI #8 scratch, no second shader), and the dedicated `-dot4` key sweeps
 /// `5000 + NBB*16 + WAVES` chunk/wave choices with synthetic Q8_1 activations.
-const CANDIDATES_VERSION: u32 = 26;
+/// 27: `-dot4` keys clear non-dot4 candidates and sweep ONLY full-batch `NBB = nb` (1 dispatch/batch,
+/// `WAVES ∈ {2, 4, 8}`), fixing the v26 bug where half-chunk `dot4_nbb(nb)` was timed as 1 dispatch.
+const CANDIDATES_VERSION: u32 = 27;
 
 /// Tune key; `situ` = the fused MoE gate_up SiTU choice (mmv6 SITU = 1 only, so it tunes separately:
 /// a non-SITU best choice need not be best with the fused epilogue). `tag` splits only the dense `q` / `gate`
@@ -363,7 +365,7 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
     // 5000..6000 choices; the ordinary key keeps its mmv/mmv3/mmv4/mmv6/mmv7 ladder and can never fall through.
     let dense_dot4 = !moe && !situ && t.soa.is_none() && (1..=8).contains(&nb) && t.rows() >= 512
         && (t.fmt == 2 && k % 32 == 0 || matches!(t.fmt, 3 | 4 | 5) && k % 256 == 0);
-    let dot4_on = dot4 && dense_dot4 && std::env::var("CHERRY_TUNE_DOT4").map_or(true, |v| v.trim() != "0");
+    let dot4_on = dot4 && dense_dot4 && std::env::var("CHERRY_TUNE_DOT4").is_ok_and(|v| v.trim() == "1");
     let xq = if dot4_on {
         let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ ((k as u64) << 17) ^ nb as u64;
         let mut bytes = vec![0u8; nb as usize * (k / 32) * 40];
@@ -388,21 +390,16 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
         }
         let s = h.alloc(g, bytes.len())?;
         s.write(0, &bytes);
-        let mut seen = Vec::new();
+        // Dedicated `-dot4` key: sweep ONLY full-batch NBB = nb (1 dispatch/batch) across WAVES 2/4/8.
+        cands.clear();
         for w in [2u32, 4, 8] {
-            for n in [nb, dot4_nbb(nb)] {
-                let c = 5000 + n * 16 + w;
-                if !seen.contains(&c) {
-                    cands.push(c);
-                    seen.push(c);
-                }
-            }
+            cands.push(5000 + nb * 16 + w);
         }
         Some(s)
     } else {
         None
     };
-    if !situ && t.soa.is_none() && (nb == 1 || moe) {
+    if !dot4_on && !situ && t.soa.is_none() && (nb == 1 || moe) {
         for r in [4u32, 8, 16] {
             let sp = gpu::mmv4_spec(t.row_bytes, k, r as usize);
             if (sp[0] * sp[1]) as usize * 4 <= 28 * 1024 && sp[2] <= 4 {

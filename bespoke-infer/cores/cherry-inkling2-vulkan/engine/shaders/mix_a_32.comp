@@ -4,8 +4,8 @@
 // waves instead of 256-wide slices: grid.x = D / 32 slices (72 at D = 2304), grid.y = rows, one wave32 per
 // workgroup (mix-only requiredSubgroupSize = 32 pipeline; do not force wave64 here). Writes part[r][slice][60]
 // with 72 slices, so the partial layout is [rows][grid.x][60] and mix_b_32 must read it with grid.x as the slice
-// count. The 32-lane reduction tree differs from mix_a.comp: row-count invariant (the spec=2 requirement), not
-// bit-identical to the old W=0 path. 60 values from 32 lanes: lane t writes partials t and t + 32 (t < 28).
+// count. One 32-lane reduction per active slot is stored directly by the elected lane; inactive slots are zeroed.
+// Row-count invariant (the spec=2 requirement), not bit-identical to the old W=0 path.
 #include "common.glsl"
 layout(local_size_x = 32) in;
 layout(push_constant, scalar) uniform P {
@@ -15,7 +15,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t tick;
     uint ns, nq, D;
 } p;
-shared float red[4][60];   // per-subgroup sums; 4 rows cover wave8 (llvmpipe correctness runs), wave32 uses row 0
+
 void main() {
     uint sl = gl_WorkGroupID.x, r = gl_WorkGroupID.y;
     if (r >= tick_n(p.tick)) return;
@@ -25,23 +25,28 @@ void main() {
     float v[6], qv[4];
     for (uint s = 0u; s < 6u; ++s) v[s] = in_ && s < p.ns ? ldf(p.st[s], uint64_t(uint64_t(r) * p.D + i)) : 0.0;
     for (uint qi = 0u; qi < 4u; ++qi) qv[qi] = in_ && qi < p.nq ? F32(p.q).v[qi * p.D + i] : 0.0;
-    float a[60];
+    // One subgroupAdd per active slot, written directly by the elected lane; inactive slots get
+    // an exact 0.0 store with no subgroup op. Wave32 has gl_NumSubgroups == 1, so no LDS /
+    // barrier and no cross-subgroup fold are needed. The 60-slot layout stays unchanged.
+    uint64_t pb = uint64_t((uint64_t(r) * gl_NumWorkGroups.x + sl) * 60u);
     for (uint s = 0u; s < 6u; ++s) {
-        for (uint s2 = 0u; s2 < 6u; ++s2) a[s * 6u + s2] = s2 >= s ? v[s] * v[s2] : 0.0;
-        for (uint qi = 0u; qi < 4u; ++qi) a[36u + s * 4u + qi] = v[s] * qv[qi];
-    }
-    for (uint k = 0u; k < 60u; ++k) a[k] = subgroupAdd(a[k]);
-    if (subgroupElect()) for (uint k = 0u; k < 60u; ++k) red[gl_SubgroupID][k] = a[k];
-    barrier();
-    {
-        uint64_t b = uint64_t((uint64_t(r) * gl_NumWorkGroups.x + sl) * 60u);
-        float s0 = 0.0;
-        for (uint w = 0u; w < gl_NumSubgroups; ++w) s0 += red[w][t];
-        stf(p.part, b + uint64_t(t), s0);
-        if (t < 28u) {
-            float s1 = 0.0;
-            for (uint w = 0u; w < gl_NumSubgroups; ++w) s1 += red[w][t + 32u];
-            stf(p.part, b + uint64_t(t + 32u), s1);
+        for (uint s2 = 0u; s2 < 6u; ++s2) {
+            uint slot = s * 6u + s2;
+            if (s < p.ns && s2 >= s && s2 < p.ns) {
+                float g = subgroupAdd(v[s] * v[s2]);
+                if (subgroupElect()) stf(p.part, pb + uint64_t(slot), g);
+            } else if (subgroupElect()) {
+                stf(p.part, pb + uint64_t(slot), 0.0);
+            }
+        }
+        for (uint qi = 0u; qi < 4u; ++qi) {
+            uint slot = 36u + s * 4u + qi;
+            if (s < p.ns && qi < p.nq) {
+                float g = subgroupAdd(v[s] * qv[qi]);
+                if (subgroupElect()) stf(p.part, pb + uint64_t(slot), g);
+            } else if (subgroupElect()) {
+                stf(p.part, pb + uint64_t(slot), 0.0);
+            }
         }
     }
 }

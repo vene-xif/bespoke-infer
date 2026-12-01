@@ -6,8 +6,8 @@
 // Helpers xin/past/conv_row/commit/capture are verbatim from mix_a_conv.comp (FMA shape preserved).
 // n == 1: capture, conv, inline commit, mix (the only state reader). n = 2..8: WG b == 0 captures
 // the chist block; each row computes its own conv output from read-only conv_state; the post-batch
-// commit runs in mix_b_32's phase 2. Partials use mix_a_32's 60-slot reduction and [row][grid.x][60]
-// layout so mix_b_32 reads them unchanged; inactive slots are explicitly zero.
+// commit runs in mix_b_32's phase 2. Partials keep mix_a_32's [row][grid.x][60] layout,
+// written one slot at a time (inactive slots are zero) so mix_b_32 reads them unchanged.
 #include "common.glsl"
 layout(local_size_x = 32) in;
 layout(constant_id = 0) const uint NS = 5u;
@@ -17,7 +17,7 @@ layout(push_constant, scalar) uniform P {
     uint32_t pad; uint64_t cx, cy, cw, cstate, cdn, crw;
     uint cC, ccoff, csstride, cld; float cnorm; uint cflags, ck; uint64_t chist;
 } p;
-shared float red[4][60];
+
 float xin(uint row, uint c) {
     if ((p.cflags & 2u) != 0u) {
         float s = 0.0;
@@ -75,27 +75,31 @@ void main() {
         if (b == 0u && in_ && p.chist != 0u && nseq <= 8u) capture(seq, r0, nseq, i);
         if (in_) { xout = conv_row(r, r0, seq, int(b), i); fused = true; }
     }
-    // mix_row with mix_a_32's 32-lane subgroup tree: all 60 slots are zeroed first so slots outside
-    // the NS/NQ-active set are deterministically 0.0 (mix_b_32 reads exactly [row][72][60]).
     float v[NS], qv[NQ];
     for (uint s = 0u; s < NS; ++s) v[s] = in_ && s < p.ns ? (fused && p.st[s] == p.cy ? xout : ldf(p.st[s], uint64_t(uint64_t(r) * p.D + i))) : 0.0;
     for (uint qi = 0u; qi < NQ; ++qi) qv[qi] = in_ && qi < p.nq ? F32(p.q).v[qi * p.D + i] : 0.0;
-    float a[60];
-    for (uint k = 0u; k < 60u; ++k) a[k] = 0.0;
-    for (uint s = 0u; s < NS; ++s) {
-        for (uint s2 = 0u; s2 < NS; ++s2) if (s2 >= s) a[s * 6u + s2] = v[s] * v[s2];
-        for (uint qi = 0u; qi < NQ; ++qi) a[36u + s * 4u + qi] = v[s] * qv[qi];
-    }
-    for (uint k = 0u; k < 60u; ++k) a[k] = subgroupAdd(a[k]);
-    if (subgroupElect()) for (uint k = 0u; k < 60u; ++k) red[gl_SubgroupID][k] = a[k];
-    barrier();
+    // One subgroupAdd per NS/NQ-active slot; inactive slots are stored as exact 0.0 with no
+    // subgroup operation. Wave32 has one subgroup, so the elected lane is the only writer:
+    // no float a[60], no red[4][60] LDS and no barrier are needed.
     uint64_t pb = uint64_t((uint64_t(b) * gl_NumWorkGroups.x + sl) * 60u);
-    float s0 = 0.0;
-    for (uint w = 0u; w < gl_NumSubgroups; ++w) s0 += red[w][t];
-    stf(p.part, pb + uint64_t(t), s0);
-    if (t < 28u) {
-        float s1 = 0.0;
-        for (uint w = 0u; w < gl_NumSubgroups; ++w) s1 += red[w][t + 32u];
-        stf(p.part, pb + uint64_t(t + 32u), s1);
+    for (uint s = 0u; s < 6u; ++s) {
+        for (uint s2 = 0u; s2 < 6u; ++s2) {
+            uint slot = s * 6u + s2;
+            if (s < NS && s2 >= s && s2 < NS) {
+                float g = subgroupAdd(v[s] * v[s2]);
+                if (subgroupElect()) stf(p.part, pb + uint64_t(slot), g);
+            } else if (subgroupElect()) {
+                stf(p.part, pb + uint64_t(slot), 0.0);
+            }
+        }
+        for (uint qi = 0u; qi < 4u; ++qi) {
+            uint slot = 36u + s * 4u + qi;
+            if (s < NS && qi < NQ) {
+                float g = subgroupAdd(v[s] * qv[qi]);
+                if (subgroupElect()) stf(p.part, pb + uint64_t(slot), g);
+            } else if (subgroupElect()) {
+                stf(p.part, pb + uint64_t(slot), 0.0);
+            }
+        }
     }
 }
