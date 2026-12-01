@@ -1,0 +1,18 @@
+#version 460
+// ROI #8: cold-cache ranking for the MoE tuner. Read one 64 KiB tile per workgroup with coalesced dword loads so
+// the sweep really streams the 128 MiB Infinity Cache out to DRAM. Every workgroup XOR-reduces its own tile and
+// stores ONE word to its own sink index: the stores make the loads observable (no `gl_GlobalInvocationID.x == 0`
+// gate, which lets ACO DCE 4095 of 4096 workgroups) and are disjoint, so there is no atomic or WG-to-WG race.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P { uint64_t src, sink; uint n; } p;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.x * 16384u; // 16384 u32 = 64 KiB per workgroup (4096 WGs at 256 MiB)
+    uint end = min(base + 16384u, p.n);
+    uint acc = 0u;
+    for (uint i = base + t; i < end; i += 64u) acc ^= U32(p.src).v[i];
+    acc = subgroupXor(acc);
+    if (t == 0u) U32(p.sink).v[gl_WorkGroupID.x] = acc;
+}

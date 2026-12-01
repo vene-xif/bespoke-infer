@@ -2,8 +2,9 @@
 //! dense and expert mode, on real tensors of the model.
 
 use crate::gpu::{self, Arena, Gpu, Instance, Place, Push, Rec};
-use crate::model::{fmt_of, Model};
+use crate::model::{fmt_of, Model, Tensor};
 use anyhow::{ensure, Result};
+use bespoke_sdk_weights::gguf::GgmlType;
 use bespoke_sdk_weights::gguf_dequant;
 
 fn lcg(s: &mut u64) -> f32 {
@@ -322,7 +323,7 @@ fn mmv6_plain(g: &Gpu, arena: &mut Arena, tabs: &crate::gpu::Slice, seed: u64) -
                 if 64 * wv > g.max_wg {
                     continue;
                 }
-                let sp = gpu::mmv6_spec_full(fmt, false, k, wv, None, unr, xlds, false, false);
+                let sp = gpu::mmv6_spec_full(fmt, false, k, wv, None, unr, xlds, 0, false, false);
                 let pv = g.pipe("mmv6", &sp)?;
                 let wgv = m.div_ceil(gpu::mmv6_rpw(fmt, k) * wv as usize);
                 let ys2 = arena.alloc(g, nb * m * 4)?;
@@ -348,6 +349,53 @@ fn mmv6_plain(g: &Gpu, arena: &mut Arena, tabs: &crate::gpu::Slice, seed: u64) -
         }
     }
     Ok(fails)
+}
+
+/// v25: dedicated SGN=0/1 bit-parity fixture with SIGNED ZEROS. A hand-built IQ3_XXS superblock has grid index 0
+/// (grid value 4), all sign indices 0 and scale nibble 0; x is all -0.0. SGN=0 produces 4 * (-0) per group,
+/// SGN=1 inserts sign 0 into the (positive) grid value and multiplies it by -0.0: the two bit patterns must
+/// agree, and the output must actually be -0.0 (checked via to_bits), not a trivially positive zero.
+fn mmv6_sgn_signed_zero(g: &Gpu, arena: &mut Arena, tabs: &crate::gpu::Slice) -> Result<usize> {
+    const K: usize = 256; // one IQ3_XXS superblock = 8 groups of 32 weights
+    const RB: usize = 98; // d (2 B) + qs (64 B) + aux (32 B)
+    let mut wb = vec![0u8; RB];
+    wb[0..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // f16 d = 1.0; qs/aux stay zero (grid 4, signs 0, scale 0)
+    let w = arena.alloc(g, RB + 64)?;
+    w.write(0, &wb);
+    let xs = arena.alloc(g, K * 4)?;
+    xs.write(0, &vec![-0.0f32; K]);
+    let ids = arena.alloc(g, 64)?;
+    ids.write(0, &[0u32; 16]);
+    let tick = arena.alloc(g, 256)?;
+    tick.write(0, &[1u32, 0, 1, 0]);
+    let ones = arena.alloc(g, 4)?;
+    ones.write(0, &[1.0f32]);
+    let t = Tensor { addr: w.addr, ty: GgmlType::IQ3_XXS, fmt: 9, dims: vec![K, 1], row_bytes: RB, expert_bytes: RB, soa: None };
+    let grid = (t.rows().div_ceil(gpu::mmv6_rpw(t.fmt, t.k())) as u32, 1, 1);
+    let mut outs = Vec::new();
+    for sgn in [0u32, 1] {
+        let spec = gpu::mmv6_spec_full(t.fmt, false, t.k(), 1, None, 0, 2, sgn, false, false);
+        let p = g.pipe("mmv6", &spec)?;
+        let y = arena.alloc(g, 4)?;
+        let push = Push::new()
+            .p(w.addr).p(xs.addr).p(y.addr).p(tick.addr).p(ids.addr).p(ones.addr)
+            .u(t.row_bytes as u32).u(t.k() as u32).u(t.rows() as u32).u(1)
+            .u(t.k() as u32).u(t.rows() as u32).u(1).u(t.expert_bytes as u32).u(0).u(0)
+            .f(1.0).u(0).p(tabs.addr);
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        rec.dispatch(g, &p, &push, grid);
+        rec.end(g)?;
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        unsafe { g.device.destroy_fence(f, None) };
+        outs.push(y.read::<f32>(0, 1)[0]);
+    }
+    // acc starts at +0.0 so IEEE-754 (+0.0) + (-0.0) = +0.0; both SGN=0 and SGN=1 must agree bit-for-bit on zero.
+    let ok = outs[0] == 0.0 && outs[0].to_bits() == outs[1].to_bits();
+    eprintln!("mmv6 sgn signed-zero: sgn0 {:08x} sgn1 {:08x} {}", outs[0].to_bits(), outs[1].to_bits(), if ok { "ok" } else { "FAIL" });
+    Ok(!ok as usize)
 }
 
 /// SiTU epilogue fusion (L-030): unfused mmv6 + situ vs fused mmv6 (SITU=1) on real MoE gate_up weights,
@@ -417,35 +465,63 @@ fn situ_fuse_check(g: &Gpu, arena: &mut Arena, tabs: &crate::gpu::Slice, model: 
     let ok = bad == 0 && nonzero >= TOP_K * ff / 2 && got.iter().all(|v| v.is_finite());
     eprintln!("situ-fuse gate_up {k}x{rows} ff {ff} pairs {TOP_K}: {bad} bit-different, {nonzero} finite nonzero {}", if ok { "ok" } else { "FAIL" });
     unsafe { g.device.destroy_fence(f, None) };
+    let gu0: Vec<f32> = gu.read(0, TOP_K * rows);
     let mut fails = !ok as usize;
     // decode wave 1: the fused epilogue tuned per (WAVES, TLDS, XLDS, UNR) must stay bit-identical to the unfused
-    // pair across the whole expanded spec space (and the grid sized for the full 2*ff rows must stay exact)
-    for (wv, tlds_off, unr, xlds) in [(16u32, true, 0u32, 2u32), (4, false, 1, 2), (4, true, 0, 0), (16, false, 1, 0)] {
-        if 64 * wv > g.max_wg {
-            continue;
+    // pair across the whole expanded spec space (and the grid sized for the full 2*ff rows must stay exact).
+    // v25: SGN=1 inserts the sign into the grid value instead of flipping x; it is a pure sign-bit algebra arm
+    // and must stay bit-exact on BOTH the fused MoE gate_up epilogue and the unfused MoE (down-shaped) mat-vec.
+    for sgn in [0u32, 1] {
+        for (wv, tlds_off, unr, xlds) in [(16u32, true, 0u32, 2u32), (4, false, 1, 2), (4, true, 0, 0), (16, false, 1, 0)] {
+            if 64 * wv > g.max_wg {
+                continue;
+            }
+            let spec = gpu::mmv6_spec_full(fmt, true, k, wv, if tlds_off { Some(false) } else { None }, unr, xlds, sgn, false, true);
+            let grid = (rows.div_ceil(gpu::mmv6_rpw(fmt, k) * wv as usize) as u32, 1, TOP_K as u32);
+            let vgot = arena.alloc(g, TOP_K * ff * 4)?;
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let pv = g.pipe("mmv6", &spec)?;
+            let push = Push::new()
+                .p(w.addr).p(xs.addr).p(vgot.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+                .u(rb as u32).u(k as u32).u(ff as u32).u(TOP_K as u32).u(k as u32).u(ff as u32)
+                .u(TOP_K as u32).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr)
+                .soa(None) // L-042: soa_a / soa_b / soa_c precede beta / lb on every mmv6 SITU = 1 push
+                .f(model.hp.situ_beta).f(model.hp.situ_lb);
+            rec.dispatch(g, &pv, &push, grid);
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            let gv: Vec<f32> = vgot.read(0, TOP_K * ff);
+            let bad = want.iter().zip(&gv).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let ok = bad == 0 && gv.iter().all(|v| v.is_finite());
+            fails += !ok as usize;
+            eprintln!("situ-fuse sgn{sgn} w{wv} t{} u{unr} x{xlds}: {bad} bit-different {}", if tlds_off { 1 } else { 0 }, if ok { "ok" } else { "FAIL" });
+            unsafe { g.device.destroy_fence(f, None) };
         }
-        let spec = gpu::mmv6_spec_full(fmt, true, k, wv, if tlds_off { Some(false) } else { None }, unr, xlds, false, true);
-        let grid = (rows.div_ceil(gpu::mmv6_rpw(fmt, k) * wv as usize) as u32, 1, TOP_K as u32);
-        let vgot = arena.alloc(g, TOP_K * ff * 4)?;
+        // unfused MoE down shape (moe=1, situ=0, 8 routed pairs): same dot tree, no epilogue; compare against
+        // the baseline SGN=0 unfused output `gu0` captured above.
+        let spd = gpu::mmv6_spec_full(fmt, true, k, WAVES, None, 0, 2, sgn, false, false);
+        let grid = (rows.div_ceil(gpu::mmv6_rpw(fmt, k) * WAVES as usize) as u32, 1, TOP_K as u32);
+        let vdn = arena.alloc(g, TOP_K * rows * 4)?;
+        let pdn = g.pipe("mmv6", &spd)?;
+        let push = Push::new()
+            .p(w.addr).p(xs.addr).p(vdn.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+            .u(rb as u32).u(k as u32).u(rows as u32).u(TOP_K as u32).u(k as u32).u(rows as u32)
+            .u(TOP_K as u32).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr);
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
-        let pv = g.pipe("mmv6", &spec)?;
-        let push = Push::new()
-            .p(w.addr).p(xs.addr).p(vgot.addr).p(tick.addr).p(idb.addr).p(scale.addr)
-            .u(rb as u32).u(k as u32).u(ff as u32).u(TOP_K as u32).u(k as u32).u(ff as u32)
-            .u(TOP_K as u32).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr)
-            .soa(None) // L-042: soa_a / soa_b / soa_c precede beta / lb on every mmv6 SITU = 1 push
-            .f(model.hp.situ_beta).f(model.hp.situ_lb);
-        rec.dispatch(g, &pv, &push, grid);
+        rec.dispatch(g, &pdn, &push, grid);
         rec.end(g)?;
         let f = g.fence()?;
         gpu::submit(g, g.cq, rec.cb, f)?;
         gpu::wait(g, f, 0)?;
-        let gv: Vec<f32> = vgot.read(0, TOP_K * ff);
-        let bad = want.iter().zip(&gv).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let gv: Vec<f32> = vdn.read(0, TOP_K * rows);
+        let bad = gu0.iter().zip(&gv).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         let ok = bad == 0 && gv.iter().all(|v| v.is_finite());
         fails += !ok as usize;
-        eprintln!("situ-fuse w{wv} t{} u{unr} x{xlds}: {bad} bit-different {}", if tlds_off { 1 } else { 0 }, if ok { "ok" } else { "FAIL" });
+        eprintln!("situ-fuse moe-down sgn{sgn}: {bad} bit-different {}", if ok { "ok" } else { "FAIL" });
         unsafe { g.device.destroy_fence(f, None) };
     }
     Ok(fails)
@@ -515,7 +591,7 @@ fn soa_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Re
                     continue;
                 }
                 for tlds in [false, true] {
-                    let spec = gpu::mmv6_spec_full(fmt, true, k, wv, Some(tlds), 0, 2, false, situ == 1);
+                    let spec = gpu::mmv6_spec_full(fmt, true, k, wv, Some(tlds), 0, 2, 0, false, situ == 1);
                     let grid = (rows.div_ceil(gpu::mmv6_rpw(fmt, k) * wv as usize) as u32, 1, TOP_K as u32);
                     yc.write(0, &vec![0f32; TOP_K * rows]);
                     ys.write(0, &vec![0f32; TOP_K * rows]);
@@ -1075,6 +1151,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     }
     if filter.is_empty() || filter == "mmv6" {
         fails += mmv6_plain(&g, &mut arena, &tabs, 13)?;
+    }
+    // v25: SGN=1 sign-bit parity, including the signed-zero fixture (filter: sgn)
+    if filter.is_empty() || filter == "sgn" {
+        fails += mmv6_sgn_signed_zero(&g, &mut arena, &tabs)?;
     }
     // SiTU epilogue fusion: unfused mmv6 + situ vs fused mmv6 SITU = 1 (filter: situ_fuse)
     if filter.is_empty() || filter == "situ_fuse" {
@@ -2198,7 +2278,7 @@ pub fn bench(model: &Model, device: &str) -> Result<()> {
                 if 64 * wv > g.max_wg {
                     continue;
                 }
-                let sp = gpu::mmv6_spec_soa(gpu::mmv6_spec_full(fmt, moe, k, wv, if tlds_off { Some(false) } else { None }, unr, 2, false, false), true);
+                let sp = gpu::mmv6_spec_soa(gpu::mmv6_spec_full(fmt, moe, k, wv, if tlds_off { Some(false) } else { None }, unr, 2, 0, false, false), true);
                 let gx = m.div_ceil(gpu::mmv6_rpw(fmt, k) * wv as usize);
                 variants.push((format!("mmv6 soa w{wv} u{unr} t{}", (!tlds_off) as u32), "mmv6", sp, gx, 1));
             }

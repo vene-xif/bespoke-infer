@@ -990,6 +990,10 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
     if cont {
         a.pending = Some(final_tok);
     } else {
+        // ROI #7a: stop token / disconnect / max_tokens cut. The next action is finish_done's spec_off:
+        // release the deferred-seal flag now, but keep the partial round's conv rewind so spec_off can
+        // flush it before the end-of-turn drafter snapshot.
+        e.spec_handoff_stop();
         a.done = true;
     }
     Ok(())

@@ -2,14 +2,16 @@
 //! mat-vec shape the engine uses, candidates are timed on the card with the real tensor and the fastest is kept.
 //! Results persist in a JSON file per device (bundle artifact): `CHERRY_TUNE_DIR` or ~/.cache/cherry-inkling2.
 
-use crate::gpu::{self, Arena, Gpu, Place, Push, Rec};
+use crate::gpu::{self, Arena, Gpu, Place, Push, Rec, Slice};
 use crate::model::Tensor;
 use anyhow::{ensure, Result};
 use std::collections::BTreeMap;
 
 /// Kernel choice for a mat-vec: 0 = mmv (one row per wave, global loads), 1..=64 = mmv3 with that many rows per
 /// workgroup, 100 + r = mmv4 (batch 1, x reused across r rows), 1000 + 10 r + i = persistent mmv4 with
-/// PERSIST_WGS[i] workgroups looping over the (row block, pair) items; 3000 + 100 * flags + waves = mmv6 (batch 1,
+/// PERSIST_WGS[i] workgroups looping over the (row block, pair) items; 2000 + 100 * flags + waves = mmv6 with
+/// SGN = 1 (the sign bit is inserted into the grid value instead of flipped on x), 3000 + 100 * flags + waves =
+/// mmv6 with SGN = 0 (MoE IQ2/IQ3 only for the 2000 range). Both ranges share the flags/waves digits:
 /// F32 / BF16 / expert
 /// formats IQ2_* / IQ3_XXS / IQ4_NL / NVFP4: 8 lanes
 /// per row, a lane per 32-weight group, x padded in shared memory; 2 or 4 lanes per row at K = 64 / 128, and at
@@ -26,15 +28,19 @@ pub fn mmv7_choice(t: &Tensor, nb: u32, c: Choice) -> (Vec<u32>, (u32, u32, u32)
     let wgs = t.rows().div_ceil(8 * wv as usize) as u32;
     (gpu::mmv7_spec(t.fmt, nb, t.k(), wv), (wgs.min(32768), wgs.div_ceil(32768), 1))
 }
+/// True for either mmv6 encoding (`2000..3000` = SGN 1, `3000..4000` = SGN 0).
+pub fn mmv6_family(ch: Choice) -> bool {
+    (2000..4000).contains(&ch)
+}
 
 /// L-025: lower mmv6 WAVES until the decode grid has at least `min_wgs` workgroups (pair-multiplied for MoE).
 /// `row0` in mmv6.comp only redistributes rows over waves; per-row reduction order, codebook class and all math
 /// are unchanged, so the result is bit-identical. No-op for every non-mmv6 choice.
 pub fn mmv6_min_wgs(t: &Tensor, ch: Choice, pairs: u32, min_wgs: u32) -> Choice {
-    if min_wgs == 0 || !(3000..4000).contains(&ch) {
+    if min_wgs == 0 || !mmv6_family(ch) {
         return ch;
     }
-    // decode wave 1 encoding: ch = 3000 + flags * 100 + waves; keep the flags, lower the waves digit
+    // decode wave 1 encoding: ch = base + flags * 100 + waves; base 2000 (SGN 1) or 3000 (SGN 0).
     let wv = ch % 100;
     let keep = ch - wv;
     let rpw = gpu::mmv6_rpw(t.fmt, t.k()) as u32;
@@ -51,7 +57,8 @@ pub fn mmv6_min_wgs(t: &Tensor, ch: Choice, pairs: u32, min_wgs: u32) -> Choice 
     keep + 1
 }
 
-/// (pipeline spec, grid) of an mmv6 choice (`c = 3000 + flags * 100 + waves`, see `Choice`)
+/// (pipeline spec, grid) of an mmv6 choice (`c = base + flags * 100 + waves`, `base` 2000 = SGN 1 / 3000 = SGN 0;
+/// see `Choice` for the flag bits).
 pub fn mmv6_choice(t: &Tensor, moe: bool, c: Choice, pairs: u32, sorted: bool) -> (Vec<u32>, (u32, u32, u32)) {
     mmv6_choice_s(t, moe, c, pairs, sorted, false)
 }
@@ -64,7 +71,8 @@ pub fn mmv6_choice_situ(t: &Tensor, c: Choice, pairs: u32, sorted: bool) -> (Vec
 
 fn mmv6_choice_s(t: &Tensor, moe: bool, c: Choice, pairs: u32, sorted: bool, situ: bool) -> (Vec<u32>, (u32, u32, u32)) {
     let wv = c % 100;
-    let flags = (c - 3000) / 100;
+    let base = if (2000..3000).contains(&c) { 2000 } else { 3000 };
+    let flags = (c - base) / 100;
     let wgs = t.rows().div_ceil(gpu::mmv6_rpw(t.fmt, t.k()) * wv as usize) as u32;
     let spec = gpu::mmv6_spec_full(
         t.fmt,
@@ -74,6 +82,7 @@ fn mmv6_choice_s(t: &Tensor, moe: bool, c: Choice, pairs: u32, sorted: bool, sit
         if flags & 1 != 0 { Some(false) } else { None },
         if flags & 4 != 0 { 1 } else { 0 },
         if flags & 2 != 0 { 0 } else { 2 },
+        if base == 2000 { 1 } else { 0 },
         sorted,
         situ,
     );
@@ -144,7 +153,10 @@ fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crat
 /// 24: load-time SoA repack of `ffn_gate_up_exps` (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS, CHERRY_GATE_UP_SOA=1
 /// default). The tune key carries `-soa` so a canonical choice can never be replayed against plane bytes; the
 /// bump invalidates the cached shapes once (every key gains the version prefix, unchanged shapes re-tune).
-const CANDIDATES_VERSION: u32 = 24;
+/// 25: MoE candidates are timed with the Infinity Cache flushed between reps (256 MiB read sweep;
+/// `CHERRY_TUNE_COLD=0` opts out, dense keys keep the warm loop), plus `SGN=1` (sign into the grid value) mmv6
+/// arms at `2000 + flags*100 + waves` for MoE fmt 6-9 - bit-identical arms, cold-ranked.
+const CANDIDATES_VERSION: u32 = 25;
 
 /// Tune key; `situ` = the fused MoE gate_up SiTU choice (mmv6 SITU = 1 only, so it tunes separately:
 /// a non-SITU best choice need not be best with the fused epilogue).
@@ -187,6 +199,44 @@ impl Tune {
     }
 }
 
+/// Infinity-Cache flush scratch for cold MoE ranking. One 64 KiB tile per workgroup (see `ic_flush.comp`); the
+/// sink has one word per workgroup so EVERY WG's load chain ends in an observable store (no lane-0-only guard,
+/// which ACO DCEs into 4095 empty workgroups). The sweep is read-only over the scratch, never over model bytes.
+/// `_arena` must outlive the returned slices; on any failure it is left empty so the tune falls back to warm.
+fn cold_flush(g: &Gpu, arena: &mut Arena) -> Option<(Slice, Slice, u32)> {
+    const HEADROOM: u64 = 768 << 20; // desktop + driver reserve: never allocate below this much free VRAM
+    const SIZES_MIB: [u32; 3] = [256, 192, 144]; // 144 = 128 MiB IC + 16 MiB margin
+    let (used, total) = g.vram_sysfs()?;
+    let free = total.saturating_sub(used);
+    if free <= HEADROOM {
+        eprintln!("tune: no IC flush scratch, warm ranking (free VRAM {} MiB <= {} MiB reserve)", free >> 20, HEADROOM >> 20);
+        return None;
+    }
+    let budget = (free - HEADROOM) >> 20;
+    let requested = std::env::var("CHERRY_TUNE_FLUSH_MIB")
+        .ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(SIZES_MIB[0]);
+    let mut tried = Vec::new();
+    for mib in [requested.min(SIZES_MIB[0]).max(SIZES_MIB[2]), SIZES_MIB[1], SIZES_MIB[2]] {
+        if u64::from(mib) > budget || tried.contains(&mib) {
+            continue;
+        }
+        tried.push(mib);
+        match arena.alloc(g, (mib as usize) << 20) {
+            Ok(src) => {
+                let groups = (src.bytes / 4 / 16384) as u32;
+                match arena.alloc(g, groups as usize * 4) {
+                    Ok(sink) => return Some((src, sink, groups)),
+                    Err(err) => eprintln!("tune: IC flush sink allocation failed ({mib} MiB): {err:#}"),
+                }
+            }
+            Err(err) => eprintln!("tune: IC flush scratch allocation failed ({mib} MiB): {err:#}"),
+        }
+        arena.free_all(g);
+    }
+    eprintln!("tune: no IC flush scratch, warm ranking");
+    None
+}
+
 /// Time candidates for tensor `t` (dense with `nb` rows, or expert mode with 8 pairs) and return the fastest choice.
 /// `situ` (decode wave 1): only mmv6 candidates, dispatched with SITU = 1 (`M` = gate rows, like the engine's fused
 /// gate_up push). An mmv6-ineligible situ tensor returns 0, which makes the engine fall back to mmv_moe + situ.
@@ -215,7 +265,8 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
     let mmv6_cand = (nb == 1 || moe) && mmv6_ok;
     // SoA tensors have only mmv6 (mmv / mmv3 / mmv4 / mmv7 decode canonical GGUF bytes, and the driver of the
     // repack is the mmv6 plane layout): every other candidate family is excluded, so the tuned choice is always
-    // a 3000-range mmv6 code and the engine never falls through to a kernel that would read the planes wrong.
+    // an mmv6 code (canonical keys 3000-range; a SoA key never gets the SGN=1 2000-range arm) and the engine
+    // never falls through to a kernel that would read the planes wrong.
     if t.soa.is_some() {
         ensure!(mmv6_cand, "tune_one: SoA tensor needs an mmv6 candidate (fmt {} k {})", t.fmt, t.k());
     }
@@ -261,6 +312,11 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
                 for ubit in [0u32, 4] {
                     for tb in tlds_bits {
                         cands.push(3000 + (xbit | ubit | tb) * 100 + wv);
+                        // v25: SGN=1 inserts the sign into the grid value instead of flipping x. Same FMA order,
+                        // bit-identical by construction; only canonical MoE IQ2/IQ3 keys get the extra arm.
+                        if moe && t.soa.is_none() {
+                            cands.push(2000 + (xbit | ubit | tb) * 100 + wv);
+                        }
                     }
                 }
             }
@@ -279,13 +335,24 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
             }
         }
     }
+    // v25: cold ranking for MoE keys only. The flush and the candidate share ONE Rec and ONE submit; the
+    // full barrier `Rec::dispatch` emits after every ungrouped dispatch orders the two kernels (no extra
+    // `Rec::barrier` needed). `ic_flush` has its own profile tag, so the candidate timing is looked up by
+    // pipeline name below. Dense keys keep the byte-identical warm loop.
+    let cold_on = std::env::var("CHERRY_TUNE_COLD").map_or(true, |v| v.trim() != "0");
+    let mut flush_arena = Arena::new(Place::DeviceOnly, 0);
+    let flush = if moe && cold_on { cold_flush(g, &mut flush_arena) } else { None };
+    let flush_pipe = flush.map(|_| g.pipe("ic_flush", &[])).transpose()?;
+    let flush_push = flush.map(|(src, sink, _)| Push::new().p(src.addr).p(sink.addr).u((src.bytes / 4) as u32));
     for c in cands {
-        let (pipe, wgs) = if c == 0 {
-            (g.pipe("mmv", &[t.fmt, if moe { 1 } else { nb }, moe as u32, 0])?, m)
+        let (pipe, grid, push) = if c == 0 {
+            let pipe = g.pipe("mmv", &[t.fmt, if moe { 1 } else { nb }, moe as u32, 0])?;
+            let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, m, if moe { pairs } else { nb });
+            (pipe, (m.min(32768) as u32, m.div_ceil(32768) as u32, pairs), push)
         } else if c >= 100 {
             let (spec, grid) = if c >= 4000 {
                 mmv7_choice(t, nb, c)
-            } else if c >= 3000 {
+            } else if mmv6_family(c) {
                 // tune_one's synthetic ids hold 64 routing entries with no ids[64+] permutation scratch.
                 if situ {
                     mmv6_choice_situ(t, c, pairs, false)
@@ -295,56 +362,97 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
             } else {
                 mmv4_choice(t, moe, c, pairs)
             };
-            let p = g.pipe(if c >= 4000 { "mmv7" } else if c >= 3000 { "mmv6" } else { "mmv4" }, &spec)?;
+            let pname = if c >= 4000 { "mmv7" } else if mmv6_family(c) { "mmv6" } else { "mmv4" };
+            let pipe = g.pipe(pname, &spec)?;
             // situ: M / ldy = the gate row count (rows / 2), like the engine's fused push; the SoA plane offsets
             // follow `tabs` on mmv6 only (constant_id 13 layout), and beta / lb ride last
-            let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, if situ { m / 2 } else { m }, if moe { pairs } else { nb });
-            let push = if c >= 3000 { push.soa(t.soa) } else { push };
-            let push = if situ { push.f(1.0).f(0.0) } else { push };
-            let mut rec = Rec::new(g, false)?;
-            rec.begin(g, true)?;
-            for _ in 0..8 {
-                rec.dispatch(g, &p, &push, grid);
+            let mut push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, if situ { m / 2 } else { m }, if moe { pairs } else { nb });
+            if mmv6_family(c) {
+                push = push.soa(t.soa);
             }
-            rec.end(g)?;
-            gpu::submit(g, g.cq, rec.cb, fence)?;
-            gpu::wait(g, fence, 0)?;
-            let mut prof = BTreeMap::new();
-            rec.profile(g, &mut prof)?;
-            let (ns, cnt) = prof.values().next().copied().unwrap_or((f64::MAX, 1));
-            let per = ns / cnt as f64;
-            if per < best.0 {
-                best = (per, c);
+            if situ {
+                push = push.f(1.0).f(0.0);
             }
-            unsafe { g.device.free_command_buffers(g.pool, &[rec.cb]) };
-            continue;
+            (pipe, grid, push)
         } else {
             let rw = ((t.row_bytes + 7) / 4) as u32;
-            (g.pipe("mmv3", &[t.fmt, if moe { 1 } else { nb }, moe as u32, c, rw, 1, 0, 0])?, m.div_ceil(c as usize))
+            let pipe = g.pipe("mmv3", &[t.fmt, if moe { 1 } else { nb }, moe as u32, c, rw, 1, 0, 0])?;
+            let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, m, if moe { pairs } else { nb });
+            (pipe, (m.div_ceil(c as usize).min(32768) as u32, m.div_ceil(c as usize).div_ceil(32768) as u32, pairs), push)
         };
-        let n = if moe { pairs } else { nb };
-        let _ = n;
-        let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, m, if moe { pairs } else { nb });
+        let pname = pipe.name;
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, true)?;
         for _ in 0..8 {
-            rec.dispatch(g, &pipe, &push, (wgs.min(32768) as u32, wgs.div_ceil(32768) as u32, pairs));
+            if let (Some(fp), Some(fp_push)) = (flush_pipe.as_ref(), flush_push.as_ref()) {
+                let Some((_, _, groups)) = flush else { unreachable!() };
+                rec.dispatch(g, fp, fp_push, (groups, 1, 1));
+            }
+            rec.dispatch(g, &pipe, &push, grid);
         }
         rec.end(g)?;
         gpu::submit(g, g.cq, rec.cb, fence)?;
         gpu::wait(g, fence, 0)?;
         let mut prof = BTreeMap::new();
         rec.profile(g, &mut prof)?;
-        let (ns, cnt) = prof.values().next().copied().unwrap_or((f64::MAX, 1));
-        // skip the first (cold) run by using the mean of all: fine for ranking
+        // `ic_flush` rides the same Rec: take the candidate's own named timing, never the first map entry.
+        let (ns, cnt) = prof.get(pname).copied().unwrap_or((f64::MAX, 1));
         let per = ns / cnt as f64;
         if per < best.0 {
             best = (per, c);
         }
         unsafe { g.device.free_command_buffers(g.pool, &[rec.cb]) };
     }
+    flush_arena.free_all(g);
     unsafe { g.device.destroy_fence(fence, None) };
     a.free_all(g);
     h.free_all(g);
     Ok(best.1)
+}
+
+#[cfg(test)]
+mod tune_tests {
+    use super::*;
+    use bespoke_sdk_weights::gguf::GgmlType;
+
+    fn iq3() -> Tensor {
+        let rows = 2304;
+        Tensor {
+            addr: 0,
+            ty: GgmlType::IQ3_XXS,
+            fmt: 9,
+            dims: vec![2304, rows],
+            row_bytes: 98 * 72,
+            expert_bytes: 98 * 72 * rows,
+            soa: None,
+        }
+    }
+
+    #[test]
+    fn sgn_range_decodes_as_mmv6_with_sign_in_grid() {
+        let t = iq3();
+        let (sgn1, grid1) = mmv6_choice(&t, true, 2104, 8, false);
+        let (sgn0, grid0) = mmv6_choice(&t, true, 3104, 8, false);
+        assert_eq!(sgn1[7], 1, "2000-range must specialize SGN=1 (constant_id 7)");
+        assert_eq!(sgn0[7], 0, "3000-range must keep SGN=0");
+        // flags / waves digits are shared: only the sign axis differs
+        assert_eq!(&sgn1[..7], &sgn0[..7]);
+        assert_eq!(&sgn1[8..], &sgn0[8..]);
+        assert_eq!(grid1, grid0);
+        assert_eq!(mmv6_choice_situ(&t, 2104, 8, false).0[7], 1);
+
+        let (wide, _) = mmv6_choice(&t, true, 2216, 8, false); // flags 2 (XLDS 0), waves 16
+        assert_eq!(wide[7], 1);
+        assert_eq!(wide[8], 0);
+        assert_eq!((wide[4], wide[5], wide[6]), (16, 1024, 0));
+        assert!(mmv6_family(2001) && mmv6_family(3999) && !mmv6_family(1999) && !mmv6_family(4000));
+    }
+
+    #[test]
+    fn min_wgs_preserves_the_sgn_base() {
+        let t = iq3();
+        assert_eq!(mmv6_min_wgs(&t, 2116, 8, 1000), 2101);
+        assert_eq!(mmv6_min_wgs(&t, 3116, 8, 1000), 3101);
+        assert_eq!(mmv6_min_wgs(&t, 4002, 8, 1000), 4002);
+    }
 }

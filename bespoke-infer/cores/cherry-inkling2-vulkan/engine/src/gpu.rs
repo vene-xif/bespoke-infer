@@ -701,10 +701,12 @@ pub fn mmv6_spec(fmt: u32, moe: bool, k: usize, waves: u32) -> Vec<u32> {
 
 /// mmv6 specialization with the full autotune axis (decode wave 1): `waves` up to 16 (workgroup size 64 * waves must
 /// fit `Gpu::max_wg`), `unr` 0 = rolled superblock loop ([[dont_unroll]]) / 1 = compiler-unrolled, `xlds` 2 = x padded
-/// in LDS / 0 = global reads, `situ` = fused MoE gate_up SiTU epilogue (wave64; a wave covers RPW/2 gate/up pairs, so
-/// the grid sized for the full 2*ff rows is unchanged). Every (waves, tlds, unr, xlds) combination keeps the exact
-/// per-row FMA reduction order: all variants are bit-identical.
-pub fn mmv6_spec_full(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bool>, unr: u32, xlds: u32, sorted: bool, situ: bool) -> Vec<u32> {
+/// in LDS / 0 = global reads, `sgn` 0 = sign masks on x (bit 31 flip) / 1 = sign inserted into the grid value's sign
+/// bits / 2 = 512-entry LDS sign table (benchmark only; the MoE autotune explores only 0 and 1), `situ` = fused MoE
+/// gate_up SiTU epilogue (wave64; a wave covers RPW/2 gate/up pairs, so the grid sized for the full 2*ff rows is
+/// unchanged). Every (waves, tlds, unr, xlds, sgn 0/1) combination keeps the exact per-row FMA reduction order:
+/// the sign flip is exact bit algebra (including signed zeros) and all variants are bit-identical.
+pub fn mmv6_spec_full(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bool>, unr: u32, xlds: u32, sgn: u32, sorted: bool, situ: bool) -> Vec<u32> {
     vec![
         fmt,
         moe as u32,
@@ -713,7 +715,7 @@ pub fn mmv6_spec_full(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bo
         waves,
         64 * waves,
         unr,
-        0,
+        sgn,
         xlds,
         0,
         mmv6_rpw(fmt, k) as u32,
@@ -727,7 +729,7 @@ pub fn mmv6_spec_full(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bo
 /// Phase 3 mirror (spec §2), identical tables (only for MoE pipelines with <= 64 pairs).
 /// The pre-wave-1 defaults: UNR = 0 (rolled loop), XLDS = 2 (x padded in LDS), no SiTU.
 pub fn mmv6_spec_tl(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bool>, sorted: bool) -> Vec<u32> {
-    mmv6_spec_full(fmt, moe, k, waves, tlds, 0, 2, sorted, false)
+    mmv6_spec_full(fmt, moe, k, waves, tlds, 0, 2, 0, sorted, false)
 }
 
 /// Little-endian push constants with scalar layout (u64 aligned to 8, 32-bit to 4).

@@ -897,6 +897,11 @@ fn main() -> Result<()> {
                     hist[acc] += 1;
                     decide = cd[acc].clone();
                     pending = fin;
+                    if emitted.len() >= steps {
+                        // ROI #7a: the last spec-check round has no successor submission to prepend a
+                        // deferred seal to; release the handoff flag before the next width's spec_off.
+                        e.spec_handoff_stop();
+                    }
                 }
                 let el = t1.elapsed().as_secs_f64();
                 // exact greedy token stream comparison against W=0 (plus max |dlogit| on top-1 candidate across nb=1 vs nb>1)

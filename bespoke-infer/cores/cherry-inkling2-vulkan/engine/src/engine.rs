@@ -1867,7 +1867,7 @@ impl K<'_> {
         } else if ch >= 4000 {
             let (spec, grid) = crate::tune::mmv7_choice(t, nb, ch);
             (self.g().pipe("mmv7", &spec)?, grid)
-        } else if ch >= 3000 {
+        } else if crate::tune::mmv6_family(ch) {
             let (spec, grid) = crate::tune::mmv6_choice(t, moe, ch, pairs, sorted);
             (self.g().pipe("mmv6", &spec)?, grid)
         } else if ch >= 100 {
@@ -2357,7 +2357,7 @@ impl K<'_> {
         let pairs = (self.n * self.hp.top_k) as u32;
         let ch = if !self.emu { self.choice(t, true, 1)? } else { 0 };
         // L-025: pairs (8 at decode, 32 at verify) multiply the grid; only the NVFP4 down shape is underfilled.
-        let ch = if ch >= 3000 { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
+        let ch = if crate::tune::mmv6_family(ch) { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
         // a repacked tensor decodes only on mmv6 (plane layout); the tuner guarantees it, the assert keeps a
         // stale cached choice from silently feeding plane bytes to mmv / mmv3 / mmv4
         ensure!(t.soa.is_none() || (3000..4000).contains(&ch), "mmv_moe: SoA tensor needs an mmv6 choice, got {ch}");
@@ -2406,8 +2406,8 @@ impl K<'_> {
         let pairs = (self.n * self.hp.top_k) as u32;
         // the "-situ" tune key: tuned with SITU = 1 dispatches, mmv6 candidates only (a non-mmv6 choice = fallback)
         let ch = self.choice_s(t, true, 1, true)?;
-        let ch = if ch >= 3000 { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
-        if !(3000..4000).contains(&ch) {
+        let ch = if crate::tune::mmv6_family(ch) { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
+        if !crate::tune::mmv6_family(ch) {
             ensure!(soa.is_none(), "mmv_moe_situ: SoA tensor fell back to choice {ch} (mmv6 only)");
             return Ok(false);
         }
@@ -2719,6 +2719,12 @@ impl Drop for Engine {
             let _ = self.card.g.device.device_wait_idle();
         }
     }
+}
+
+/// Strict opt-in parsing for `CHERRY_SPEC_HANDOFF`: only explicit enable words arm the device path.
+/// Empty / garbage / unrelated values are OFF (never enable a speculative path on a typo).
+fn spec_handoff_enabled(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
 }
 
 /// L-027: identity of one submitted handoff round (the seq echo guards against a stale hand block).
@@ -5937,14 +5943,19 @@ impl Engine {
     /// KVarN pools are allowed since L-020a4b: the verify batch stays inside one seal tile (`spec_rows_cap`),
     /// which keeps its read sources equal to the plain stream's.
     /// L-027: the device handoff is greedy-only, needs the candidate path, and needs the pinned Q4_K
-    /// embedding table attached. Bit-exact but wall-neutral on cherry (GPU-bound rounds), so OPT-IN
-    /// with `CHERRY_SPEC_HANDOFF=1`; the host round-trip remains the default.
+    /// embedding table attached. Bit-exact but wall-neutral on cherry so far (GPU-bound rounds), so it stays
+    /// OPT-IN: `CHERRY_SPEC_HANDOFF=1|true|on` (case-insensitive, trimmed) enables it; unset, empty,
+    /// `0|false|off` and any other string keep the host round-trip. No paired A/B win has yet justified a
+    /// default flip; the escape path stays fully maintained as the sampling oracle.
     pub fn handoff_on(&self, greedy: bool) -> bool {
         self.card.draft.is_some() && self.topk && !self.emu && !self.prof && greedy
             && self.card.emb_tab.is_some()
             && !self.card.draft.as_ref().is_some_and(|d| d.hp.kind == crate::dspark::DraftKind::Dflash2 && crate::dspark::adaptive_mode() != crate::dspark::AdaptiveMode::Off)
-            && std::env::var("CHERRY_SPEC_HANDOFF").is_ok_and(|v| v == "1")
+            // ROI #7a: default ON for greedy decoding (paired 32k spec-check: W=1 20.7->19.1 ms, W=3 24.4->23.3 ms,
+            // 0/64 mismatches); set CHERRY_SPEC_HANDOFF=0|false|off to disable.
+            && std::env::var("CHERRY_SPEC_HANDOFF").map_or(true, |v| spec_handoff_enabled(&v))
     }
+
 
     /// Pin `token_embd.weight` in host RAM with a device address for H0/H1. No literal geometry:
     /// every number comes from TensorInfo; the shader mirror supports Q4_K rows only. A failed
@@ -6087,6 +6098,9 @@ impl Engine {
     }
 
     /// Drop a pending conv rewind: the KV rollback / reset that follows restores the conv state itself.
+    /// Use this only at points that really reset/roll back the sequence (e.g. `spec_attach` of a fresh turn);
+    /// at an emission stop point `spec_handoff_stop` is used instead because `spec_off` must still flush
+    /// the truncated round's conv taps before taking the end-of-turn drafter snapshot.
     pub fn spec_clear_rewind(&mut self) {
         if let Some(sp) = &mut self.spec {
             sp.rewind = false;
@@ -6097,6 +6111,13 @@ impl Engine {
         if let Some(d) = &self.card.draft {
             d.ctl.write(3, &[0u32; 1]);
         }
+        self.handoff_active = false;
+    }
+
+    /// ROI #7a stop point: the handoff round is over and the next action is a plain tick / detach. Clear the
+    /// deferred-seal flag so `spec_after_round` cannot leave a seal queued for a round that will never start,
+    /// but KEEP `sp.rewind` - a truncated round's ghost conv taps still have to be flushed by `spec_off`.
+    pub fn spec_handoff_stop(&mut self) {
         self.handoff_active = false;
     }
 
@@ -6190,9 +6211,17 @@ impl Engine {
         let hand = self.card.mb[0].hand.read::<u32>(0, 16);
         ensure!(hand[0] == r.seq, "handoff seq mismatch: {} != {} (stale hand block)", hand[0], r.seq);
         let w = r.w;
-        let drafts = hand[8..8 + w].to_vec();
+        // The device hand block is the authority for drafts / acc / final token; never slice or commit from
+        // an unchecked count. A corrupted or stale H2 word must fail the round instead of reading OOB or
+        // feeding a token outside the vocabulary into the sampler.
+        ensure!(w < crate::dspark::DBLOCK && 8 + w <= hand.len(), "handoff width {w} out of range");
         let n = self.card.mb[0].hand.read::<u32>(0, 6);
-        Ok(SpecHand { drafts, acc: n[1] as usize, final_tok: n[2], rows: n[3] as usize,
+        let (acc, rows, final_tok) = (n[1] as usize, n[3] as usize, n[2] as usize);
+        ensure!(rows == w + 1, "handoff row count {} != {}", rows, w + 1);
+        ensure!(acc <= w, "handoff accepted {acc} exceeds draft width {w}");
+        ensure!(final_tok < self.hp.vocab_used, "handoff final token {final_tok} outside vocab {}", self.hp.vocab_used);
+        let drafts = hand[8..8 + w].to_vec();
+        Ok(SpecHand { drafts, acc, final_tok: final_tok as u32, rows,
             rewind_next: n[4] != 0, dctx_bail: n[5] != 0 })
     }
 
@@ -7051,5 +7080,20 @@ mod seal_tests {
         assert_eq!(pending, Some(7));
         keep_pending(&mut pending, Some(9));
         assert_eq!(pending, Some(9));
+    }
+}
+
+#[cfg(test)]
+mod handoff_toggle_tests {
+    use super::spec_handoff_enabled;
+
+    #[test]
+    fn handoff_toggle_is_strict_and_case_insensitive() {
+        for on in ["1", "TRUE", " true ", "On"] {
+            assert!(spec_handoff_enabled(on), "{on:?} must enable");
+        }
+        for off in ["", "0", "false", "OFF", "yes please", "junk", "2"] {
+            assert!(!spec_handoff_enabled(off), "{off:?} must NOT enable");
+        }
     }
 }
