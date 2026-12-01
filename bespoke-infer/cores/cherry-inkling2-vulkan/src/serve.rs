@@ -262,7 +262,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
     for (i, &s) in seqs.iter().enumerate() {
         kv.attach(e, s, i)?;
         e.reset_res(i)?; // fresh slot: zero state (attach no longer resets)
-        kv.reserve(e, s, NMAX + 8)?;
+        kv.reserve(e, s, NMAX + 32)?;
     }
     let mk = |res: usize, p0: usize, n: usize, outs: usize| Batch {
         rows: (0..n).map(|i| (res, (p0 + i) as u32, 1000 + i as u32)).collect(),
@@ -274,30 +274,34 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
     // deep-QSA (pos=2048: shallow=false, qsa_chain=true) decode + verify + drafter + rewind_armed
     // CB/pipeline warmup directly onto the prefills we already run — zero extra prefill cost.
     let trace = std::env::var("AUX_TRACE").is_ok();
-    let warm_depth = |e: &mut Engine, res: usize, p0: usize, do_draft: bool| -> Result<()> {
+    let warm_depth = |e: &mut Engine, res: usize, mut cur_p: usize, do_draft: bool| -> Result<()> {
         if e.topk {
-            e.run_cands(&mk(res, p0, 1, 1))?;
+            e.run_cands(&mk(res, cur_p, 1, 1))?;
         } else {
-            e.run(&mk(res, p0, 1, 1))?;
+            e.run(&mk(res, cur_p, 1, 1))?;
         }
+        cur_p += 1;
         if e.has_draft() && spec_w > 0 && e.topk {
             let w = spec_w.min(7);
-            e.spec_attach(res, p0, w, 0, None)?;
-            e.run_cands_spec(&mk(res, p0, 1, 1), 1)?;
+            e.spec_attach(res, cur_p, w, 0, None)?;
+            e.run_cands_spec(&mk(res, cur_p, 1, 1), 1)?;
+            cur_p += 1;
             if do_draft {
-                let _ = e.spec_draft_round(1000, p0, w)?;
+                let _ = e.spec_draft_round(1000, cur_p, w)?;
             }
             for wi in 1..=w {
                 let drafts = vec![7u32; wi];
-                let mut rows = vec![(res, p0 as u32, 1000u32)];
-                rows.extend((0..wi).map(|j| (res, (p0 + 1 + j) as u32, drafts[j])));
+                let mut rows = vec![(res, cur_p as u32, 1000u32)];
+                rows.extend((0..wi).map(|j| (res, (cur_p + 1 + j) as u32, drafts[j])));
                 let outs: Vec<usize> = (0..wi + 1).collect();
                 e.run_cands_spec(&Batch { rows, outs, img_rows: vec![] }, 2)?;
+                // Accept 0 drafts -> QSA stream rewinds cleanly to cur_p + 1 and arms conv rewind.
+                e.spec_after_round(wi + 1, 0)?;
+                cur_p += 1;
             }
-            // Arm a dummy rejected-draft rewind so the ROI #10-C rewind_armed=true CB is cached at boot.
-            e.spec_after_round(2, 0)?;
+            // Flush the armed rewind into a plain tick so the ROI #10-C rewind_armed=true CB is cached at boot.
             e.spec_flush_rewind()?;
-            e.run_cands(&mk(res, p0, 1, 1))?;
+            e.run_cands(&mk(res, cur_p, 1, 1))?;
             e.spec_off()?;
         }
         Ok(())
@@ -352,9 +356,9 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
             rearm(e, res)?;
             e.run_cands_spec(&Batch { rows, outs, img_rows: vec![] }, 2)?;
         }
-        e.spec_after_round(2, 0)?;
+        e.spec_after_round(w + 1, 0)?;
         e.spec_flush_rewind()?;
-        e.run_cands(&mk(res, 0, 1, 1))?;
+        e.run_cands(&mk(res, 1, 1, 1))?;
         e.spec_off()?;
     }
     for s in seqs {
