@@ -176,8 +176,10 @@ pub enum AdaptiveMode {
     Util([f32; 8]),
 }
 
-/// Initial placeholder ms curve for W=0..7; to be replaced with on-GPU calibration.
-const UTIL_COST_DEFAULT: [f32; 8] = [16.0, 19.5, 22.5, 25.5, 28.5, 31.5, 34.5, 37.5];
+/// ROI #13: On-GPU calibrated per-round wall cost (ms/round) for W=0..7 on RX 6900 XT (gfx1030)
+/// at 32k depth with Inkling-2-Mini UD-IQ3_XXS + QSA K=1024 + 256 MiB cache + DFlash-2 IQ4_NL-dyn-lite
+/// + greedy GPU handoff (spec-check --prompt 32000 --widths 0..7 steady-state, 0/64 mismatches).
+const UTIL_COST_DEFAULT: [f32; 8] = [17.0, 30.8, 37.4, 42.7, 45.3, 51.2, 57.0, 62.4];
 
 fn parse_adaptive_mode(v: &str) -> AdaptiveMode {
     let v = v.trim();
