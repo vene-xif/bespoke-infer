@@ -48,8 +48,10 @@ const uint RM = 8u;
 const uint TY = 256u / TX;
 const uint TM = RM * TX;
 const uint TN = RN * TY;
-// formats with two scales per 32-value block (Q6_K sub-scales, NVFP4 ue4m3 sub-blocks): flush per 16 values
-const bool HALF_SCALE = (FMT == FMT_Q6_K) || (FMT == FMT_NVFP4);
+// Formats with two scales per 32-value block flush the integer dot per 16 values.
+// IQ2_S / IQ2_XS carry two 4-bit scales per 32 weights (16-value flush); IQ2_XXS has ONE scale per 32.
+const bool HALF_SCALE = (FMT == FMT_Q6_K) || (FMT == FMT_NVFP4)
+                     || (FMT == FMT_IQ2_S) || (FMT == FMT_IQ2_XS);
 // v4: RAW = 1 double-buffers for RN = 4 (the trimmed LDS layout below fits 28 KiB); RN = 8 (selftest) stays single
 const uint BUF = (RAW != 0u && RN > 4u) ? 1u : 2u;
 
@@ -61,21 +63,27 @@ shared float Xs[BUF][TN];           // activation block scale d_x = max(|x|)/127
 shared float Xsum[FMT == FMT_Q4_K ? BUF : 1u][FMT == FMT_Q4_K ? TN : 1u]; // sum(x[0..31]) for the Q4_K min term
 // IQ3_XXS codebooks in shared memory (0..255 = T_IQ3XXS, 256..383 = T_KSIGNS), as gemm2's dq16 tables
 shared uint  WT[FMT == FMT_IQ3_XXS ? 384u : 1u];
-shared uint  SM[FMT == FMT_IQ3_XXS ? 256u : 1u];   // two pre-expanded byte masks per 8-weight sign group
+shared uint SM[FMT == FMT_IQ3_XXS ? 256u :
+               (FMT >= FMT_IQ2_XXS && FMT <= FMT_IQ2_S) ? 16u : 1u];
 // v4: 2 * E2M1 nibble decode table (nib 0..15 -> { 0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12 }), zero branches
 shared int   FP4_LUT[FMT == FMT_NVFP4 ? 16u : 1u];
-// raw superblock staging (RAW = 1): bytes per superblock, words per staged row (odd: rows fall in different banks)
-const uint SBB = 98u;
+// 256-K superblock bytes; IQ2 shortens the record. RWW stays odd to keep row banks distinct.
+const uint SBB = FMT == FMT_IQ2_XXS ? 66u : FMT == FMT_IQ2_XS ? 74u :
+                 FMT == FMT_IQ2_S   ? 82u : 98u;
 const uint RWW = ((SBB + 2u + 3u) / 4u) | 1u;
-// SoA staging (SOA = 1): canonical field order with `d` dword-aligned in word 0 (every field +2 bytes); plane A is
-// 24 dwords (qs 64 B + aux 32 B) per superblock, B unused by fmt 9
-const uint APW = 24u;
-const uint BPW = 0u;
+// SoA staging (SOA = 1): canonical field order with `d` dword-aligned in word 0; plane A is qs + aux
+// (96 B for IQ3, 64 B for IQ2), plane B carries IQ2_XS scales or IQ2_S high bytes + scales.
+const uint APW = FMT == FMT_IQ3_XXS ? 24u : 16u;
+const uint BPW = FMT == FMT_IQ2_S ? 4u : FMT == FMT_IQ2_XS ? 2u : 0u;
 shared uint RW[RAW != 0u ? TM * RWW : 1u];
 shared uint RMIS[RAW != 0u ? TM : 1u];
 uint rb8(uint r, uint o) { return (RW[r * RWW + (o >> 2)] >> (8u * (o & 3u))) & 255u; }
 uint rb16(uint r, uint o) { return (RW[r * RWW + (o >> 2)] >> (8u * (o & 2u))) & 0xFFFFu; }   // o even
 uint rb32(uint r, uint o) { return rb16(r, o) | (rb16(r, o + 2u) << 16); }
+// IQ2 readers: LDS offsets under RAW=1, global byte offsets under RAW=0 (canonical bytes).
+uint iq2_rd8(uint64_t row, uint r, uint o)  { return RAW != 0u ? rb8(r, o) : b8(row + o); }
+uint iq2_rd16(uint64_t row, uint r, uint o) { return RAW != 0u ? rb16(r, o) : b16(row + o); }
+uint iq2_rd32(uint64_t row, uint r, uint o) { return RAW != 0u ? rb32(r, o) : b32h(row + o); }
 
 layout(push_constant, scalar) uniform P {
     uint64_t w, x, y, tick, list, items, scale, tabs;
@@ -108,6 +116,14 @@ uint sign_mask4(uint s4) {
 int apply_sign_mask4(uint w, uint m) {
     return int((w ^ m) + (m & 0x01010101u));
 }
+
+// IQ2 grid bytes are in [0, 127] and may be zero; a zero byte with a 0xFF sign byte would carry +1
+// into the next byte in apply_sign_mask4, so suppress the increment on zero bytes.
+int apply_sign_mask4_z(uint w, uint m) {
+    uint nz1 = ((w + 0x7F7F7F7Fu) & 0x80808080u) >> 7u;
+    uint m2 = m & (nz1 * 255u);
+    return int((w ^ m2) + (m & nz1));
+}
 // Pack the four nibbles of q at byte nibble-shift sh through the exact signed-i8 FP4 table.
 int fp4_pack4(uint q, uint sh) {
     return int(pack4(FP4_LUT[(q >> sh) & 15u], FP4_LUT[(q >> (8u + sh)) & 15u],
@@ -130,6 +146,8 @@ void raw_load(uint sb) {
                     v = b16(g_wbase + c * 2u);
                 } else if (j <= APW) {
                     v = U32(g_wbase + uint64_t(p.soa_a) + c * uint64_t(APW * 4u) + 4u * (j - 1u)).v[0];
+                } else if (j <= APW + BPW) {
+                    v = U32(g_wbase + uint64_t(p.soa_b) + c * uint64_t(BPW * 4u) + 4u * (j - 1u - APW)).v[0];
                 }
             } else {
                 uint64_t a = g_wbase + uint64_t(g_m0 + r) * p.row_bytes + uint64_t(sb) * SBB;
@@ -271,7 +289,53 @@ void stage(uint k0, uint b) {
             wp[1] = fp4_pack4(q1, 0u);
             wp[2] = fp4_pack4(q0, 4u);
             wp[3] = fp4_pack4(q1, 4u);
-        } else {                                                // FMT_IQ3_XXS (MoE): integer grid values
+        } else if (FMT == FMT_IQ2_S || FMT == FMT_IQ2_XS || FMT == FMT_IQ2_XXS) {
+            // IQ2: 4 grid groups of 8 values per 32-K block. IQ2_S keeps its sign byte inline and
+            // interleaves [qs4][sign4] in SoA plane A; IQ2_XS / IQ2_XXS take sign indices from KSIGNS.
+            uint ib = kb & 7u;
+            uint64_t blk = RAW != 0u ? 0ul : row + uint64_t(kb >> 3u) * SBB;
+            uint o = RAW != 0u ? RMIS[r] : 0u;
+            bool soa8 = RAW != 0u && SOA != 0u && FMT == FMT_IQ2_S;
+            uint base = RAW != 0u ? (SOA != 0u ? 4u : o + 2u) : 2u;
+            float d = RAW != 0u ? unpackHalf2x16(rb16(r, SOA != 0u ? 0u : o)).x : f16_at(blk);
+            [[unroll]] for (uint l2 = 0u; l2 < 2u; ++l2) {
+                uint l = 2u * h + l2;
+                uint g0, g1, sg;
+                if (FMT == FMT_IQ2_S) {
+                    uint qo = soa8 ? (4u + 8u * ib + l) : (base + 4u * ib + l);
+                    uint so = soa8 ? (4u + 8u * ib + 4u + l) : (base + 32u + 4u * ib + l);
+                    uint ho = soa8 ? (4u + 64u + 2u * ib) : (base + 64u + ib);
+                    uint gi = iq2_rd8(blk, r, qo) | ((iq2_rd8(blk, r, ho) << (8u - 2u * l)) & 0x300u);
+                    sg = iq2_rd8(blk, r, so);
+                    g0 = U32(p.tabs).v[T_IQ2S + 2u * gi];
+                    g1 = U32(p.tabs).v[T_IQ2S + 2u * gi + 1u];
+                } else if (FMT == FMT_IQ2_XS) {
+                    uint q = iq2_rd16(blk, r, base + 2u * (4u * ib + l));
+                    sg = U32(p.tabs).v[T_KSIGNS + (q >> 9u)];
+                    uint gi = q & 511u;
+                    g0 = U32(p.tabs).v[T_IQ2XS + 2u * gi];
+                    g1 = U32(p.tabs).v[T_IQ2XS + 2u * gi + 1u];
+                } else {
+                    uint aoff = base + 8u * ib;
+                    uint aux1 = iq2_rd32(blk, r, aoff + 4u);
+                    sg = U32(p.tabs).v[T_KSIGNS + ((aux1 >> (7u * l)) & 127u)];
+                    uint gi = iq2_rd8(blk, r, aoff + l);
+                    g0 = U32(p.tabs).v[T_IQ2XXS + 2u * gi];
+                    g1 = U32(p.tabs).v[T_IQ2XXS + 2u * gi + 1u];
+                }
+                wp[2u * l2]     = apply_sign_mask4_z(g0, SM[sg & 15u]);
+                wp[2u * l2 + 1u] = apply_sign_mask4_z(g1, SM[sg >> 4u]);
+            }
+            if (FMT == FMT_IQ2_XXS) {
+                uint aux1 = iq2_rd32(blk, r, base + 8u * ib + 4u);
+                wsc = d * (0.5 + float(aux1 >> 28u)) * 0.25;   // ONE scale per 32 weights
+            } else {
+                uint sc = FMT == FMT_IQ2_S
+                    ? iq2_rd8(blk, r, soa8 ? (4u + 64u + 2u * ib + 1u) : (base + 72u + ib))
+                    : iq2_rd8(blk, r, base + 64u + ib);
+                wsc = d * (0.5 + float((sc >> (4u * h)) & 15u)) * 0.25;
+            }
+        } else if (FMT == FMT_IQ3_XXS) {                         // IQ3 (MoE): integer grid values
             uint ib = kb & 7u;
             uint o = 0u;
             uint64_t blk = RAW != 0u ? 0ul : row + uint64_t(kb >> 3) * 98u;
@@ -439,6 +503,10 @@ void main() {
             SM[2u * t] = sign_mask4(signs & 15u);
             SM[2u * t + 1u] = sign_mask4((signs >> 4u) & 15u);
         }
+    }
+    if (FMT >= FMT_IQ2_XXS && FMT <= FMT_IQ2_S && t < 16u) {
+        // One u32 per 4-bit sign group: four 0xFF/0x00 byte masks; low nibble signs g0, high nibble g1.
+        SM[t] = sign_mask4(t);
     }
     if (FMT == FMT_NVFP4 && t < 16u) {
         uint mag = t & 7u;

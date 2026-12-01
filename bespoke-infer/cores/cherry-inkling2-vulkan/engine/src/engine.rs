@@ -363,6 +363,19 @@ fn gu_fuse_q8_on() -> bool {
     *ON
 }
 
+/// ROI #19 + Batch 3B: one layer's gate_up / down pair is eligible for the fused `gemm_mmq_gu_q8`
+/// epilogue. gate_up needs an IQ3_XXS (fmt 9) or enabled IQ2 (fmt 6/7/8) dot4 record (canonical row
+/// bytes for its format, or SoA planes); down needs an MMQ tile (NVFP4 fmt 11, or IQ4_NL fmt 10 when
+/// its arm is on). Shared by the replay-key arm and the per-layer dispatch gate so a CB can never be
+/// recorded under one predicate and replayed under the other.
+fn gu_fuse_q8_layer(gu: &Tensor, dn: &Tensor) -> bool {
+    let gu_ok = (gu.fmt == 9 || (mmq_iq2() && matches!(gu.fmt, 6 | 7 | 8)))
+        && (gu.soa.is_some() || crate::model::ggml_block_bytes(gu.fmt)
+            .is_some_and(|b| gu.row_bytes == b * (gu.k() / 256)));
+    let dn_ok = mmq_active() && (mmq_fmt(dn.fmt) || (mmq_iq4nl() && dn.fmt == 10));
+    gu_ok && dn_ok
+}
+
 /// Prefill wave 8: conv FFN pre-combine (`conv_precombine.comp`): the top-k routed down rows are
 /// summed into one scratch matrix ONCE, so the post-FFN conv runs flags = 1 instead of re-summing
 /// k rows per channel per mode (bit-identical: conv.comp xin()'s ascending-e accumulation, same
@@ -653,6 +666,18 @@ fn cfg01_default(name: &str, default: bool) -> bool {
 fn cfg01(name: &str) -> bool {
     cfg01_default(name, false)
 }
+/// Batch 3B: IQ2_XXS / IQ2_XS / IQ2_S (fmt 6/7/8) gate_up on gemm_mmq's v_dot4 tile. Default on;
+/// `CHERRY_MMQ_IQ2=0` opts out to the gemm2 contract path (boot-time replay bit 17).
+fn mmq_iq2() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_MMQ_IQ2", true));
+    *ON
+}
+/// Batch 3B: IQ4_NL (fmt 10) down on gemm_mmq_v5's v_dot4 tile. Default on;
+/// `CHERRY_MMQ_IQ4NL=0` opts out (boot-time replay bit 18).
+fn mmq_iq4nl() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_MMQ_IQ4NL", true));
+    *ON
+}
 /// Dense v5: force TK=32 where K and the split slice allow it, replay bit 12.
 fn dense_tk32() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01("CHERRY_DENSE_TK32"));
@@ -805,6 +830,10 @@ const ARM_MMQ_Q5K: u32 = 1 << 14;
 /// of gemm_down (`b.act` instead of `b.xq`). Bit 16 keeps a toggled binary from replaying the old CB.
 /// Bit 11 stays dead (reverted RAW128 attempt), bit 15 stays free for ROI #17.
 const ARM_GU_FUSE_Q8: u32 = 1 << 16;
+/// Batch 3B: IQ2 fmt 6/7/8 gate_up and IQ4_NL fmt 10 down change the prefill dispatch set; bits 17/18
+/// keep a toggled binary from replaying a CB recorded on the other arm.
+const ARM_MMQ_IQ2: u32 = 1 << 17;
+const ARM_MMQ_IQ4NL: u32 = 1 << 18;
 
 /// ROI #17b: emit `o`'s Q8_1 input in attn_merge's epilogue (H[128] 16-lane / 4-XOR-shuffle).
 /// Verified on RX 6900 XT: 32/32 Q8_1 byte-compare ok, 32k spec-check 0/64 mismatches, paired
@@ -916,9 +945,10 @@ fn moe_gu() -> (u32, u32, u32) {
 /// else rm x tx (the v4+LUT / v5 RM = 8 tile or gemm2: 128 rows at tx = 16). The predicate mirrors
 /// gemm_moe's own tile gate; moe_route's gate_up row_tiles MUST divide 2 x ff by this height
 /// (gemm_moe reads its rows as `m0 = gx * TM`).
-fn moe_gu_rows(t: &crate::model::Tensor) -> usize {
+fn moe_gu_rows(t: &crate::model::Tensor, arms: u32) -> usize {
     let (tn, tx, _tk) = moe_gu();
-    let mmq = mmq_on(t.fmt) && (tn == 64 || tn == 128) && tx == 16;
+    let mmq = (mmq_on(t.fmt) || (matches!(t.fmt, 6 | 7 | 8) && arms & ARM_MMQ_IQ2 != 0))
+        && (tn == 64 || tn == 128) && tx == 16;
     if moe_gu_a256(t) || (mmq && mmq_v5() && tn == 128) {
         64
     } else {
@@ -928,9 +958,10 @@ fn moe_gu_rows(t: &crate::model::Tensor) -> usize {
 /// rows per item tile of the prefill down GEMM: 64 on the v5 TN128 tile (RM = 4), else 8 x tx
 /// (128 rows on the mmq tile tx = 16, 256 on the gemm2 fallback tx = 32). Same contract as
 /// `moe_gu_rows`: moe_route's down row_tiles divide D by this height.
-fn moe_dn_rows(t: &crate::model::Tensor) -> usize {
+fn moe_dn_rows(t: &crate::model::Tensor, arms: u32) -> usize {
     let (tn, tx, _tk) = moe_dn();
-    let mmq = mmq_on(t.fmt) && (tn == 64 || tn == 128) && tx == 16;
+    let mmq = (mmq_on(t.fmt) || (t.fmt == 10 && arms & ARM_MMQ_IQ4NL != 0))
+        && (tn == 64 || tn == 128) && tx == 16;
     if mmq && mmq_v5() && tn == 128 {
         64
     } else {
@@ -2267,7 +2298,8 @@ pub struct K<'a> {
     /// L-027 Card B arm bits, computed once per recording from the effective tune choices: bit0 fused
     /// router (VR=0), bit1 packed ctrl_down, bit2 packed ctrl_post, bit3 conv mode-2 reduced grid,
     /// bit4 ROI #16 n=1 fused router GEMV (wins over bit 0 when both toggles are set), bits 5..10 the
-    /// conv/attn fusion and prefill ROI #4-#8 arms, bits 12..14 Batch 3A, bit 16 ROI #19 Q8_1 fusion.
+    /// conv/attn fusion and prefill ROI #4-#8 arms, bits 12..14 Batch 3A, bit 16 ROI #19 Q8_1 fusion,
+    /// bits 17/18 Batch 3B IQ2 gate_up / IQ4_NL down.
     pub arms: u32,
     /// L-027 Card B: every verify row belongs to one sequence run (conv mode 2's `i == 0` rule).
     pub runs1: bool,
@@ -2859,7 +2891,8 @@ impl K<'_> {
     /// `xq_pre` = 1 means the XQ = 1 blocks of `x` were already produced byte-identically this visit by
     /// `situ_q8.comp` (prefill MoE down) or by the ROI #19 fused GEMM: skip the internal `x_quant` dispatch.
     /// `xq_src` is the XQ tile address: `b.xq` for gate_up / plain down, `b.act` for the fused down.
-    pub fn gemm_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, xq_pre: bool, xq_src: u64) -> Result<()> {
+    /// `arms` is the recorded replay key: the Batch 3B tile predicates need the SAME bits moe_route used.
+    pub fn gemm_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, xq_pre: bool, xq_src: u64, arms: u32) -> Result<()> {
         let b = &self.c.bufs;
         // item tiles of 8 tx weight rows x tn tokens (moe_route's row tiles must match)
         let (tn, items, (tx, mut tk)) = if xdiv == 1 { (moe_dn().0, &b.pitems2, (moe_dn().1, moe_dn().2)) } else { (moe_gu().0, &b.pitems, (moe_gu().1, moe_gu().2)) };
@@ -2868,7 +2901,8 @@ impl K<'_> {
         // AUX_NO_RAW / AUX_GU_RM debug knobs (they would select canonical decoders that misread the planes).
         let soa = t.soa;
         let raw = soa.is_some() || ((6..=9).contains(&t.fmt) && std::env::var("AUX_NO_RAW").is_err());
-        if raw {
+        // IQ2 uses the shipped 256-K record with TK = 32; AUX_GU_TK is not a legal knob for it.
+        if raw && !matches!(t.fmt, 6 | 7 | 8) {
             tk = std::env::var("AUX_GU_TK").ok().and_then(|v| v.parse().ok()).unwrap_or(tk);
         }
         let ko: u32 = if raw { std::env::var("AUX_GEMM_KO").ok().and_then(|v| v.parse().ok()).unwrap_or(0) } else { 0 };
@@ -2879,7 +2913,11 @@ impl K<'_> {
             8
         };
         let raw = raw && rm == 8;
-        let mmq = mmq_on(t.fmt) && (tn == 64 || tn == 128) && tx == 16;   // i8 tiles: TM=128 x TN=64 (RN=4) / TN=128 (RN=8)
+        // Batch 3B: fmt 6/7/8 gate_up and fmt 10 down ride the dot4 tile only when their strict arm
+        // is recorded; `mmq_fmt()` deliberately stays unchanged (no ROI #19 / situ_q8 interaction).
+        let iq2_mmq = xdiv != 1 && matches!(t.fmt, 6 | 7 | 8) && arms & ARM_MMQ_IQ2 != 0;
+        let iq4_mmq = xdiv == 1 && t.fmt == 10 && arms & ARM_MMQ_IQ4NL != 0;
+        let mmq = (mmq_on(t.fmt) || iq2_mmq || iq4_mmq) && (tn == 64 || tn == 128) && tx == 16;
         let xq = mmq && mmq_xq();
         assert!(!xq_pre || xq, "gemm_moe: xq_pre requires the mmq XQ = 1 tile (fmt {} xdiv {xdiv})", t.fmt);
         // v6: IQ3_XXS (fmt 9) stays on gemm_mmq v4+LUT - the 256-entry sign-mask LUT tile runs 128 VGPRs
@@ -2889,8 +2927,10 @@ impl K<'_> {
         let a256 = xdiv != 1 && mmq && moe_gu_a256(t);
         // TN128 revisits v5 on IQ3 gate_up too: the v5-only tile is RM = 8 (160 VGPRs), and the
         // TN128 tile halves RM to 4 -> 64 x 128, 128 VGPRs / 8 subgroups per SIMD (wave 7 reasoning)
-        let v5 = mmq && mmq_v5() && (t.fmt != 9 || a256 || tn == 128);
-        let mmq_raw = (t.fmt == 9 && (soa.is_some() || std::env::var("AUX_NO_RAW").is_err())) as u32;
+        // IQ2 has no v5 plane-aware reader: the v4+LUT RAW=1 tile is the only Batch 3B gate_up path.
+        let v5 = mmq && mmq_v5() && !matches!(t.fmt, 6 | 7 | 8) && (t.fmt != 9 || a256 || tn == 128);
+        let mmq_raw = ((t.fmt == 9 || matches!(t.fmt, 6 | 7 | 8))
+            && (soa.is_some() || std::env::var("AUX_NO_RAW").is_err())) as u32;
         // a SoA tensor is either decoded from the plane-aware LDS staging (RAW = 1) or, on the A256 tile, from the
         // plane-aware global reads; every other combination would read canonical offsets into plane bytes
         ensure!(soa.is_none() || raw || a256, "gemm_moe: SoA fmt {} has no plane-aware tile (raw {raw}, a256 {a256})", t.fmt);
@@ -4709,9 +4749,7 @@ impl Engine {
         // !situ_fused keeps the two other act-writing epilogues (dedup / mmv6_situ) untouched.
         let gu_w = lw.get("ffn_gate_up_exps.weight");
         let dn_w = lw.get("ffn_down_exps.weight");
-        let fuse_q8 = !situ_fused && Self::gu_fuse_q8_arm(&k)?
-            && gu_w.fmt == 9 && (gu_w.row_bytes == 98 * (gu_w.k() / 256) || gu_w.soa.is_some())
-            && mmq_on(dn_w.fmt);
+        let fuse_q8 = !situ_fused && Self::gu_fuse_q8_arm(&k)? && gu_fuse_q8_layer(gu_w, dn_w);
         if !situ_fused {
         if prefill {
             let gu = lw.get("ffn_gate_up_exps.weight");
@@ -4719,9 +4757,9 @@ impl Engine {
             // row tiles = M / the item-tile height gemm_moe dispatches with: 64 rows on the v5
             // RM = 4 tiles (wave 7 A256, TN128), 128 / 256 elsewhere (moe_gu_rows / moe_dn_rows).
             // The fused tile pairs 64 gate + 64 up rows per workgroup: ff / 64 tiles (18 at ff = 1152).
-            let gu_tiles = if fuse_q8 { hp.ff.div_ceil(64) } else { (2 * hp.ff).div_ceil(moe_gu_rows(gu)) };
+            let gu_tiles = if fuse_q8 { hp.ff.div_ceil(64) } else { (2 * hp.ff).div_ceil(moe_gu_rows(gu, k.arms)) };
             assert!(!fuse_q8 || gu_tiles == 18, "gu_fuse_q8: expected 18 row tiles");
-            let dn_tiles = D.div_ceil(moe_dn_rows(dn));
+            let dn_tiles = D.div_ceil(moe_dn_rows(dn, k.arms));
             k.moe_route(rec, gu_tiles as u32, dn_tiles as u32)?;
             if fuse_q8 {
                 ensure!(hp.ff % 32 == 0 && hp.ff <= 2048, "gu_fuse_q8: ff geometry");
@@ -4729,7 +4767,9 @@ impl Engine {
                 ensure!(k.n * (gu.k() / 32) * 40 <= b.xq.bytes, "gu_fuse_q8: XQ input exceeds b.xq");
                 // gate_up's XQ input: gemm_moe's own x_quant is bypassed by this dispatch.
                 k.x_quant(rec, b.xn.addr, b.xq.addr, gu.k(), gu.k(), k.n as u32, 1, "x_quant")?;
-                let spec = [9, 1, 16, 4, 32, 1, wskip(), 1, 0, 1, gu.soa_flag()];
+                // FMT is the specialization key: the shader derives HALF_SCALE / SBB / RWW / APW / BPW
+                // from it, so IQ2 (6/7/8) gets its own shorter superblock record and sign-grid staging.
+                let spec = [gu.fmt, 1, 16, 4, 32, 1, wskip(), 1, 0, 1, gu.soa_flag()];
                 let p = k.mmq_pipe("gemm_mmq_gu_q8", &spec)?;
                 let push = Push::new()
                     .p(gu.addr).p(b.xq.addr).p(b.act.addr).p(k.tick).p(b.plist.addr).p(b.pitems.addr)
@@ -4743,7 +4783,7 @@ impl Engine {
                 rec.tag = None;
                 dn_xq = true;   // the fused epilogue already wrote the down GEMM's Q8_1 blocks to b.act
             } else {
-                k.gemm_moe(rec, gu, lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr, false, b.xq.addr)?;
+                k.gemm_moe(rec, gu, lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr, false, b.xq.addr, k.arms)?;
             }
         } else if g_gu || g_dn {
             k.moe_route_dec(rec, (2 * hp.ff).div_ceil(32) as u32, MOE7_ROWS)?;
@@ -4790,7 +4830,7 @@ impl Engine {
         }
         if prefill {
             // dn_xq: the XQ = 1 blocks already carry SiTU(act) - skip gemm_moe's internal x_quant
-            k.gemm_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr, dn_xq, if fuse_q8 { b.act.addr } else { b.xq.addr })?;
+            k.gemm_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr, dn_xq, if fuse_q8 { b.act.addr } else { b.xq.addr }, k.arms)?;
         } else if g_dn {
             k.mmv7_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr, true)?;
         } else if dedup && {
@@ -5230,8 +5270,7 @@ impl Engine {
         let (dtn, dtx, _) = moe_dn();
         let has_eligible = k.c.w.layers.values().any(|l| {
             let (Some(gu), Some(dn)) = (l.opt("ffn_gate_up_exps.weight"), l.opt("ffn_down_exps.weight")) else { return false; };
-            gu.fmt == 9 && (gu.row_bytes == 98 * (gu.k() / 256) || gu.soa.is_some())
-                && mmq_on(gu.fmt) && mmq_on(dn.fmt)
+            gu_fuse_q8_layer(gu, dn)
         });
         Ok(gu_fuse_q8_on()
             && (k.pf() || (k.n >= 2 && pf_fam("moe"))) && !k.emu && k.spec != 2
@@ -5306,6 +5345,8 @@ impl Engine {
         if pf_arm && dense_tk32() { a |= ARM_DENSE_TK32; }
         if pf_arm && dense_rn4() { a |= ARM_DENSE_RN4; }
         if pf_arm && mmq_q5k() && mmq_active() && mmq_v5() && mmq_xq() { a |= ARM_MMQ_Q5K; }
+        if pf_arm && mmq_iq2() && mmq_active() && mmq_xq() { a |= ARM_MMQ_IQ2; }
+        if pf_arm && mmq_iq4nl() && mmq_active() && mmq_v5() && mmq_xq() { a |= ARM_MMQ_IQ4NL; }
         if Self::gu_fuse_q8_arm(k)? { a |= ARM_GU_FUSE_Q8; }
         Ok(a)
     }

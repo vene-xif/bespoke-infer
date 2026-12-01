@@ -43,6 +43,8 @@ shared uint  SM[FMT == FMT_IQ3_XXS ? 256u : 1u];
 // LO indexes the first byte of a pair; HI indexes the second.
 shared int   FP4_LO[FMT == FMT_NVFP4 ? 256u : 1u];
 shared int   FP4_HI[FMT == FMT_NVFP4 ? 256u : 1u];
+// IQ4_NL: exact signed-i8 codebook from p.tabs (T_IQ4NL, 16 f32 words), never a GLSL const array.
+shared int   IQ4NL[FMT == FMT_IQ4_NL ? 16u : 1u];
 
 const uint SBB = 98u;
 const uint RWW = ((SBB + 2u + 3u) / 4u) | 1u;
@@ -289,7 +291,22 @@ void stage32(uint k0, uint b, uint blk32) {
             float wsc = 0.0, wmn = 0.0;
             if (g_m0 + r < p.M) {
                 uint64_t row = g_wbase + uint64_t(g_m0 + r) * p.row_bytes;
-                if (FMT == FMT_Q4_K) {
+                if (FMT == FMT_IQ4_NL) {
+                    uint64_t blk = row + uint64_t(kb) * 18u;   // 18 B / 32 weights; q starts at +2 (2-byte aligned)
+                    wsc = f16_at(blk);
+                    uint64_t q = blk + 2u;
+                    [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) {
+                        uint v = b32h(q + 4u * k4);             // four bytes = four low/high nibble pairs
+                        // Mask each signed i8 to a byte BEFORE packing: sign-extended ints would OR
+                        // their 0xFF high bytes into their neighbours (e.g. -127 | (-104 << 8)).
+                        uint sh = hh == 0u ? 0u : 4u;
+                        uint b0 = uint(IQ4NL[(v >> sh) & 15u]) & 255u;
+                        uint b1 = uint(IQ4NL[(v >> (8u + sh)) & 15u]) & 255u;
+                        uint b2 = uint(IQ4NL[(v >> (16u + sh)) & 15u]) & 255u;
+                        uint b3 = uint(IQ4NL[(v >> (24u + sh)) & 15u]) & 255u;
+                        wp[k4] = int(b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+                    }
+                } else if (FMT == FMT_Q4_K) {
                     uint g4 = (kb >> 1u) & 3u, hi = kb & 1u;
                     uint64_t blk = row + uint64_t(kb >> 3u) * 144u;
                     float d = f16_at(blk), dmin = f16_at(blk + 2u);
@@ -555,6 +572,8 @@ void main() {
         FP4_LO[t] = int((uint(lo) & 255u) | ((uint(hi) & 255u) << 8u));
         FP4_HI[t] = FP4_LO[t];
     }
+    if (FMT == FMT_IQ4_NL && t < 16u)
+        IQ4NL[t] = int(uintBitsToFloat(U32(p.tabs).v[T_IQ4NL + t]));
     if (RAW != 0u) raw_load(kb >> 8u);
     for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < RN; ++j) g_acc[i][j] = 0.0;
     uint end = kb + kspan;
