@@ -2722,7 +2722,7 @@ fn mk_fix_at(kf: u32, vf: u32, kbf: u32, vbf: u32, slot: usize, seed: u64, nk: u
 /// Upload the fixture and run one decode-attention kernel (attn2 / attn3) over the single row; `tcap_push` is the
 /// pushed tail_cap (0 selects the attn3 fast paths, > 0 the per-key loader path). Compare m / l / acc with the
 /// reference. Returns the mismatch count.
-fn attn_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, kern: &'static str, tcap_push: u32) -> Result<usize> {
+fn attn_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, kern: &'static str, tcap_push: u32, ck: u32) -> Result<usize> {
     use crate::engine::NMAX;
     let kvarn = f.kf >= 12;
     let slot = f.slot;
@@ -2737,7 +2737,7 @@ fn attn_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice
     tickw[0] = 1;
     tickw[1] = 1;
     tickw[2] = 1;
-    tickw[4] = 1024;
+    tickw[4] = ck;
     tickw[5] = 1;
     let pt = arena.alloc(g, 8)?;
     pt.write(0, &[0u32, 1]);
@@ -2786,8 +2786,9 @@ fn attn_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice
     }
     let mut rec = Rec::new(g, false)?;
     rec.begin(g, false)?;
-    let spec = [f.kf, f.vf, f.kbf, f.vbf, 1024];
-    let p = g.pipe(kern, &spec)?;
+    let spec = [f.kf, f.vf, f.kbf, f.vbf, 1024];  // attn2: ids 0..4 only (no QGRAN / MLP)
+    let spec3 = [f.kf, f.vf, f.kbf, f.vbf, 1024, 4, 3, crate::engine::attn3_mlp()]; // id 6 QGRAN, id 7 MLP
+    let p = if kern == "attn3" { g.pipe(kern, &spec3)? } else { g.pipe(kern, &spec)? };
     let mut push = Push::new()
         .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(tail_s.addr)
         .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr)
@@ -2864,6 +2865,7 @@ fn attn_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice
 fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice) -> Result<usize> {
     use crate::engine::NMAX;
     const QW: u32 = 1024; // the attn_qsa QW spec constant this fixture pins (engine default)
+    let kmax = crate::engine::qsa_kmax() as usize; // ROI #9: every split count / spec word uses this
     let kvarn = f.kf >= 12;
     let slot = f.slot;
     let pos = f.nk - 1;
@@ -2941,7 +2943,9 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
     let mut skipped: Vec<i32> = vec![-1; 64];
     skipped.extend((kme / 4) as i32..(kme / 4) as i32 + 56);
     skipped.extend(nblk_g as i32..nblk_g as i32 + 8);
-    assert_eq!(skipped.len(), 128, "the skipped split must fill exactly one 512-key chunk");
+    skipped.truncate(kmax / 4); // one split's worth of slots at either KMAX (all-skipped first split)
+    assert_eq!(skipped.len(), kmax / 4, "the skipped split must fill exactly one KMAX-key chunk");
+    assert!(skipped.iter().all(|&b| b < 0 || b as usize >= kme / 4), "first split must read no sel key");
     for (ntag, sel, all_skipped) in [
         ("full", full.as_slice(), false),
         ("sparse", sparse.as_slice(), false),
@@ -2949,12 +2953,13 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
     ] {
         let nsel = sel.len();
         let total = 4 * nsel + (pos + 1 - kme);
-        let nch = total.div_ceil(512);
-        assert!(total.div_ceil(nch) <= 512, "the engine's split rule must keep chunks <= KMAX");
+        let nch = total.div_ceil(kmax);
+        assert!(nch * kmax >= total && (nch - 1) * kmax < total, "nch must bound this uneven total exactly");
+        assert!(total.div_ceil(nch) <= kmax, "the engine's split rule must keep chunks <= KMAX");
         let sel_s = arena.alloc(g, 8 * nsel * 4)?; // engine layout: sel[(row*8+slot)*kstride + i] - row 0, this slot
         sel_s.write(slot * nsel, sel);
         let part = arena.alloc(g, 8 * nch * 392 * 4)?;
-        let spec = [f.kf, f.vf, f.kbf, f.vbf, 512, 4, QW];
+        let spec = [f.kf, f.vf, f.kbf, f.vbf, kmax as u32, 4, QW];
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
         let p = g.pipe("attn_qsa", &spec)?;
@@ -3093,6 +3098,7 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
 fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, collide: bool) -> Result<usize> {
     use crate::engine::NMAX;
     const QW: u32 = 1024; // the QW spec constant this fixture pins (engine default)
+    let kmax = crate::engine::qsa_kmax() as usize; // ROI #9: every split count / spec word follows the toggle
     const SETS: u32 = 8;  // fixture cache: 8 sets x 8 ways (spec constant QC_SETS)
     let slot = f.slot;
     let pos = f.nk - 1;
@@ -3233,15 +3239,17 @@ fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::
     sel_y.write(slot * sely.len(), sely);
     sel_x2.write(slot * selx.len(), selx);
 
-    let part_a = arena.alloc(g, 8 * 3 * 392 * 4)?;
-    let nch_of = |nsel: usize| (4 * nsel + (pos + 1 - kme)).div_ceil(512);
-    let part_bytes = 8 * nch_of(selx.len()) * 392 * 4;
+    let nch_of = |nsel: usize| (4 * nsel + (pos + 1 - kme)).div_ceil(kmax);
+    // Size EVERY partial buffer for the largest sel list this fixture can use (the full candidate
+    // list). At KMAX=256 nch grows (e.g. 5 instead of 3); a hardcoded 8*3*392*4 would OOB-write.
+    let part_bytes = 8 * nch_of(ncand) * 392 * 4;
     let cached_words = 8 * nch_of(cached_list.len()) * 392; // only the words attn writes for the bounded sel list
+    let part_a = arena.alloc(g, part_bytes)?;
     let part_b = arena.alloc(g, part_bytes)?;
+    let part_c = arena.alloc(g, part_bytes)?;
     let part_d = arena.alloc(g, part_bytes)?;
     let part_f = arena.alloc(g, part_bytes)?;
     let part_r = arena.alloc(g, part_bytes)?;
-    let part_c = arena.alloc(g, 8 * 3 * 392 * 4)?;
     // one cache pass: enq turns these sel entries into per-set chains, fill consumes the compact
     // dirty-set worklist through dispatch_indirect (ZERO WGs when every request was a tag hit).
     // `nrow` mirrors Engine::write_tick's row count; multi-row fixtures use two distinct res slots.
@@ -3263,7 +3271,7 @@ fn qsa_cache_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::
     };
     let attn_run = |rec: &mut Rec, part: &crate::gpu::Slice, sel_s: &crate::gpu::Slice, nsel: usize, tk: &crate::gpu::Slice, qc: u32| -> Result<()> {
         let nch = nch_of(nsel);
-        let pq = g.pipe("attn_qsa", &[f.kf, f.vf, f.kbf, f.vbf, 512, 4, QW, qc, SETS, stats.addr as u32, (stats.addr >> 32) as u32])?;
+        let pq = g.pipe("attn_qsa", &[f.kf, f.vf, f.kbf, f.vbf, kmax as u32, 4, QW, qc, SETS, stats.addr as u32, (stats.addr >> 32) as u32])?;
         let push = Push::new()
             .p(qs.addr).p(tab.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tk.addr).p(tail_s.addr)
             .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr).p(sel_s.addr)
@@ -4251,7 +4259,8 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
     use crate::engine::NMAX;
     use std::collections::{BTreeMap, BTreeSet};
     const QW: u32 = 1024; // the QW spec constant this fixture pins (engine default)
-    const WCH: usize = ((QW as usize + 31) + 511) / 512; // window chunks: qsa_union_cap / merge fold / window grid
+    let kmax = crate::engine::qsa_kmax() as usize; // ROI #9: baseline and union arms use the SAME kmax
+    let wch = (QW as usize + 31).div_ceil(kmax); // window chunks: qsa_union_cap / merge fold / window grid
     let n = 4usize;
     let k = 128u32;
     let slot = f.slot;
@@ -4259,8 +4268,9 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
     let kme = |pos: usize| if pos + 1 > QW as usize { (pos + 1 - QW as usize) & !31 } else { 0 };
     let nblk = f.nk.div_ceil(4) as u32;
     let max_entries = 4 * k as usize + 64;
-    let nch_cap = max_entries.div_ceil(32) + WCH;
-    let nch_base = (4 * k as usize + QW as usize + 31 + 511) / 512;
+    let nch_cap = max_entries.div_ceil(32) + wch;
+    let nch_base = (4 * k as usize + QW as usize + 31 + kmax - 1) / kmax;
+    assert!(nch_cap <= 1024, "attn_qsa_merge cm/ce[1024] cannot fold {nch_cap} chunks");
     let mut seed = 9000 + f.kf as u64 * 31 + f.slot as u64;
     let q: Vec<f32> = (0..n * 3072).map(|_| lcg(&mut seed) * 3.0).collect();
     let qs = arena.alloc(g, q.len() * 4)?;
@@ -4309,7 +4319,7 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
     part_u.write(0, &vec![0f32; n * 8 * nch_cap * 392]);
     let att_b = arena.alloc(g, n * 3072 * 4)?;
     let att_u = arena.alloc(g, n * 3072 * 4)?;
-    let spec = [f.kf, f.vf, f.kbf, f.vbf, 512, 4, QW];
+    let spec = [f.kf, f.vf, f.kbf, f.vbf, kmax as u32, 4, QW];
     let scale = 0.1f32;
     let qsa_push = |kstride: u32, nsel: u32, nch: u32, uhead: u64| {
         let push = Push::new()
@@ -4337,7 +4347,7 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
         rec.dispatch(g, &p, &push, (nch_base as u32, 8, n as u32));
         let pm = g.pipe("attn_qsa_merge", &[])?;
         push = Push::new().p(part_b.addr).p(att_b.addr).p(tick.addr).p(gate.addr)
-            .p(0u64).u(nch_base as u32).u(0).u(0).u(WCH as u32);
+            .p(0u64).u(nch_base as u32).u(0).u(0).u(wch as u32);
         assert_eq!(push.0.len(), 56, "attn_qsa_merge baseline push layout");
         rec.dispatch(g, &pm, &push, (n as u32, 24, 1));
         qsa_submit(g, &mut rec)?;
@@ -4363,10 +4373,10 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
         assert_eq!(push.0.len(), 164, "attn_qsa_u push layout");
         rec.dispatch_indirect(g, &pua, &push, &qargs);
         let pw = g.pipe("attn_qsa", &spec)?;
-        rec.dispatch(g, &pw, &qsa_push(0, 0, nch_cap as u32, uhead.addr), (WCH as u32, 8, n as u32));
+        rec.dispatch(g, &pw, &qsa_push(0, 0, nch_cap as u32, uhead.addr), (wch as u32, 8, n as u32));
         let pm = g.pipe("attn_qsa_merge", &[])?;
         let push = Push::new().p(part_u.addr).p(att_u.addr).p(tick.addr).p(gate.addr)
-            .p(uhead.addr).u(nch_cap as u32).u(0).u(0).u(WCH as u32);
+            .p(uhead.addr).u(nch_cap as u32).u(0).u(0).u(wch as u32);
         assert_eq!(push.0.len(), 56, "attn_qsa_merge union push layout");
         rec.dispatch(g, &pm, &push, (n as u32, 24, 1));
         qsa_submit(g, &mut rec)
@@ -4378,7 +4388,7 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
     let att1 = att_u.read::<f32>(0, n * 3072);
     let base = part_b.read::<f32>(0, n * 8 * nch_base * 392);
     let att_base = att_b.read::<f32>(0, n * 3072);
-    let nc = uh[1] as usize + WCH;
+    let nc = uh[1] as usize + wch;
     let mut bad = 0usize;
     if uh[0] as usize > max_entries || uh[1] as usize > max_entries.div_ceil(32)
         || nc > nch_cap || qa != [uh[1], 8, 1] {
@@ -5319,7 +5329,7 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     }
 
     // 2) attention read path + commit, per (pool K, pool V) format (batch = pool formats)
-    for (kf, vf) in [(1u32, 1u32), (0, 0), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (1, 4), (2, 6)] {
+    for (kf, vf) in [(1u32, 1u32), (0, 0), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (1, 4), (2, 6)] {
         let mut f = mk_fix(kf, vf, kf, vf, 2, seed);
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let pool_s = arena.alloc(g, f.pool.len())?;
@@ -5329,7 +5339,7 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         let bkv_s = arena.alloc(g, f.bkv.len())?;
         bkv_s.write(0, &f.bkv);
         for (kern, tcap) in [("attn2", 512u32), ("attn3", 0u32), ("attn3", 512u32)] {
-            let bad = attn_case(g, arena, &mut f, &pool_s, &tail_s, &bkv_s, kern, tcap)?;
+            let bad = attn_case(g, arena, &mut f, &pool_s, &tail_s, &bkv_s, kern, tcap, 1024)?;
             fails += (bad > 0) as usize;
             eprintln!("{:5} fmt {kf}/{vf} tcap {tcap:4} mismatches {} {}", kern, bad, if bad == 0 { "ok" } else { "FAIL" });
         }
@@ -5339,6 +5349,25 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         let bad = commit_check(g, arena, &f, &pool_s, &bkv_s, (kf, vf))?;
         fails += (bad > 0) as usize;
         eprintln!("{:11} fmt {kf}/{vf} mismatches {} {}", "kv_commit", bad, if bad == 0 { "ok" } else { "FAIL" });
+    }
+
+    // ROI #6: short chunks (nk <= 64: one dim per thread, two parity halves - L-007 forbids
+    // prefetch there) and uneven long chunks (partial final 16-key group / tail keys jq >= nk).
+    // f16 SWA (7,7) is the production recipe; ck <= 64 drives the short branch explicitly.
+    for (nk, base, ck) in [(64usize, 32usize, 64u32), (65, 33, 256), (80, 48, 256), (255, 200, 256)] {
+        let mut f = mk_fix_at(7, 7, 7, 7, 1, seed, nk, base, 512);
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let pool_s = arena.alloc(g, f.pool.len())?;
+        pool_s.write(0, &f.pool);
+        let tail_s = arena.alloc(g, f.tail.len() * 2)?;
+        tail_s.write(0, &f.tail);
+        let bkv_s = arena.alloc(g, f.bkv.len())?;
+        bkv_s.write(0, &f.bkv);
+        for (kern, tcap) in [("attn2", 512u32), ("attn3", 0u32), ("attn3", 512u32)] {
+            let bad = attn_case(g, arena, &mut f, &pool_s, &tail_s, &bkv_s, kern, tcap, ck)?;
+            fails += (bad > 0) as usize;
+            eprintln!("{:5} fmt 7/7 nk {nk:3} ck {ck:3} tcap {tcap:4} mismatches {} {}", kern, bad, if bad == 0 { "ok" } else { "FAIL" });
+        }
     }
 
     // 3a3) L-024c: union metadata / fail-closed guards before the full parity matrix.
@@ -5418,7 +5447,7 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         let bkv_s = arena.alloc(g, f.bkv.len())?;
         bkv_s.write(0, &f.bkv);
         for (kern, tcap) in [("attn2", 512u32), ("attn3", 512u32)] {
-            let bad = attn_case(g, arena, &mut f, &pool_s, &tail_s, &bkv_s, kern, tcap)?;
+            let bad = attn_case(g, arena, &mut f, &pool_s, &tail_s, &bkv_s, kern, tcap, 1024)?;
             fails += (bad > 0) as usize;
             eprintln!("{:5} kvarn fmt {nf} mismatches {} {}", kern, bad, if bad == 0 { "ok" } else { "FAIL" });
         }
@@ -5452,7 +5481,7 @@ fn attn_verify_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Sl
     sealw[f.slot] = f.sealed as u32;
     let seal_s = arena.alloc(g, 32)?;
     seal_s.write(0, &sealw);
-    let p3 = g.pipe("attn3", &[f.kf, f.vf, f.kbf, f.vbf, 1024])?;
+    let p3 = g.pipe("attn3", &[f.kf, f.vf, f.kbf, f.vbf, 1024, 4, 3, crate::engine::attn3_mlp()])?;
 
     // tick: `rows` rows of the single sequence run at positions pos0..pos0+rows-1 (verify shape: one
     // shared base and r0; the solo runs use rows = 1 at the same base, so identical bkv indexing).

@@ -63,7 +63,8 @@ pub struct QsaCfg {
     pub sink: u32,
     /// exact recent attention window in tokens (CHERRY_QSA_QW, default 1024 = SP_WRECENT): the
     /// QW spec constant of qsa_score / qsa_sel / attn_qsa / attn_qsa_u and the WCH chunk math
-    /// (WCH = ceil((QW + 31) / 512), engine qsa_union_cap + attn_qsa_merge fold).
+    /// (WCH = ceil((QW + 31) / KMAX), KMAX = engine::qsa_kmax(), 256 or 512; the same term drives
+    /// engine qsa_union_cap, the window grid and the attn_qsa_merge fold).
     pub qw: u32,
     /// L-041: CHERRY_QSA_CACHE_MIB (default 256) - the VRAM size of the GPU-resident unpacked-f16
     /// QSA block cache in MiB, active only with `--qsa` AND `--ram-kv` (0 = off, and off is

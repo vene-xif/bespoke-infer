@@ -31,6 +31,9 @@ layout(constant_id = 5) const uint NSUB = 4u;     // subgroups per workgroup (th
 // 2 is the QSA indexer's 4-token blocks. A mask word always covers 32 sub-blocks, so the slice stride is
 // 262144 keys / (32 << QGRAN) words and MSK[8] covers any chunk the attn3 KMAX allows at either granularity.
 layout(constant_id = 6) const uint QGRAN = 3u;
+// ROI #6: phase-3 V prefetch depth. 0 = off (default until paired GPU A/B); 2 / 4 = V keys in flight.
+// 2 and 4 are separate constant-guarded bodies so the off arm has no prefetch registers at all.
+layout(constant_id = 7) const uint MLP = 0u;
 shared float S[3][KMAX];
 shared float red[3][4];
 // V partials after the cross-wave reduction: [subgroup][l][h * 8 + dim]; sized for up to 8 subgroups (wave32)
@@ -105,6 +108,43 @@ void stage_v(Cache cc, uint64_t pt, uint rs, uint sealed, uint base, uint r0, ui
     }
 }
 
+// ROI #6: issue the exact dequant-input loads one future V row's 8 dims (8l..8l+7) would read.
+// The words travel in named registers (never an indexed private array - that goes to scratch on
+// gfx1030) and are dequantized with the SAME f16_unpack8 / bf_unpack8 helpers used by kv_row8 /
+// tail_row8, so MLP changes load timing only, not arithmetic or FP order. False = keep the
+// sequential load path (KVarN tiles, quantized block formats, keys past the chunk end).
+bool roi6_pf_fetch(uint j, uint nk, uint l, out uvec4 w0, out uvec4 w1, out uint fmt) {
+    w0 = uvec4(0u);
+    w1 = uvec4(0u);
+    fmt = 0u;
+    if (j >= nk) return false;
+    uint64_t vd = VAD[j];
+    uint mode = VSC[j] >> 30;
+    if (mode == 0u) {
+        if (VQ == 7u) { w0 = U4(vd + l * 16u).v[0]; fmt = 7u; return true; }
+        if (VQ == 0u) {
+            w0 = U4(vd + l * 16u).v[0];
+            w1 = U4(vd + l * 16u + 8u).v[0];
+            return true;
+        }
+    } else if (mode == 1u) {
+        // tail_row8 is f16 at row + l*16 (one U4, exact same address)
+        w0 = U4(vd + l * 16u).v[0];
+        fmt = 7u;
+        return true;
+    } else if (mode == 3u && (kv_fmt_bb(1u) == 7u || kv_fmt_bb(1u) == 0u)) {
+        // batch-plane V: f16 for KVarN slots, bf16 for block-format slots (kv_row8's fmt 7 / 0)
+        fmt = kv_fmt_bb(1u);
+        w0 = U4(vd + l * 16u).v[0];
+        if (fmt == 0u) w1 = U4(vd + l * 16u + 8u).v[0];
+        return true;
+    }
+    return false;
+}
+void roi6_pf_deq(uint fmt, uvec4 w0, uvec4 w1, out float vf[8]) {
+    if (fmt == 7u) f16_unpack8(w0, vf);
+    else bf_unpack8(w0, w1, vf);
+}
 void main() {
     uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y, r = gl_WorkGroupID.z;
     if (r >= tick_n(p.tick)) return;
@@ -256,6 +296,7 @@ void main() {
                 // (L-020a4: f16 scales / nibble / high-bit planes load once per 32 dims, not per 8;
                 // same per-8 dot order -> bit-identical to the 16 x kv_row8 loop it replaces)
                 uint64_t ksc = bat_scale(kpl, cap, 0u, g, idx);
+                [[unroll]]
                 for (uint b32 = 0u; b32 < 4u; ++b32) {
                     float vw[32];
                     kv_row32(KQ, kd, ksc, b32, vw);
@@ -300,6 +341,7 @@ void main() {
                     cache_loc(cc, pt, rs, 0u, key, kpl, cap, idx);
                     uint64_t kd = bat_data(kpl, cap, 0u, g, idx);
                     uint64_t ksc = bat_scale(kpl, cap, 0u, g, idx);
+                    [[unroll]]
                     for (uint b32 = 0u; b32 < 4u; ++b32) {   // block-32 loader (L-020a4, as above)
                         float vw[32];
                         kv_row32(KQ, kd, ksc, b32, vw);
@@ -327,6 +369,7 @@ void main() {
                 uint idx = r0 + (key - base);
                 uint64_t kd = bat_data(kpl, p.nmax, 0u, g, idx);
                 uint64_t ksc = bat_scale(kpl, p.nmax, 0u, g, idx);
+                [[unroll]]
                 for (uint b32 = 0u; b32 < 4u; ++b32) {   // block-32 loader (L-020a4; KVB == 0 bf16 for KVarN slots)
                     float vw[32];
                     kv_row32(KVB, kd, ksc, b32, vw);
@@ -453,6 +496,24 @@ void main() {
             twb[h] = 0.0;
             [[unroll]] for (uint e = 0u; e < 8u; ++e) tacc[h][e] = 0.0;
         }
+        // ROI #6: fixed-depth register shift chain. MLP == 0 dead-strips all of it. No prefetch in
+        // the nk <= 64 short branch above, at mode 2 (KVarN tile order is load-bearing), on sparse
+        // chunks (p.spm != 0), or for jq >= nk (roi6_pf_fetch returns false and the sequential load
+        // path is used). Depth 2 and 4 are separate constant-guarded bodies: inactive = no VGPRs.
+        bool pf_en = MLP != 0u && p.spm == 0u;
+        uvec4 pf0w0 = uvec4(0u), pf0w1 = uvec4(0u), pf1w0 = uvec4(0u), pf1w1 = uvec4(0u);
+        uvec4 pf2w0 = uvec4(0u), pf2w1 = uvec4(0u), pf3w0 = uvec4(0u), pf3w1 = uvec4(0u);
+        uint pf0f = 0u, pf1f = 0u, pf2f = 0u, pf3f = 0u;
+        bool pf0ok = false, pf1ok = false, pf2ok = false, pf3ok = false;
+        if (pf_en && MLP == 2u) {
+            pf0ok = roi6_pf_fetch(grp, nk, l, pf0w0, pf0w1, pf0f);
+            pf1ok = roi6_pf_fetch(grp + 16u, nk, l, pf1w0, pf1w1, pf1f);
+        } else if (pf_en && MLP == 4u) {
+            pf0ok = roi6_pf_fetch(grp, nk, l, pf0w0, pf0w1, pf0f);
+            pf1ok = roi6_pf_fetch(grp + 16u, nk, l, pf1w0, pf1w1, pf1f);
+            pf2ok = roi6_pf_fetch(grp + 32u, nk, l, pf2w0, pf2w1, pf2f);
+            pf3ok = roi6_pf_fetch(grp + 48u, nk, l, pf3w0, pf3w1, pf3f);
+        }
         for (uint j = grp; j < nk; j += 16u) {
             if (!key_read(k0 + j, kme, w0)) continue;
             float vf[8];
@@ -488,7 +549,9 @@ void main() {
                     tacc[2][e] += wa2 * qf;
                 }
             } else {
-                if (mode == 0u) {
+                if (pf0ok) {
+                    roi6_pf_deq(pf0f, pf0w0, pf0w1, vf);
+                } else if (mode == 0u) {
                     kv_row8(VQ, vd, vd + (VSC[j] & ((1u << 30) - 1u)), l, vf);
                 } else if (mode == 1u) {
                     tail_row8(vd, l, vf);
@@ -499,6 +562,20 @@ void main() {
                     a[0][e] += s0 * vf[e];
                     a[1][e] += s1 * vf[e];
                     a[2][e] += s2 * vf[e];
+                }
+            }
+            // ROI #6: shift once per key; pf0 always holds this key's staged words. The new load
+            // issued here is consumed MLP iterations later, so the dequant + FMA order above is
+            // unchanged (bit-exact against MLP = 0).
+            if (pf_en) {
+                if (MLP == 2u) {
+                    pf0w0 = pf1w0; pf0w1 = pf1w1; pf0f = pf1f; pf0ok = pf1ok;
+                    pf1ok = roi6_pf_fetch(j + 32u, nk, l, pf1w0, pf1w1, pf1f);
+                } else if (MLP == 4u) {
+                    pf0w0 = pf1w0; pf0w1 = pf1w1; pf0f = pf1f; pf0ok = pf1ok;
+                    pf1w0 = pf2w0; pf1w1 = pf2w1; pf1f = pf2f; pf1ok = pf2ok;
+                    pf2w0 = pf3w0; pf2w1 = pf3w1; pf2f = pf3f; pf2ok = pf3ok;
+                    pf3ok = roi6_pf_fetch(j + 64u, nk, l, pf3w0, pf3w1, pf3f);
                 }
             }
         }

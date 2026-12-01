@@ -32,6 +32,35 @@ fn ckf_min() -> usize {
     std::env::var("AUX_CKF").ok().and_then(|v| v.parse().ok()).unwrap_or(512)
 }
 
+/// ROI #6: the `attn3` phase-1 K `[[unroll]]` is unconditional; MLP selects the phase-3 V prefetch depth.
+/// 0 (default until paired GPU A/B) / 2 / 4 keys in flight. Any other value is a loud boot error.
+pub(crate) fn attn3_mlp() -> u32 {
+    static MLP: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        let v = std::env::var("CHERRY_ATTN3_MLP")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        assert!(matches!(v, 0 | 2 | 4), "CHERRY_ATTN3_MLP must be 0, 2 or 4 (got {v})");
+        v
+    });
+    *MLP
+}
+
+/// ROI #9: keys per `attn_qsa` split chunk. Strict 256 or 512; unset = 512 (safe default until the
+/// paired A/B / KL gate proves 256 wins). Read once at boot: recorded decode CBs replay frozen pushes,
+/// so every pipe spec, grid and merge-fold term must use this single value.
+pub fn qsa_kmax() -> u32 {
+    static KMAX: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        let v = std::env::var("CHERRY_QSA_KMAX")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(512);
+        assert!(matches!(v, 256 | 512), "CHERRY_QSA_KMAX must be 256 or 512 (got {v})");
+        v
+    });
+    *KMAX
+}
+
 /// L-025: minimum mmv6 decode grid (workgroups) before lowering the tuned WAVES count. 0 = off; 160 covers
 /// all 80 CUs twice on cherry. MoE multiplies the grid by the expert-pair count; verify rounds are untouched.
 fn dense_wgs_min() -> u32 {
@@ -485,13 +514,13 @@ pub const NMB: usize = 1;
 const PART_BYTES: usize = 256 << 20;
 /// L-024c: union entries per attn_qsa_u workgroup and the fixed partial stride.
 const QSA_UNION_UC: usize = 32;
-/// Partial-chunk cap of the union path at selection budget `kblk` (blocks) and exact window `qw`
-/// (tokens): ceil((4k+64)/UC) union-gather chunks plus the WCH = ceil((QW+31)/512) window chunks
+/// (tokens): ceil((4k+64)/UC) union-gather chunks plus the WCH = ceil((QW+31)/KMAX) window chunks
 /// dispatched by attn_qsa (kstride = 0) and folded by attn_qsa_merge (`wch` push word - the same
-/// term, never a literal 3; both sites move together with qw). Sizing gates call this with the
-/// max-layer K (cfg.kblk) and the PART_BYTES guard, never with a per-layer value.
+/// term, never a literal 3; both sites move together with qw). KMAX is ROI #9's `qsa_kmax()`:
+/// one source of truth for the spec word, the window grid and this cap. Sizing gates call this with
+/// the max-layer K (cfg.kblk) and the PART_BYTES guard, never with a per-layer value.
 fn qsa_union_cap(kblk: u32, qw: u32) -> usize {
-    (4 * kblk as usize + 64).div_ceil(QSA_UNION_UC) + (qw as usize + 31).div_ceil(512)
+    (4 * kblk as usize + 64).div_ceil(QSA_UNION_UC) + (qw as usize + 31).div_ceil(qsa_kmax() as usize)
 }
 /// L-022: below the threshold the unsplit block-format scan is safe; past it the 10 s compute-ring
 /// timeout starts, so the full-attention key range switches to the (ck, nch) grid.z split. The
@@ -1646,6 +1675,16 @@ impl Card {
             if qcfg.kblk > 1024 {
                 eprintln!("{}: qsa: K={k} blocks (8K tokens) - union gather is ~4x the K=512 cost", g.name, k = qcfg.kblk);
             }
+            // ROI #9: worst-case NON-union split budget must fit PART_BYTES at the smaller KMAX.
+            // QSA visits are decode batches (n <= SPARSE_ROWS); the union path has its own guard in
+            // plan_batch, but a kblk change must fail loudly here rather than silently overrun the
+            // shared partial arena. The merge's cm/ce[1024] also bound the fold count.
+            let kmax = qsa_kmax() as usize;
+            let nch_worst = (4 * qcfg.kblk as usize + qcfg.qw as usize + 31 + kmax - 1) / kmax;
+            ensure!(nch_worst <= 1024, "qsa KMAX={kmax}: worst non-union split count {nch_worst} exceeds 1024");
+            ensure!(nch_worst * 8 * 392 * 4 * SPARSE_ROWS <= PART_BYTES,
+                    "qsa KMAX={kmax}: worst non-union partials {} B exceed PART_BYTES {}",
+                    nch_worst * 8 * 392 * 4 * SPARSE_ROWS, PART_BYTES);
             qsa = Some(q);
         }
         let ours = w.arena.allocated + scratch.allocated + bar.allocated + draft.as_ref().map_or(0, |d| d.warena.allocated) + qsa.as_ref().map_or(0, |q| q.warena.allocated);
@@ -2798,6 +2837,8 @@ impl Engine {
         let hp = model.hp.clone();
         let inst = Instance::new()?;
         let card = Card::new(&inst, pci, &model, nres, pool_pages, draft, mmproj, target_ctx)?;
+        // ROI #9: boot-time assertion that the split-size toggle was parsed to one of the two arms.
+        debug_assert!(matches!(qsa_kmax(), 256 | 512), "qsa_kmax must be 256 or 512");
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
         let emu = std::env::var("AUX_EMU").is_ok_and(|v| v == "1");
         Ok(Engine { host_arena: std::rc::Rc::new(std::cell::RefCell::new(Arena::new(Place::Host, 0))), emu, topk: topk_on() && !emu, dbg: Default::default(), hp, model, card, prof, profile: Default::default(), spec: None, dseq: None, ddlen: 0, dsnap_stage: Default::default(), dsnap_pending_stage: Default::default(), state_stage_arena: std::cell::RefCell::new(Arena::new(Place::Readback, 0)), state_stage: Default::default(), pending_seal: None, handoff_active: false })
@@ -3384,7 +3425,7 @@ impl Engine {
         let mut qcap = (0u32, 0u32); // (score capacity in blocks, per-layer gather budget nsel) for attn_qsa
         let mut qstride = 0u32; // sel row stride = max-layer budget Kmax (cfg.kblk; I4: the same word qsa_sel / qsa_union use)
         let mut qw = 1024u32;   // exact window (cfg.qw), also the attn_qsa(_u) QW spec constant
-        let mut qwin = 0u32;    // window chunk count ceil((QW+31)/512): window dispatch grid + merge fold term
+        let mut qwin = 0u32;    // window chunk count ceil((QW+31)/KMAX): window dispatch grid + merge fold term
         let mut qs_uhead = 0u64;
         let mut qunion = false;
         if let (Some(i), Some(qs)) = (qsa_full, c.qsa.as_ref()) {
@@ -3406,7 +3447,7 @@ impl Engine {
                 let exq = crate::qsa::exclude_qw() as u32;
                 let ki = qs.cfg.k[i as usize];
                 qw = qs.cfg.qw;
-                qwin = (qw + 31).div_ceil(512);
+                qwin = (qw + 31).div_ceil(qsa_kmax());
                 debug_assert!(ki >= 1 && ki <= qs.cfg.kblk, "per-layer K {ki} must fit the sel stride {}", qs.cfg.kblk);
                 let ps = g.pipe("qsa_score", &[i as u32, exq, qw])?;
                 let push = Push::new().p(qi).p(qs.kc.addr).p(qs.w.addr).p(sco).p(k.tick).u(qs.nblk).u(qs.cfg.sink).u(qs.cfg.local).u(ncap);
@@ -3504,7 +3545,8 @@ impl Engine {
                     qattn = nch_cap;
                 } else {
                     // per-row gather: worst-case keys = 4*min(nsel, nblk) + window (QW + 31 max)
-                    qattn = (4 * ki.min(qs.nblk) + qw + 31 + 511) / 512;
+                    let kmax = qsa_kmax();
+                    qattn = (4 * ki.min(qs.nblk) + qw + 31 + kmax - 1) / kmax;
                 }
             }
         }
@@ -3590,9 +3632,9 @@ impl Engine {
             };
             rec.dispatch(g, &pp, &pushp, (k.n.div_ceil(21) as u32, 8, gz));
         } else if qattn != 0 {
-            // L-017b: the QSA visit gathers its keys from the compact sel list (no attn3 scan, no mask):
-            // grid (splits, 8 kv heads, rows) is fixed per visit; partials land in the attn3 part layout
-            // with nch = splits, folded by attn_qsa_merge. KQ/VQ/KVB/VVB specs as attn3; KMAX = 512 keys.
+            // L-017b: grid (splits, 8 kv heads, rows) is fixed per visit; partials land in the attn3 part layout
+            // with nch = splits, folded by attn_qsa_merge. KQ/VQ/KVB/VVB specs as attn3;
+            // KMAX = qsa_kmax() keys (256 or 512, one source of truth for grid + spec + merge fold).
             // L-020a4: the push grows the attn3-compatible tail / seal fields (the kernel decodes KVarN
             // pool tiles + the bf16 tail ring), field order identical to attn2 / attn3 up to `sealed`,
             // then `sel` and the QSA budget fields.
@@ -3629,7 +3671,10 @@ impl Engine {
                 assert_eq!(push.0.len(), 168, "attn_qsa push layout");
                 push
             };
-            let pq = g.pipe("attn_qsa", &[sp[0], sp[1], sp[2], sp[3], 512, 4, qw, qc_on, qc_sets, qc_slo, qc_shi])?;
+            assert!(qattn <= 1024, "qsa split count {qattn} exceeds 1024");
+            assert!((qattn as usize) * 8 * 392 * 4 * k.n <= PART_BYTES,
+                    "qsa split partials {} B exceed PART_BYTES {}", (qattn as usize) * 8 * 392 * 4 * k.n, PART_BYTES);
+            let pq = g.pipe("attn_qsa", &[sp[0], sp[1], sp[2], sp[3], qsa_kmax(), 4, qw, qc_on, qc_sets, qc_slo, qc_shi])?;
             if qunion {
                 // kstride = 0 selects exactly the recent window; uhead supplies its nu chunk offset.
                 let pushw = qsa_push(0, 0, qattn, qs_uhead);
@@ -3646,7 +3691,8 @@ impl Engine {
             let ck = attn_chunk(k.n, MAXPAGES * 256, if which == 0 { ckf_min() } else { 256 }).0;
             let want = if which == 0 { k.maxkeys.0 as usize } else { k.maxkeys.1 as usize };
             let kmax = if want == 0 { ck } else { ck.min(want) }.next_power_of_two().clamp(256, 1024);
-            let p3 = g.pipe("attn3", &[sp[0], sp[1], sp[2], sp[3], kmax as u32, 4])?;
+            // ids 0..3 formats, 4 KMAX, 5 NSUB; id 6 QGRAN=3 explicit so id 7 MLP lands correctly (ROI #6).
+            let p3 = g.pipe("attn3", &[sp[0], sp[1], sp[2], sp[3], kmax as u32, 4, 3, attn3_mlp()])?;
             rec.dispatch_indirect(g, &p3, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
         } else {
             rec.dispatch_indirect(g, &p, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
