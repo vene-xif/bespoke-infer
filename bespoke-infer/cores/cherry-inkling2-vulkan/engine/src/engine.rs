@@ -2198,14 +2198,21 @@ impl K<'_> {
         let b = &self.c.bufs;
         // item tiles of 8 tx weight rows x tn tokens (moe_route's row tiles must match)
         let (tn, items, (tx, mut tk)) = if xdiv == 1 { (moe_dn().0, &b.pitems2, (moe_dn().1, moe_dn().2)) } else { (moe_gu().0, &b.pitems, (moe_gu().1, moe_gu().2)) };
-        // IQ2 / IQ3 (gate_up): raw superblocks staged in shared memory, decoded from there
-        let raw = (6..=9).contains(&t.fmt) && std::env::var("AUX_NO_RAW").is_err();
+        // IQ2 / IQ3 (gate_up): raw superblocks staged in shared memory, decoded from there. A SoA tensor has
+        // ONLY plane-aware decode paths, all of them in the raw staging: force RAW = 1 and ignore the
+        // AUX_NO_RAW / AUX_GU_RM debug knobs (they would select canonical decoders that misread the planes).
+        let soa = t.soa;
+        let raw = soa.is_some() || ((6..=9).contains(&t.fmt) && std::env::var("AUX_NO_RAW").is_err());
         if raw {
             tk = std::env::var("AUX_GU_TK").ok().and_then(|v| v.parse().ok()).unwrap_or(tk);
         }
         let ko: u32 = if raw { std::env::var("AUX_GEMM_KO").ok().and_then(|v| v.parse().ok()).unwrap_or(0) } else { 0 };
         // gate_up items of 32 tokens: 16 rows x 4 tokens per thread (same FMA per shared read as 8 x 8)
-        let rm: u32 = if tn == 32 && xdiv != 1 { std::env::var("AUX_GU_RM").ok().and_then(|v| v.parse().ok()).unwrap_or(8) } else { 8 };
+        let rm: u32 = if tn == 32 && xdiv != 1 && soa.is_none() {
+            std::env::var("AUX_GU_RM").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+        } else {
+            8
+        };
         let raw = raw && rm == 8;
         let mmq = mmq_on(t.fmt) && (tn == 64 || tn == 128) && tx == 16;   // i8 tiles: TM=128 x TN=64 (RN=4) / TN=128 (RN=8)
         let xq = mmq && mmq_xq();
@@ -2218,7 +2225,10 @@ impl K<'_> {
         // TN128 revisits v5 on IQ3 gate_up too: the v5-only tile is RM = 8 (160 VGPRs), and the
         // TN128 tile halves RM to 4 -> 64 x 128, 128 VGPRs / 8 subgroups per SIMD (wave 7 reasoning)
         let v5 = mmq && mmq_v5() && (t.fmt != 9 || a256 || tn == 128);
-        let mmq_raw = (t.fmt == 9 && std::env::var("AUX_NO_RAW").is_err()) as u32;
+        let mmq_raw = (t.fmt == 9 && (soa.is_some() || std::env::var("AUX_NO_RAW").is_err())) as u32;
+        // a SoA tensor is either decoded from the plane-aware LDS staging (RAW = 1) or, on the A256 tile, from the
+        // plane-aware global reads; every other combination would read canonical offsets into plane bytes
+        ensure!(soa.is_none() || raw || a256, "gemm_moe: SoA fmt {} has no plane-aware tile (raw {raw}, a256 {a256})", t.fmt);
         if xq && !xq_pre {
             // x rows = pairs / xdiv: down reads act (n * top_k rows), gate_up the normalized input (n rows)
             let rows = (self.n * self.hp.top_k / xdiv as usize) as u32;
@@ -2227,20 +2237,20 @@ impl K<'_> {
         let p = if v5 {
             if a256 {
                 // A256: RM = 4 -> TM = 64 (moe_route's 64-row gate_up tiles), RN = 4, TK = 64, RAW = 0
-                self.mmq_pipe("gemm_mmq_v5", &[9, 1, 16, 4, 64, 1, wskip(), 0, ko, xq as u32, 4])?
+                self.mmq_pipe("gemm_mmq_v5", &[9, 1, 16, 4, 64, 1, wskip(), 0, ko, xq as u32, 4, t.soa_flag()])?
             } else if tn == 128 {
                 // TN128 (NMAX 2048 wave): RM = 4 -> TM = 64, RN = 8 -> TN = 128; 128 VGPRs /
                 // 8 subgroups per SIMD; moe_route splits both lists into 128-token items over
                 // 64-row tiles (moe_gu_rows / moe_dn_rows)
-                self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, 4])?
+                self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, 4, t.soa_flag()])?
             } else {
                 // v5 MoE: RM = 8 -> TM = 128 (moe_route's 128-row item tiles), RN = tn / 16; spec appends RM
-                self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, 8])?
+                self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, 8, t.soa_flag()])?
             }
         } else if mmq {
-            self.mmq_pipe("gemm_mmq", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32])?
+            self.mmq_pipe("gemm_mmq", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, t.soa_flag()])?
         } else {
-            self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk, 1, raw as u32, ko, rm, wskip(), gemm2_f16(), gemm2_swizzle(true)])?
+            self.g().pipe("gemm2", &[t.fmt, 1, tx, tn * tx / 256, tk, 1, raw as u32, ko, rm, wskip(), gemm2_f16(), gemm2_swizzle(true), t.soa_flag()])?
         };
         let push = Push::new()
             .p(t.addr)
@@ -2259,7 +2269,8 @@ impl K<'_> {
             .u(t.rows() as u32)
             .u(t.expert_bytes as u32)
             .u(xdiv)
-            .u(0);
+            .u(0)
+            .soa(soa);
         rec.tag = Some(if xdiv == 1 { "gemm_down" } else { "gemm_gate_up" });
         rec.dispatch_indirect(self.g(), &p, &push, &items.sub(4, 12));
         rec.tag = None;
@@ -2277,6 +2288,9 @@ impl K<'_> {
         let ch = if !self.emu { self.choice(t, true, 1)? } else { 0 };
         // L-025: pairs (8 at decode, 32 at verify) multiply the grid; only the NVFP4 down shape is underfilled.
         let ch = if ch >= 3000 { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
+        // a repacked tensor decodes only on mmv6 (plane layout); the tuner guarantees it, the assert keeps a
+        // stale cached choice from silently feeding plane bytes to mmv / mmv3 / mmv4
+        ensure!(t.soa.is_none() || (3000..4000).contains(&ch), "mmv_moe: SoA tensor needs an mmv6 choice, got {ch}");
         let (p, grid) = self.mmv_pipe(t, true, 1, ch, pairs, pairs <= 64 && (moe_sorted() || dedup_sorted))?;
         let push = Push::new()
             .p(t.addr)
@@ -2297,7 +2311,8 @@ impl K<'_> {
             .u(0)
             .f(1.0)
             .u(self.hp.top_k as u32)
-            .p(self.c.bufs.tabs.addr);
+            .p(self.c.bufs.tabs.addr)
+            .soa(t.soa);
         rec.tag = Some(if xdiv == 1 { "moe_down" } else { "moe_gate_up" });
         rec.dispatch(self.g(), &p, &push, grid);
         rec.tag = None;
@@ -2310,6 +2325,11 @@ impl K<'_> {
     /// `dedup_sorted`: as in `mmv_moe` - the sorted ids[64..] table shipped by router_dedup (§2); the tuned
     /// choice is untouched, `sorted` only adds the SORTED specialization constant.
     pub fn mmv_moe_situ(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, beta: f32, lb: f32, dedup_sorted: bool) -> Result<bool> {
+        // a SoA tensor has no canonical-bytes fallback: refuse to boot the dispatch instead of running mmv_moe
+        let soa = t.soa;
+        if soa.is_some() {
+            ensure!(self.g().wave64 && crate::gpu::mmv6_fmt(t.fmt), "mmv_moe_situ: SoA fmt {} needs mmv6 wave64", t.fmt);
+        }
         if !self.g().wave64 || !crate::gpu::mmv6_fmt(t.fmt) {
             return Ok(false);
         }
@@ -2318,6 +2338,7 @@ impl K<'_> {
         let ch = self.choice_s(t, true, 1, true)?;
         let ch = if ch >= 3000 { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
         if !(3000..4000).contains(&ch) {
+            ensure!(soa.is_none(), "mmv_moe_situ: SoA tensor fell back to choice {ch} (mmv6 only)");
             return Ok(false);
         }
         let sorted = pairs <= 64 && (moe_sorted() || dedup_sorted);
@@ -2344,6 +2365,7 @@ impl K<'_> {
             .f(1.0)
             .u(self.hp.top_k as u32)
             .p(self.c.bufs.tabs.addr)
+            .soa(soa)
             .f(beta)
             .f(lb);
         rec.tag = Some("moe_gate_up_situ");
@@ -2366,7 +2388,7 @@ impl K<'_> {
         let b = &self.c.bufs;
         let rpw = gpu::mmv6_rpw(t.fmt, t.k());
         let gx = t.rows().div_ceil(rpw * DEDUP_WAVES_DN as usize) as u32;
-        let spec = [t.fmt, (t.k() / 32) as u32, 1, DEDUP_WAVES_DN, 64 * DEDUP_WAVES_DN, rpw as u32, 0, dedup_maxr(), DEDUP_UNR];
+        let spec = [t.fmt, (t.k() / 32) as u32, 1, DEDUP_WAVES_DN, 64 * DEDUP_WAVES_DN, rpw as u32, 0, dedup_maxr(), DEDUP_UNR, t.soa_flag()];
         let p = self.g().pipe("mmv6_moe_dedup", &spec)?;
         let push = Push::new()
             .p(t.addr)
@@ -2391,8 +2413,9 @@ impl K<'_> {
             .f(self.hp.situ_beta)
             .f(self.hp.situ_lb)
             .p(b.dedup_items.addr)
-            .p(b.dedup_list.addr);
-        assert_eq!(push.0.len(), 128, "mmv6_moe_dedup push layout");
+            .p(b.dedup_list.addr)
+            .soa(t.soa);
+        assert_eq!(push.0.len(), 140, "mmv6_moe_dedup push layout");
         rec.tag = Some("moe_down_dedup");
         rec.dispatch(self.g(), &p, &push, (gx, DEDUP_GRID_ITEMS, 1));
         rec.tag = None;
@@ -2409,7 +2432,7 @@ impl K<'_> {
         let ff = t.rows() / 2;
         let rpw = gpu::mmv6_rpw(t.fmt, t.k());
         let gx = ff.div_ceil(rpw / 2 * DEDUP_WAVES_GU as usize) as u32;
-        let spec = [t.fmt, (t.k() / 32) as u32, 1, DEDUP_WAVES_GU, 64 * DEDUP_WAVES_GU, rpw as u32, 1, dedup_maxr(), DEDUP_UNR];
+        let spec = [t.fmt, (t.k() / 32) as u32, 1, DEDUP_WAVES_GU, 64 * DEDUP_WAVES_GU, rpw as u32, 1, dedup_maxr(), DEDUP_UNR, t.soa_flag()];
         let p = self.g().pipe("mmv6_moe_dedup", &spec)?;
         let push = Push::new()
             .p(t.addr)
@@ -2434,8 +2457,9 @@ impl K<'_> {
             .f(beta)
             .f(lb)
             .p(b.dedup_items.addr)
-            .p(b.dedup_list.addr);
-        assert_eq!(push.0.len(), 128, "mmv6_moe_dedup push layout");
+            .p(b.dedup_list.addr)
+            .soa(t.soa);
+        assert_eq!(push.0.len(), 140, "mmv6_moe_dedup push layout");
         rec.tag = Some("moe_gate_up_dedup");
         rec.dispatch(self.g(), &p, &push, (gx, DEDUP_GRID_ITEMS, 1));
         rec.tag = None;
@@ -3576,7 +3600,10 @@ impl Engine {
         // decode batches keep the grouped path.
         let grouped = !prefill && k.n >= 2 && k.spec != 2 && !self.emu
             && [std::env::var("CHERRY_MOE7"), std::env::var("AUX_MOE7")].iter().flatten().all(|v| v != "0");
-        let (g_gu, g_dn) = (grouped, grouped);
+        // a repacked gate_up decodes only on mmv6: the batched-decode mmv7 path has no IQ2/IQ3 branch at all,
+        // so the grouped arm keeps the down projection and gate_up runs the (bit-identical) per-row mmv6
+        let soa_gu = lw.get("ffn_gate_up_exps.weight").soa.is_some();
+        let (g_gu, g_dn) = (grouped && !soa_gu, grouped);
         // P5 §5.3: bit-exact expert weight dedup for the ungrouped 2..=8-row path (spec verify, multi-row
         // decode without mmv7): router_dedup replaces the router.comp tail and builds the worklist; the NVFP4
         // gemm_down dispatch consumes it via mmv6_moe_dedup. router_fused (arms bit 0) owns the router when on.

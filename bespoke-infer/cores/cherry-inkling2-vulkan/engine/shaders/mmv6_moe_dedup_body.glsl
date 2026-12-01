@@ -26,11 +26,22 @@
         }
     } else if (FMT == 8u) {    // IQ2_S: d, qs[32] grid low bytes, signs[32], qh[8], scales[8]
         uint64_t blk = row + uint64_t(g >> 3) * 82u;
-        float d = h16(blk);
-        uint sc = u8a(blk + 74u + ib);
-        uint qs = u32h(blk + 2u + 4u * ib);
-        uint sg = u32h(blk + 34u + 4u * ib);
-        uint qh = u8a(blk + 66u + ib);
+        float d;
+        uint sc, qs, sg, qh;
+        if (SOA != 0u) {       // planes: d | [qs 4][sign 4] x 8 | [qh, sc] x 8
+            uint64_t sb = uint64_t(g >> 3);
+            d = h16(g_wd + sb * 2u);
+            uvec2 v = U64v(g_wa + sb * 64u + uint64_t(ib) * 8u).v[0];
+            qs = v.x; sg = v.y;
+            uint qhsc = u16a(g_wb + sb * 16u + uint64_t(ib) * 2u);
+            qh = qhsc & 255u; sc = qhsc >> 8u;
+        } else {
+            d = h16(blk);
+            sc = u8a(blk + 74u + ib);
+            qs = u32h(blk + 2u + 4u * ib);
+            sg = u32h(blk + 34u + 4u * ib);
+            qh = u8a(blk + 66u + ib);
+        }
         uint glo[4], ghi[4], gs[4];
         for (uint l = 0u; l < 4u; ++l) {
             uint gi = ((qs >> (8u * l)) & 255u) | ((qh << (8u - 2u * l)) & 0x300u);
@@ -47,9 +58,19 @@
         }
     } else if (FMT == 7u) {    // IQ2_XS: d, qs[32] u16 (9-bit grid | 7-bit sign index), scales[8]
         uint64_t blk = row + uint64_t(g >> 3) * 74u;
-        float d = h16(blk);
-        uint sc = u8a(blk + 66u + ib);
-        uint q01 = u32h(blk + 2u + 8u * ib), q23 = u32h(blk + 6u + 8u * ib);
+        float d;
+        uint sc, q01, q23;
+        if (SOA != 0u) {       // planes: d | qs 8 x u16 | sc[8]
+            uint64_t sb = uint64_t(g >> 3);
+            d = h16(g_wd + sb * 2u);
+            uvec2 v = U64v(g_wa + sb * 64u + uint64_t(ib) * 8u).v[0];
+            q01 = v.x; q23 = v.y;
+            sc = u8a(g_wb + sb * 8u + uint64_t(ib));
+        } else {
+            d = h16(blk);
+            sc = u8a(blk + 66u + ib);
+            q01 = u32h(blk + 2u + 8u * ib); q23 = u32h(blk + 6u + 8u * ib);
+        }
         uint glo[4], ghi[4], gs[4];
         for (uint l = 0u; l < 4u; ++l) {
             uint q = ((l < 2u ? q01 : q23) >> (16u * (l & 1u))) & 0xFFFFu;
@@ -67,9 +88,18 @@
         }
     } else if (FMT == 6u) {    // IQ2_XXS: d, then per group: 4 grid bytes + u32 (4 x 7-bit sign index | scale << 28)
         uint64_t blk = row + uint64_t(g >> 3) * 66u;
-        float d = h16(blk);
-        uint64_t a = blk + 2u + 8u * ib;
-        uint gq = u32h(a), aux = u32h(a + 4u);
+        float d;
+        uint gq, aux;
+        if (SOA != 0u) {       // planes: d | [grid 4][aux 4] x 8
+            uint64_t sb = uint64_t(g >> 3);
+            d = h16(g_wd + sb * 2u);
+            uvec2 v = U64v(g_wa + sb * 64u + uint64_t(ib) * 8u).v[0];
+            gq = v.x; aux = v.y;
+        } else {
+            uint64_t a = blk + 2u + 8u * ib;
+            d = h16(blk);
+            gq = u32h(a); aux = u32h(a + 4u);
+        }
         uint glo[4], ghi[4], gs[4];
         for (uint l = 0u; l < 4u; ++l) {
             uint gi = (gq >> (8u * l)) & 255u;
@@ -190,9 +220,19 @@
         }
     } else {                   // IQ3_XXS: d, qs[64] grid indices (2 per 8 weights), u32 per group
         uint64_t blk = row + uint64_t(g >> 3) * 98u;
-        float d = h16(blk);
-        uint aux = u32h(blk + 66u + 4u * ib);
-        uint q01 = u32h(blk + 2u + 8u * ib), q23 = u32h(blk + 6u + 8u * ib);
+        float d;
+        uint aux, q01, q23;
+        if (SOA != 0u) {       // planes: d | [qs 64][aux 32] per superblock
+            uint64_t sb = uint64_t(g >> 3);
+            d = h16(g_wd + sb * 2u);
+            uvec2 v = U64v(g_wa + sb * 96u + uint64_t(ib) * 8u).v[0];
+            q01 = v.x; q23 = v.y;
+            aux = U32(g_wa + sb * 96u + 64u + uint64_t(ib) * 4u).v[0];
+        } else {
+            d = h16(blk);
+            aux = u32h(blk + 66u + 4u * ib);
+            q01 = u32h(blk + 2u + 8u * ib); q23 = u32h(blk + 6u + 8u * ib);
+        }
         uint glo[4], ghi[4], gs[4];
         for (uint l = 0u; l < 4u; ++l) {
             uint qq = ((l < 2u ? q01 : q23) >> (16u * (l & 1u))) & 0xFFFFu;

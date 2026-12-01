@@ -22,6 +22,7 @@ layout(constant_id = 6) const uint RAW = 0u;
 layout(constant_id = 9) const uint WSKIP = 1u;   // waves whose tokens all lie past n_tok skip the math    // IQ2 / IQ3 experts: stage each row's raw superblock in shared memory
 layout(constant_id = 10) const uint FP16 = 0u;   // L-020a5b
 layout(constant_id = 11) const uint SWIZZLE = 1u;
+layout(constant_id = 12) const uint SOA = 0u;    // 1: ffn_gate_up_exps in expert-local SoA planes (RAW = 1 only)
 const uint TY = 256u / TX;                      // threads along tokens (TN = RN TY)
 const uint TM = RM * TX;
 const uint TN = RN * TY;
@@ -38,6 +39,10 @@ shared uint WT[DQ16_GRID_ + 128u];
 // raw superblock staging (RAW = 1): bytes per superblock, words per staged row (odd: rows fall in different banks)
 const uint SBB = FMT == 6u ? 66u : FMT == 7u ? 74u : FMT == 8u ? 82u : 98u;
 const uint RWW = ((SBB + 2u + 3u) / 4u) | 1u;
+// SoA staging (SOA = 1): the LDS row is the canonical field order with `d` dword-aligned in word 0, i.e. every
+// field shifted by +2 bytes; plane A/B bytes per superblock in dwords (A: 96 IQ3 / 64, B: 16 IQ2_S / 8 IQ2_XS)
+const uint APW = (FMT == 9u ? 96u : 64u) / 4u;
+const uint BPW = FMT == 8u ? 4u : FMT == 7u ? 2u : 0u;
 shared uint RW[RAW != 0u ? TM * RWW : 1u];
 shared uint RMIS[RAW != 0u ? TM : 1u];
 uint rb8(uint r, uint o) { return (RW[r * RWW + (o >> 2)] >> (8u * (o & 3u))) & 255u; }
@@ -46,9 +51,10 @@ uint rb32(uint r, uint o) { return rb16(r, o) | (rb16(r, o + 2u) << 16); }
 // half h of group ib of the superblock staged for row r (layouts as dq16)
 void dq16r(uint r, uint ib, uint h, out float w[16]) {
     uint o = RMIS[r];
-    float d = unpackHalf2x16(rb16(r, o)).x;
+    float d = unpackHalf2x16(rb16(r, o)).x;   // SOA = 1: RMIS is 0 and `d` is the low half of word 0
+    uint q0 = SOA != 0u ? 4u : o + 2u;        // first byte of the group/index field
     if (FMT == 6u) {
-        uint a = o + 2u + 8u * ib;
+        uint a = q0 + 8u * ib;
         uint gq = rb32(r, a), aux = rb32(r, a + 4u);
         float db = d * (0.5 + float(aux >> 28)) * 0.25;
         for (uint l2 = 0u; l2 < 2u; ++l2) {
@@ -57,27 +63,33 @@ void dq16r(uint r, uint ib, uint h, out float w[16]) {
             dq_grid8(WT[2u * gi], WT[2u * gi + 1u], WT[DQ16_KS + ((aux >> (7u * l)) & 127u)], db, w, 8u * l2);
         }
     } else if (FMT == 7u) {
-        uint sc = rb8(r, o + 66u + ib);
+        uint sc = rb8(r, q0 + 64u + ib);
         float db = d * (0.5 + float(h == 0u ? sc & 15u : sc >> 4)) * 0.25;
         for (uint l2 = 0u; l2 < 2u; ++l2) {
-            uint q = rb16(r, o + 2u + 8u * ib + 2u * (2u * h + l2));
+            uint q = rb16(r, q0 + 8u * ib + 2u * (2u * h + l2));
             uint gi = q & 511u;
             dq_grid8(WT[2u * gi], WT[2u * gi + 1u], WT[DQ16_KS + (q >> 9)], db, w, 8u * l2);
         }
     } else if (FMT == 8u) {
-        uint sc = rb8(r, o + 74u + ib), qh = rb8(r, o + 66u + ib);
+        // IQ2_S is the one format whose planes interleave per group ([qs 4][sign 4], [qh, sc]): the staged row is
+        // plane A / plane B verbatim, so the SoA byte bases differ from the canonical ones
+        uint gb = SOA != 0u ? q0 + 8u * ib : q0 + 4u * ib;                       // qs[4]
+        uint gs = SOA != 0u ? q0 + 8u * ib + 4u : q0 + 32u + 4u * ib;             // signs[4]
+        uint gq = SOA != 0u ? q0 + 64u + 2u * ib : q0 + 64u + ib;                 // qh
+        uint gc = SOA != 0u ? q0 + 64u + 2u * ib + 1u : q0 + 72u + ib;            // sc
+        uint sc = rb8(r, gc), qh = rb8(r, gq);
         float db = d * (0.5 + float(h == 0u ? sc & 15u : sc >> 4)) * 0.25;
         for (uint l2 = 0u; l2 < 2u; ++l2) {
             uint l = 2u * h + l2;
-            uint gi = rb8(r, o + 2u + 4u * ib + l) | ((qh << (8u - 2u * l)) & 0x300u);
-            dq_grid8(WT[2u * gi], WT[2u * gi + 1u], rb8(r, o + 34u + 4u * ib + l), db, w, 8u * l2);
+            uint gi = rb8(r, gb + l) | ((qh << (8u - 2u * l)) & 0x300u);
+            dq_grid8(WT[2u * gi], WT[2u * gi + 1u], rb8(r, gs + l), db, w, 8u * l2);
         }
     } else {
-        uint aux = rb32(r, o + 66u + 4u * ib);
+        uint aux = rb32(r, q0 + 64u + 4u * ib);
         float db = d * (0.5 + float(aux >> 28)) * (F16_MOE ? 0.5 / 64.0f : 0.5);
         for (uint l2 = 0u; l2 < 2u; ++l2) {
             uint l = 2u * h + l2;
-            uint qq = rb16(r, o + 2u + 8u * ib + 2u * l);
+            uint qq = rb16(r, q0 + 8u * ib + 2u * l);
             dq_grid8(WT[qq & 255u], WT[qq >> 8], WT[DQ16_KS + ((aux >> (7u * l)) & 127u)], db, w, 8u * l2);
         }
     }
@@ -88,6 +100,7 @@ layout(push_constant, scalar) uniform P {
     uint row_bytes, K, M, n, ldx, ldy, expert_bytes;
     uint xdiv;       // MoE: x row = list entry / xdiv (8 for gate_up: token of the pair; 1 for down)
     uint acc;
+    uint soa_a, soa_b, soa_c;   // SOA = 1: expert-local plane offsets (d is 0); 0 for canonical tensors
 } p;
 
 const uint RPS = RAW != 0u ? (TM * RWW + 255u) / 256u : 1u;   // raw words per thread per superblock
@@ -102,17 +115,33 @@ void raw_load(uint sb) {
         uint r = idx / RWW, j = idx - r * RWW;
         uint v = 0u;
         if (idx < TM * RWW && g_m0 + r < p.M) {
-            uint64_t a = g_wbase + uint64_t(g_m0 + r) * p.row_bytes + uint64_t(sb) * SBB;
-            uint mis = uint(a & 3ul);
-            uint64_t a0 = a - mis;
-            uint nb = mis + SBB, nw = (nb + 3u) / 4u;
-            if (j < nw) v = (j == nw - 1u && (nb & 3u) == 2u) ? dq_u16(a0 + 4u * j) : U32(a0 + 4u * j).v[0];
+            if (SOA != 0u) {
+                // dword 0 = d (low half), then plane A whole, then plane B: every read is aligned
+                uint64_t c = (uint64_t(g_m0 + r) * uint64_t(p.K >> 8u) + uint64_t(sb));
+                if (j == 0u) {
+                    v = dq_u16(g_wbase + c * 2u);
+                } else if (j <= APW) {
+                    v = U32(g_wbase + uint64_t(p.soa_a) + c * uint64_t(APW * 4u) + 4u * (j - 1u)).v[0];
+                } else {
+                    v = U32(g_wbase + uint64_t(p.soa_b) + c * uint64_t(BPW * 4u) + 4u * (j - 1u - APW)).v[0];
+                }
+            } else {
+                uint64_t a = g_wbase + uint64_t(g_m0 + r) * p.row_bytes + uint64_t(sb) * SBB;
+                uint mis = uint(a & 3ul);
+                uint64_t a0 = a - mis;
+                uint nb = mis + SBB, nw = (nb + 3u) / 4u;
+                if (j < nw) v = (j == nw - 1u && (nb & 3u) == 2u) ? dq_u16(a0 + 4u * j) : U32(a0 + 4u * j).v[0];
+            }
         }
         rpre[s2] = v;
     }
     if (g_t < TM) {
-        uint64_t a = g_wbase + uint64_t(g_m0 + g_t) * p.row_bytes + uint64_t(sb) * SBB;
-        rmis = uint(a & 3ul);
+        if (SOA != 0u) {
+            rmis = 0u;   // the staged row is dword-aligned
+        } else {
+            uint64_t a = g_wbase + uint64_t(g_m0 + g_t) * p.row_bytes + uint64_t(sb) * SBB;
+            rmis = uint(a & 3ul);
+        }
     }
 }
 

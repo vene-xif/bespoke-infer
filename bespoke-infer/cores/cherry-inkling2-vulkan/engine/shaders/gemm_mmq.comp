@@ -43,6 +43,7 @@ layout(constant_id = 6) const uint WSKIP = 1u;
 layout(constant_id = 7) const uint RAW = 0u;   // IQ3_XXS: raw superblocks staged in LDS (RN = 4 double-buffered in v4)
 layout(constant_id = 8) const uint KO = 0u;    // timing knock-outs: 1 = no decode math, 2 = no dot loop
 layout(constant_id = 9) const uint XQ = 1u;    // 1: p.x = x_quant.comp Q8_1 blocks (40 B per 32 values); 0: f32 X, quantized on the fly
+layout(constant_id = 10) const uint SOA = 0u;  // 1: ffn_gate_up_exps in expert-local SoA planes (fmt 9)
 const uint RM = 8u;
 const uint TY = 256u / TX;
 const uint TM = RM * TX;
@@ -66,6 +67,10 @@ shared int   FP4_LUT[FMT == FMT_NVFP4 ? 16u : 1u];
 // raw superblock staging (RAW = 1): bytes per superblock, words per staged row (odd: rows fall in different banks)
 const uint SBB = 98u;
 const uint RWW = ((SBB + 2u + 3u) / 4u) | 1u;
+// SoA staging (SOA = 1): canonical field order with `d` dword-aligned in word 0 (every field +2 bytes); plane A is
+// 24 dwords (qs 64 B + aux 32 B) per superblock, B unused by fmt 9
+const uint APW = 24u;
+const uint BPW = 0u;
 shared uint RW[RAW != 0u ? TM * RWW : 1u];
 shared uint RMIS[RAW != 0u ? TM : 1u];
 uint rb8(uint r, uint o) { return (RW[r * RWW + (o >> 2)] >> (8u * (o & 3u))) & 255u; }
@@ -76,6 +81,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t w, x, y, tick, list, items, scale, tabs;
     uint row_bytes, K, M, n, ldx, ldy, expert_bytes;
     uint xdiv, acc;
+    uint soa_a, soa_b, soa_c;   // SOA = 1: expert-local plane offsets (d is 0); 0 for canonical tensors
 } p;
 
 uint g_n_tok, g_off, g_m0, g_t;
@@ -118,17 +124,30 @@ void raw_load(uint sb) {
         uint r = idx / RWW, j = idx - r * RWW;
         uint v = 0u;
         if (idx < TM * RWW && g_m0 + r < p.M) {
-            uint64_t a = g_wbase + uint64_t(g_m0 + r) * p.row_bytes + uint64_t(sb) * SBB;
-            uint mis = uint(a & 3ul);
-            uint64_t a0 = a - mis;
-            uint nb = mis + SBB, nw = (nb + 3u) / 4u;
-            if (j < nw) v = (j == nw - 1u && (nb & 3u) == 2u) ? b16(a0 + 4u * j) : U32(a0 + 4u * j).v[0];
+            if (SOA != 0u) {
+                uint64_t c = uint64_t(g_m0 + r) * uint64_t(p.K >> 8u) + uint64_t(sb);
+                if (j == 0u) {
+                    v = b16(g_wbase + c * 2u);
+                } else if (j <= APW) {
+                    v = U32(g_wbase + uint64_t(p.soa_a) + c * uint64_t(APW * 4u) + 4u * (j - 1u)).v[0];
+                }
+            } else {
+                uint64_t a = g_wbase + uint64_t(g_m0 + r) * p.row_bytes + uint64_t(sb) * SBB;
+                uint mis = uint(a & 3ul);
+                uint64_t a0 = a - mis;
+                uint nb = mis + SBB, nw = (nb + 3u) / 4u;
+                if (j < nw) v = (j == nw - 1u && (nb & 3u) == 2u) ? b16(a0 + 4u * j) : U32(a0 + 4u * j).v[0];
+            }
         }
         rpre[s2] = v;
     }
     if (g_t < TM) {
-        uint64_t a = g_wbase + uint64_t(g_m0 + g_t) * p.row_bytes + uint64_t(sb) * SBB;
-        rmis = uint(a & 3ul);
+        if (SOA != 0u) {
+            rmis = 0u;
+        } else {
+            uint64_t a = g_wbase + uint64_t(g_m0 + g_t) * p.row_bytes + uint64_t(sb) * SBB;
+            rmis = uint(a & 3ul);
+        }
     }
 }
 
@@ -258,10 +277,20 @@ void stage(uint k0, uint b) {
             uint64_t blk = RAW != 0u ? 0ul : row + uint64_t(kb >> 3) * 98u;
             float d;
             uint aux;
+            // SoA planes (SOA = 1): d | [qs 64][aux 32] per superblock; RAW = 1 stages them into the same
+            // dword-aligned canonical order (RMIS = 0), RAW = 0 reads the planes in place
+            uint64_t srow = SOA != 0u ? g_wbase + uint64_t(g_m0 + r) * uint64_t(p.K >> 8u) * 2u : 0ul;
+            uint64_t arow = SOA != 0u ? g_wbase + uint64_t(p.soa_a) + uint64_t(g_m0 + r) * uint64_t(p.K >> 8u) * 96u : 0ul;
+            uint64_t asb = arow + uint64_t(kb >> 3) * 96u;
+            uint q0 = 0u;
             if (RAW != 0u) {
                 o = RMIS[r];
+                q0 = SOA != 0u ? 4u : o + 2u;
                 d = unpackHalf2x16(rb16(r, o)).x;
-                aux = rb32(r, o + 66u + 4u * ib);
+                aux = rb32(r, q0 + 64u + 4u * ib);
+            } else if (SOA != 0u) {
+                d = f16_at(srow + uint64_t(kb >> 3) * 2u);
+                aux = U32(asb + 64u + uint64_t(4u * ib)).v[0];
             } else {
                 d = f16_at(blk);
                 aux = b32h(blk + 66u + 4u * ib);
@@ -269,8 +298,9 @@ void stage(uint k0, uint b) {
             wsc = d * (0.5 + float(aux >> 28)) * 0.5;
             [[unroll]] for (uint l2 = 0u; l2 < 2u; ++l2) {
                 uint l = 2u * h + l2;
-                uint qq = RAW != 0u ? rb16(r, o + 2u + 8u * ib + 2u * l)
-                                    : b16(blk + 2u + 8u * ib + 2u * l);
+                uint qq = RAW != 0u ? rb16(r, q0 + 8u * ib + 2u * l)
+                                    : (SOA != 0u ? b16(asb + uint64_t(8u * ib + 2u * l))
+                                                 : b16(blk + 2u + 8u * ib + 2u * l));
                 uint si = (aux >> (7u * l)) & 127u;
                 uint w1 = WT[qq & 255u], w2 = WT[qq >> 8u];
                 wp[2u * l2] = apply_sign_mask4(w1, SM[2u * si]);

@@ -4,7 +4,7 @@
 
 use crate::gpu::{self, Arena, Gpu, Place, Push, Rec};
 use crate::model::Tensor;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use std::collections::BTreeMap;
 
 /// Kernel choice for a mat-vec: 0 = mmv (one row per wave, global loads), 1..=64 = mmv3 with that many rows per
@@ -77,6 +77,8 @@ fn mmv6_choice_s(t: &Tensor, moe: bool, c: Choice, pairs: u32, sorted: bool, sit
         sorted,
         situ,
     );
+    // SoA tensors (repacked ffn_gate_up_exps) push the plane flag onto every mmv6 pipeline they use
+    let spec = if t.soa.is_some() { gpu::mmv6_spec_soa(spec, true) } else { spec };
     (spec, (wgs.min(32768), wgs.div_ceil(32768), if moe { pairs } else { 1 }))
 }
 
@@ -139,12 +141,25 @@ fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crat
 /// exclusion only where mmv7 has enough rows to fill the GPU (mmv7_ok && rows >= 512), so m < 512 keeps choice 0;
 /// and drop mmv7 from the candidate set entirely below 64 rows (m = 24/32 cannot beat mmv/mmv3 there and must
 /// not pick a 1-WG mmv7 by tuner noise).
-const CANDIDATES_VERSION: u32 = 23;
+/// 24: load-time SoA repack of `ffn_gate_up_exps` (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS, CHERRY_GATE_UP_SOA=1
+/// default). The tune key carries `-soa` so a canonical choice can never be replayed against plane bytes; the
+/// bump invalidates the cached shapes once (every key gains the version prefix, unchanged shapes re-tune).
+const CANDIDATES_VERSION: u32 = 24;
 
 /// Tune key; `situ` = the fused MoE gate_up SiTU choice (mmv6 SITU = 1 only, so it tunes separately:
 /// a non-SITU best choice need not be best with the fused epilogue).
 pub fn key(t: &Tensor, moe: bool, nb: u32, situ: bool) -> String {
-    format!("v{CANDIDATES_VERSION}-f{}-k{}-m{}-rb{}-{}-nb{}{}", t.fmt, t.k(), t.rows(), t.row_bytes, if moe { "moe" } else { "dense" }, nb, if situ { "-situ" } else { "" })
+    format!(
+        "v{CANDIDATES_VERSION}-f{}-k{}-m{}-rb{}-{}-nb{}{}{}",
+        t.fmt,
+        t.k(),
+        t.rows(),
+        t.row_bytes,
+        if moe { "moe" } else { "dense" },
+        nb,
+        if situ { "-situ" } else { "" },
+        if t.soa.is_some() { "-soa" } else { "" }
+    )
 }
 
 impl Tune {
@@ -198,6 +213,12 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
             || (t.fmt == 11 && t.k() % 64 == 0)
             || (moe && t.k() % 32 == 0));
     let mmv6_cand = (nb == 1 || moe) && mmv6_ok;
+    // SoA tensors have only mmv6 (mmv / mmv3 / mmv4 / mmv7 decode canonical GGUF bytes, and the driver of the
+    // repack is the mmv6 plane layout): every other candidate family is excluded, so the tuned choice is always
+    // a 3000-range mmv6 code and the engine never falls through to a kernel that would read the planes wrong.
+    if t.soa.is_some() {
+        ensure!(mmv6_cand, "tune_one: SoA tensor needs an mmv6 candidate (fmt {} k {})", t.fmt, t.k());
+    }
     // tried and removed in L-004: dropping the mmv3 / mmv4 candidates where mmv6 (a streaming kernel) is available,
     // because tune_one's 8 back-to-back dispatches run the tensor warm in the 128 MB Infinity Cache and flatter the
     // LDS-staging kernels. It measured 0.2-0.3 ms/step SLOWER in the engine than the open candidate set (the k / v
@@ -210,7 +231,7 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
     // dequantize_row_iq4_nl; the 8-row DFlash-2 draft GEMVs are the first nb > 1 fmt-10 shapes.
     // v23: mmv7 is a candidate only at rows >= 64: below that the whole shape fits a handful of workgroups,
     // the kernel starves on 1-4 WGs out of 80 CUs and tuner noise can pick it (sink m=24: 30x in-engine).
-    let mmv7_ok = !situ && !moe && nb > 1 && t.rows() >= 64 && gpu::mmv7_fmt(t.fmt) && t.k() % 256 == 0
+    let mmv7_ok = !situ && !moe && t.soa.is_none() && nb > 1 && t.rows() >= 64 && gpu::mmv7_fmt(t.fmt) && t.k() % 256 == 0
         && [std::env::var("CHERRY_MMV7"), std::env::var("AUX_MMV7")].iter().flatten().all(|v| v != "0");
     // v22 (narrowed by v23): where mmv7 is a candidate AND the shape has enough rows for mmv7 to fill the GPU
     // (rows >= 512: k / v / q / o / head), single-row mmv (choice 0) is disqualified: its in-tuner win is a
@@ -218,8 +239,8 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
     // choice 0 stays, or the tiny-M matrices land on starved 1-4 WG mmv7. mmv3 stays everywhere (it beat mmv7
     // on some warm benches and is batched; the L-004 failure came from dropping LDS-staging kernels wholesale).
     let mmv_hot_ic = mmv7_ok && t.rows() >= 512;
-    let mut cands: Vec<Choice> = if situ || mmv_hot_ic { Vec::new() } else { vec![0] };
-    if !situ {
+    let mut cands: Vec<Choice> = if situ || mmv_hot_ic || t.soa.is_some() { Vec::new() } else { vec![0] };
+    if !situ && t.soa.is_none() {
         for r in [4u32, 8, 16] {
             if r as usize * ((t.row_bytes + 7) / 4) <= 8192 {
                 cands.push(r);
@@ -250,7 +271,7 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
             cands.push(4000 + wv);
         }
     }
-    if !situ && (nb == 1 || moe) {
+    if !situ && t.soa.is_none() && (nb == 1 || moe) {
         for r in [4u32, 8, 16] {
             let sp = gpu::mmv4_spec(t.row_bytes, k, r as usize);
             if (sp[0] * sp[1]) as usize * 4 <= 28 * 1024 && sp[2] <= 4 {
@@ -275,8 +296,10 @@ pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, s
                 mmv4_choice(t, moe, c, pairs)
             };
             let p = g.pipe(if c >= 4000 { "mmv7" } else if c >= 3000 { "mmv6" } else { "mmv4" }, &spec)?;
-            // situ: M / ldy = the gate row count (rows / 2), like the engine's fused push; beta / lb ride last
+            // situ: M / ldy = the gate row count (rows / 2), like the engine's fused push; the SoA plane offsets
+            // follow `tabs` on mmv6 only (constant_id 13 layout), and beta / lb ride last
             let push = mk_push(t, &x, &y, &tick, &ids, ones, tabs, k, if situ { m / 2 } else { m }, if moe { pairs } else { nb });
+            let push = if c >= 3000 { push.soa(t.soa) } else { push };
             let push = if situ { push.f(1.0).f(0.0) } else { push };
             let mut rec = Rec::new(g, false)?;
             rec.begin(g, true)?;

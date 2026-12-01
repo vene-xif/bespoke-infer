@@ -408,7 +408,7 @@ impl Draft {
                 s
             };
             s.write(0, data);
-            let t = Tensor { addr: s.addr, ty: info.ty, fmt: fmt_of(info.ty)?, dims: info.dims.clone(), row_bytes: info.row_bytes(), expert_bytes: 0 };
+            let t = Tensor { addr: s.addr, ty: info.ty, fmt: fmt_of(info.ty)?, dims: info.dims.clone(), row_bytes: info.row_bytes(), expert_bytes: 0, soa: None };
             w.insert(n.clone(), t);
         }
         if dflash2 {

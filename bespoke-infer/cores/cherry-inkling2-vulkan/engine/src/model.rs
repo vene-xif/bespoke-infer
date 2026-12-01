@@ -161,6 +161,132 @@ impl Tensor {
     }
 }
 
+/// Load-time SoA repack of `ffn_gate_up_exps` (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS). Default ON;
+/// `CHERRY_GATE_UP_SOA=0` uploads the canonical GGUF bytes for a clean engine A/B (bit-identical either way).
+pub fn gate_up_soa_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        // AUX_EMU=1 calibrates against llama.cpp through the canonical-byte emulation kernels (mmv choice 0),
+        // which have no SoA decode path: keep the upload canonical there
+        if std::env::var("AUX_EMU").is_ok_and(|v| v == "1") {
+            return false;
+        }
+        std::env::var("CHERRY_GATE_UP_SOA").map_or(true, |v| v != "0")
+    });
+    *ON
+}
+
+/// GGML block bytes per 256 weights of the four affected formats.
+pub fn ggml_block_bytes(fmt: u32) -> Option<usize> {
+    match fmt {
+        6 => Some(66),
+        7 => Some(74),
+        8 => Some(82),
+        9 => Some(98),
+        _ => None,
+    }
+}
+
+fn align32(x: usize) -> usize {
+    (x + 31) & !31
+}
+
+/// Expert-local `(a, b, c, total)` SoA plane offsets for `rows` x `k` weights of `fmt`; `None` outside the four
+/// formats or when `k` is not a whole number of 256-weight superblocks. `c` is reserved (0: all four formats fit
+/// in the `d` + A (+ B) planes).
+pub fn soa_layout(fmt: u32, rows: usize, k: usize) -> Option<(usize, usize, usize, usize)> {
+    ggml_block_bytes(fmt)?;
+    if k == 0 || k % 256 != 0 {
+        return None;
+    }
+    let sb = k / 256;
+    let d = rows * sb * 2;
+    let a = align32(d);
+    let (b, end) = match fmt {
+        9 => (0, a + rows * sb * 96),
+        8 => {
+            let b = align32(a + rows * sb * 64);
+            (b, b + rows * sb * 16)
+        }
+        7 => {
+            let b = align32(a + rows * sb * 64);
+            (b, b + rows * sb * 8)
+        }
+        _ => (0, a + rows * sb * 64),
+    };
+    Some((a, b, 0, align32(end)))
+}
+
+/// Plane offsets and expert size of a repackable tensor (`dims` = `[K, rows, experts]`). Only shapes whose SoA
+/// expert size is EXACTLY the canonical one are accepted: `expert_bytes` is also the split-K partial-sum stride
+/// (`gemm2.comp` / `gemm_mmq*.comp` z-slice), so a padded expert would move y rows.
+pub fn soa_plan(fmt: u32, dims: &[usize]) -> Option<(Soa, usize)> {
+    if dims.len() != 3 {
+        return None;
+    }
+    let (k, rows) = (dims[0], dims[1]);
+    let (a, b, c, total) = soa_layout(fmt, rows, k)?;
+    let canonical = ggml_block_bytes(fmt)? * (k / 256) * rows;
+    (total == canonical).then_some((Soa { a: a as u32, b: b as u32, c: c as u32 }, total))
+}
+
+/// Byte-copy one expert's superblocks into the planes (no value is retyped, no scale folded: dequant is exactly
+/// the canonical math at new addresses).
+fn repack_expert(fmt: u32, src: &[u8], dst: &mut [u8], rows: usize, sb: usize, a: usize, b: usize) {
+    let n = rows * sb;
+    for i in 0..n {
+        match fmt {
+            9 => {
+                let p = &src[i * 98..i * 98 + 98];
+                dst[i * 2..i * 2 + 2].copy_from_slice(&p[0..2]);
+                let q = a + i * 96;
+                dst[q..q + 64].copy_from_slice(&p[2..66]); // qs[64]
+                dst[q + 64..q + 96].copy_from_slice(&p[66..98]); // aux[8]
+            }
+            8 => {
+                let p = &src[i * 82..i * 82 + 82];
+                dst[i * 2..i * 2 + 2].copy_from_slice(&p[0..2]);
+                let q = a + i * 64;
+                for g in 0..8 {
+                    // [qs 4B][sign 4B] per group, group `g` at +8g
+                    dst[q + 8 * g..q + 8 * g + 4].copy_from_slice(&p[2 + 4 * g..6 + 4 * g]);
+                    dst[q + 8 * g + 4..q + 8 * g + 8].copy_from_slice(&p[34 + 4 * g..38 + 4 * g]);
+                    dst[b + i * 16 + 2 * g] = p[66 + g]; // qh
+                    dst[b + i * 16 + 2 * g + 1] = p[74 + g]; // sc
+                }
+            }
+            7 => {
+                let p = &src[i * 74..i * 74 + 74];
+                dst[i * 2..i * 2 + 2].copy_from_slice(&p[0..2]);
+                dst[a + i * 64..a + i * 64 + 64].copy_from_slice(&p[2..66]); // qs[32] u16
+                dst[b + i * 8..b + i * 8 + 8].copy_from_slice(&p[66..74]); // scales[8]
+            }
+            6 => {
+                let p = &src[i * 66..i * 66 + 66];
+                dst[i * 2..i * 2 + 2].copy_from_slice(&p[0..2]);
+                dst[a + i * 64..a + i * 64 + 64].copy_from_slice(&p[2..66]); // 8 x [grid 4B][aux 4B]
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Repack every expert of a `[K, rows, experts]` gate_up tensor. `None` when the shape is not exactly repackable
+/// (the caller then uploads the canonical bytes and dispatches the canonical kernels).
+pub fn soa_repack(fmt: u32, dims: &[usize], src: &[u8]) -> Option<(Soa, Vec<u8>, usize)> {
+    let (soa, total) = soa_plan(fmt, dims)?;
+    let rows = dims[1];
+    let nexp = dims[2];
+    let sb = dims[0] / 256;
+    if src.len() != total * nexp {
+        return None;
+    }
+    let mut out = vec![0u8; total * nexp];
+    for e in 0..nexp {
+        repack_expert(fmt, &src[e * total..(e + 1) * total], &mut out[e * total..(e + 1) * total], rows, sb, soa.a as usize, soa.b as usize);
+    }
+    Some((soa, out, total))
+}
+
 /// Tensors of one physical layer, by name suffix ("attn_q.weight").
 #[derive(Default)]
 pub struct Layer {

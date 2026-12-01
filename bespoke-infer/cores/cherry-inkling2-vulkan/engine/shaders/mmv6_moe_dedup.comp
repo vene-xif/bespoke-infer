@@ -23,13 +23,14 @@
 //   items[6+3*it]  = pair count, 1 .. MAXR (host splits larger experts into chunks)
 //   pair_list[off+p] = original routed pair index (0 .. n*top_k-1)
 //
-// Push constants: mmv6's 112-byte layout with `ids` unused (items supersede it), plus items/list addresses:
+// Push constants: mmv6's layout with `ids` unused (items supersede it), plus items/list addresses:
 //   u64 w, x, y, tick, ids(unused), scale; u32 row_bytes, K, M, n, ldx, ldy, xdiv, expert_bytes, b0, acc;
-//   f32 alpha; u32 nmul; u64 tabs; f32 beta, lb; u64 items, list.
+//   f32 alpha; u32 nmul; u64 tabs; f32 beta, lb; u64 items, list; u32 soa_a, soa_b, soa_c (140 bytes).
 // Only w, x, y, scale, tabs, row_bytes, M, ldx, ldy, xdiv, expert_bytes, acc, alpha, beta, lb, items, list
 // are read; the other fields stay for push-layout parity with mmv6.
 //
-// Specialization: [FMT, G, TLDS, WAVES, WG, RPW, SITU, MAXR, UNR] where WG = 64*WAVES.
+// Specialization: [FMT, G, TLDS, WAVES, WG, RPW, SITU, MAXR, UNR, SOA] where WG = 64*WAVES and SOA = 1 reads the
+// expert-local SoA planes of a repacked ffn_gate_up_exps (constant_id 9).
 // SITU=1 consumes wave64 lane halves as gate (0..31) / up (32..63) for the same output row pair; RPW=8.
 // SITU=0 is the down projection; RPW=16. Codebook staging (TLDS) mirrors mmv6, except FMT 10/11 always stage TF
 #include "dq.glsl"
@@ -46,6 +47,7 @@ layout(constant_id = 5) const uint RPW = 8u;   // 8 gate_up (SITU=1), 16 down (S
 layout(constant_id = 6) const uint SITU = 1u;  // 1: fused gate_up + SiTU, 0: down / unfused
 layout(constant_id = 7) const uint MAXR = 4u;  // max pairs per item: 2, 4 or 8
 layout(constant_id = 8) const uint UNR = 1u;  // 0: keep the superblock loop rolled (instruction cache), as in mmv6
+layout(constant_id = 9) const uint SOA = 0u;  // 1: ffn_gate_up_exps in expert-local SoA planes (formats 6..9)
 
 const uint GRID_N = FMT == 6u ? 512u : FMT == 7u ? 1024u : FMT == 8u ? 2048u : FMT == 9u ? 256u : 288u;
 const uint KS_OFF = GRID_N;
@@ -63,9 +65,11 @@ layout(push_constant, scalar) uniform P {
     uint64_t tabs;
     float beta, lb;
     uint64_t items, list;
+    uint soa_a, soa_b, soa_c;   // SOA = 1: expert-local plane offsets (d is 0); 0 for canonical tensors
 } p;
 
 uint64_t g_x;
+uint64_t g_wd, g_wa, g_wb;   // SOA = 1: this lane's row base in the d / A / B planes
 uint g_tlo;
 // Per-invocation state: one accumulator and one activation row index per routed pair of this item.
 // Sized for the largest pair-count specialization, not just this pipeline's MAXR: functions 1..8
@@ -259,6 +263,14 @@ void main() {
     // One workgroup-uniform branch selects both the compile-time dot body and the
     // matching compile-time reduction/epilogue. Subgroup ops stay WG-uniform.
     uint64_t wr = wbase + uint64_t(PAIRED ? row + upper * p.M : row) * p.row_bytes;
+    if (SOA != 0u) {
+        uint ridx = PAIRED ? row + upper * p.M : row;
+        uint sbn = G >> 3u;
+        g_wd = wbase + uint64_t(ridx) * uint64_t(sbn) * 2u;
+        g_wa = wbase + uint64_t(p.soa_a) + uint64_t(ridx) * uint64_t(sbn) * (FMT == 9u ? 96u : 64u);
+        g_wb = wbase + uint64_t(p.soa_b) + uint64_t(ridx) * uint64_t(sbn) * (FMT == 8u ? 16u : 8u);
+        wr = g_wd;
+    }
     if (pair_count == 1u) {
         if (row < p.M) {
             if (UNR != 0u) for (uint g = ib; g < G; g += LPR) group_dot_shared_1(wr, g);

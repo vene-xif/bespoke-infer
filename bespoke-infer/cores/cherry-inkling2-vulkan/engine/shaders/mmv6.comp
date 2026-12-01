@@ -5,6 +5,9 @@
 // through the cache (TLDS = 0) or copied to shared memory once per workgroup (TLDS = 1, WAVES waves per workgroup).
 // Small K (LOG L-003): with only G = 2 or 4 groups per row, 8 lanes per row would idle most lanes; then a wave covers
 // 32 or 16 rows with 2 or 4 lanes per row (RPW rows per wave, LPR lanes per row).
+// SOA = 1 (LOG L-042): an IQ2/IQ3 ffn_gate_up_exps tensor repacked at load into expert-local SoA planes; each
+// 8-lane row group then fetches its qs/grid field with ONE Aligned-8 uvec2 (plus a u32 for aux / a u16 for IQ2_S
+// qh/sc) instead of three 2-byte-granular dword rebuilds. Pure permutation: same values, same FP expression.
 #include "dq.glsl"
 #include "situ.glsl"
 #extension GL_EXT_control_flow_attributes : require
@@ -23,6 +26,8 @@ layout(constant_id = 9) const uint KO = 0u;      // bench knock-out: 1 = loads o
 layout(constant_id = 10) const uint RPIO = 0u;   // rows per wave: host-side choice (must match gpu::mmv6_rpw); 0 = derive from G below
 layout(constant_id = 11) const uint SORTED = 0u;  // L-025: 1 = ids[64 + grid.z] holds the stable pair permutation
 layout(constant_id = 12) const uint SITU = 0u;  // 1: MoE gate_up epilogue, paired gate/up rows -> SiTU into b.act (wave64 only)
+layout(constant_id = 13) const uint SOA = 0u;   // 1: ffn_gate_up_exps in expert-local SoA planes (formats 6..9);
+                                                //    p.soa_a / p.soa_b are the plane offsets, d at 0
 // IQ2/IQ3: codebook (+ ksigns at KS_OFF); IQ4_NL / NVFP4: the 16 iq4nl values, the 16 fp4 values, 256 ue4m3 scales
 const uint GRID_N = FMT == 6u ? 512u : FMT == 7u ? 1024u : FMT == 8u ? 2048u : FMT == 9u ? 256u : 288u;
 const uint KS_OFF = GRID_N;
@@ -40,7 +45,8 @@ layout(push_constant, scalar) uniform P {
     float alpha;
     uint nmul;
     uint64_t tabs;
-    float beta, lb; // SITU = 1 only; appended so all existing 104 B push sites stay valid
+    uint soa_a, soa_b, soa_c; // SOA = 1: expert-local plane offsets (d is 0); 0 for canonical tensors
+    float beta, lb;          // SITU = 1 only
 } p;
 
 
@@ -274,6 +280,64 @@ float group_dot(uint64_t row, uint g) {
     return r;
 }
 
+// The same per-group dot as `group_dot`, read from the expert-local SoA planes (SOA = 1, formats 6..9). `wd` is
+// the `d` plane base of the row, `wa` / `wb` the A / B plane bases; every field load is aligned (the 8-lane row
+// group fetches one Aligned-8 uvec2 instead of three 2-byte-granular dwords) and the FP expression tree is
+// character-for-character the canonical branch, so the output is bit-identical.
+float group_dot_soa(uint64_t wd, uint64_t wa, uint64_t wb, uint g) {
+    uint ib = g & 7u, sb = g >> 3u, xo = g * 8u;
+    float r = 0.0;
+    if (FMT == 9u) {           // IQ3_XXS: d | [qs 64][aux 32] per superblock
+        float d = h16(wd + uint64_t(sb) * 2u);
+        uvec2 qq = U64v(wa + uint64_t(sb) * 96u + uint64_t(ib) * 8u).v[0];
+        uint aux = U32(wa + uint64_t(sb) * 96u + 64u + uint64_t(ib) * 4u).v[0];
+        float s = 0.0;
+        for (uint l = 0u; l < 4u; ++l) {
+            uint q = ((l < 2u ? qq.x : qq.y) >> (16u * (l & 1u))) & 0xFFFFu;
+            s += gd(TB(q & 255u), TB(q >> 8u), TB(KS_OFF + ((aux >> (7u * l)) & 127u)),
+                    xv(xo + 2u * l), xv(xo + 2u * l + 1u));
+        }
+        r = d * (0.5 + float(aux >> 28)) * 0.5 * s;
+    } else if (FMT == 8u) {    // IQ2_S: d | [qs 4][sign 4] x 8 | [qh, sc] x 8
+        float d = h16(wd + uint64_t(sb) * 2u);
+        uvec2 qs = U64v(wa + uint64_t(sb) * 64u + uint64_t(ib) * 8u).v[0];
+        uint qhsc = u16a(wb + uint64_t(sb) * 16u + uint64_t(ib) * 2u);
+        uint sc = qhsc >> 8u, qh = qhsc & 255u, qs0 = qs.x, sg = qs.y;
+        float s0 = 0.0, s1 = 0.0;
+        for (uint l = 0u; l < 4u; ++l) {
+            uint gi = ((qs0 >> (8u * l)) & 255u) | ((qh << (8u - 2u * l)) & 0x300u);
+            float v = gd(TB(2u * gi), TB(2u * gi + 1u), (sg >> (8u * l)) & 255u,
+                         xv(xo + 2u * l), xv(xo + 2u * l + 1u));
+            if (l < 2u) s0 += v; else s1 += v;
+        }
+        r = d * 0.25 * ((0.5 + float(sc & 15u)) * s0 + (0.5 + float(sc >> 4)) * s1);
+    } else if (FMT == 7u) {    // IQ2_XS: d | qs 8 x u16 | sc[8]
+        float d = h16(wd + uint64_t(sb) * 2u);
+        uvec2 qq = U64v(wa + uint64_t(sb) * 64u + uint64_t(ib) * 8u).v[0];
+        uint sc = u8a(wb + uint64_t(sb) * 8u + uint64_t(ib));
+        float s0 = 0.0, s1 = 0.0;
+        for (uint l = 0u; l < 4u; ++l) {
+            uint q = ((l < 2u ? qq.x : qq.y) >> (16u * (l & 1u))) & 0xFFFFu;
+            uint gi = q & 511u;
+            float v = gd(TB(2u * gi), TB(2u * gi + 1u), TB(KS_OFF + (q >> 9)),
+                         xv(xo + 2u * l), xv(xo + 2u * l + 1u));
+            if (l < 2u) s0 += v; else s1 += v;
+        }
+        r = d * 0.25 * ((0.5 + float(sc & 15u)) * s0 + (0.5 + float(sc >> 4)) * s1);
+    } else if (FMT == 6u) {    // IQ2_XXS: d | [grid 4][aux 4] x 8
+        float d = h16(wd + uint64_t(sb) * 2u);
+        uvec2 ga = U64v(wa + uint64_t(sb) * 64u + uint64_t(ib) * 8u).v[0];
+        uint gq = ga.x, aux = ga.y;
+        float s = 0.0;
+        for (uint l = 0u; l < 4u; ++l) {
+            uint gi = (gq >> (8u * l)) & 255u;
+            s += gd(TB(2u * gi), TB(2u * gi + 1u), TB(KS_OFF + ((aux >> (7u * l)) & 127u)),
+                    xv(xo + 2u * l), xv(xo + 2u * l + 1u));
+        }
+        r = d * (0.5 + float(aux >> 28)) * 0.25 * s;
+    }
+    return r;
+}
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -344,11 +408,25 @@ void main() {
     uint row = row0 + (PAIRED ? lane & 31u : lane) / LPR, ib = (PAIRED ? lane & 31u : lane) & (LPR - 1u);
     float acc = 0.0;
     if (row < p.M) {
-        uint64_t wr = wbase + uint64_t(PAIRED ? row + upper * p.M : row) * p.row_bytes;
-        if (UNR != 0u) {
-            for (uint g = ib; g < G; g += LPR) acc += group_dot(wr, g);
+        uint ridx = PAIRED ? row + upper * p.M : row;
+        if (SOA != 0u) {
+            // plane strides per superblock: A 96 (IQ3) / 64, B 16 (IQ2_S) / 8 (IQ2_XS); d 2 bytes
+            uint sbn = G >> 3u;
+            uint64_t wd = wbase + uint64_t(ridx) * uint64_t(sbn) * 2u;
+            uint64_t wa = wbase + uint64_t(p.soa_a) + uint64_t(ridx) * uint64_t(sbn) * (FMT == 9u ? 96u : 64u);
+            uint64_t wb = wbase + uint64_t(p.soa_b) + uint64_t(ridx) * uint64_t(sbn) * (FMT == 8u ? 16u : 8u);
+            if (UNR != 0u) {
+                for (uint g = ib; g < G; g += LPR) acc += group_dot_soa(wd, wa, wb, g);
+            } else {
+                [[dont_unroll]] for (uint g = ib; g < G; g += LPR) acc += group_dot_soa(wd, wa, wb, g);
+            }
         } else {
-            [[dont_unroll]] for (uint g = ib; g < G; g += LPR) acc += group_dot(wr, g);
+            uint64_t wr = wbase + uint64_t(ridx) * p.row_bytes;
+            if (UNR != 0u) {
+                for (uint g = ib; g < G; g += LPR) acc += group_dot(wr, g);
+            } else {
+                [[dont_unroll]] for (uint g = ib; g < G; g += LPR) acc += group_dot(wr, g);
+            }
         }
     }
     if (LPR >= 8u) acc += subgroupShuffleXor(acc, 4u);

@@ -53,6 +53,7 @@ CHERRY_RESERVE_MIB="384" \
 | `CHERRY_ADAPTIVE_W` | `0.45` | DFlash-2 adaptive `W ∈ [1..draft_max]`: `0`/`off`/`false` = fixed width, `1`/`true` = threshold `0.45`, `util` = placeholder per-width ms curve, `util:c0,c1,...,c7` = calibrated curve (expected tokens / step cost), any other float in `(0,1]` = explicit threshold. |
 | `CHERRY_DFLASH2_TOPK` | `32` | Number of DFlash-2 selector candidates walked per slot (clamped `1..=32`); confidences stay at fixed `out_q[224..230]` so adaptive W is independent of topk. |
 | `CHERRY_RESERVE_MIB` | `384` | VRAM pool-sizing headroom required when combining QSA + drafter + `--ram-kv`. |
+| `CHERRY_GATE_UP_SOA` | `1` | Load-time SoA repack of `ffn_gate_up_exps` (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS) into 32 B-aligned expert-local planes (`d` / qs+aux / qh,sc): one Aligned-8 `uvec2` per 8-lane row group instead of the 2-byte-granular rebuilds, zero extra VRAM, bit-identical. `0` uploads the canonical GGUF bytes for the engine A/B (`selftest --filter soa`, `bench-mmv`). |
 | `--draft` | `dflash2-...-IQ4_NL-dyn-lite.gguf` | 346 MiB Dynamic `IQ4_NL` + imatrix (default, parity with `Q8_0` at `T=1.0`, −156 MiB VRAM). Alternatives: `dflash2-...-Q8_0.gguf` (502 MiB) or legacy `dspark-Inkling-2-Mini-intuit-Q8_0.gguf` (`--draft-max 3`, `CHERRY_ADAPTIVE_W=0`, 131k ctx cap). Disable with `--no-draft` or `CHERRY_NO_SPEC=1`. |
 | `--slots` / `--state-slots` / `--host-pages` | `2` / `32` / `4096` | Concurrent active sequences and lazy host-RAM KV parking pool (~12.6 GiB max RAM). |
 

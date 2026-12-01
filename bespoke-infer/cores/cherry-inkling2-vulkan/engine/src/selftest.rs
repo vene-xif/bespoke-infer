@@ -449,6 +449,178 @@ fn situ_fuse_check(g: &Gpu, arena: &mut Arena, tabs: &crate::gpu::Slice, model: 
     Ok(fails)
 }
 
+/// Load-time SoA repack parity (`CHERRY_GATE_UP_SOA`): one real gate_up tensor per IQ format present in the quant,
+/// uploaded twice (canonical GGUF bytes / `model::soa_repack` planes) and decoded by the SAME pipeline shapes.
+/// Decode: mmv6 SITU 0/1 x TLDS 0/1 x WAVES 1/2/4/8, both layouts, bit-identical outputs required (the plane split
+/// is a pure permutation and group_dot_soa repeats the canonical FP expression). Prefill: gemm2 RAW = 1,
+/// gemm_mmq v4/v5 RAW = 1 and the gemm_mmq_v5 A256 global tile (RAW = 0), dense tiles (the row-local staging is
+/// the same code MoE mode runs). Filter: soa.
+fn soa_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Result<usize> {
+    const TOP_K: usize = 8;
+    const NEXP: usize = 4;
+    let mut names: Vec<&String> = model.gguf.tensors.keys().filter(|n| n.ends_with(".ffn_gate_up_exps.weight")).collect();
+    names.sort();
+    let mut pick: Vec<(u32, String)> = Vec::new();
+    for f in [6u32, 7, 8, 9] {
+        if let Some(n) = names.iter().find(|n| fmt_of(model.gguf.info(n).unwrap().ty).is_ok_and(|x| x == f)) {
+            pick.push((f, (*n).clone()));
+        }
+    }
+    ensure!(pick.len() >= 2, "soa: need gate_up tensors of at least two IQ formats (found {})", pick.len());
+    ensure!(g.wave64, "soa: mmv6 needs wave64 subgroups");
+    let mut seed = 9817u64;
+    let mut fails = 0usize;
+    for (fmt, name) in pick {
+        let info = model.gguf.info(&name)?.clone();
+        let (k, rows) = (info.dims[0], info.dims[1]);
+        ensure!(info.dims.len() == 3 && k % 256 == 0, "soa: {name} is not a stacked superblock tensor");
+        let rb = info.row_bytes();
+        let canon_eb = rb * rows;
+        let all = model.gguf.bytes(&name)?;
+        ensure!(all.len() >= canon_eb * NEXP, "soa: {name} shorter than {NEXP} experts");
+        let src = &all[..canon_eb * NEXP];
+        let (sp, planed, eb) = match crate::model::soa_repack(fmt, &[k, rows, NEXP], src) {
+            Some(v) => v,
+            None => {
+                eprintln!("soa fmt {fmt:2} {name:34}: not exactly repackable (skipped)");
+                continue;
+            }
+        };
+        ensure!(eb == canon_eb, "soa: expert size {eb} != canonical {canon_eb}");
+        let wc = arena.alloc(g, canon_eb * NEXP + 64)?;
+        wc.write(0, src);
+        let ws = arena.alloc(g, eb * NEXP + 64)?;
+        ws.write(0, &planed);
+        let x: Vec<f32> = (0..k).map(|_| lcg(&mut seed)).collect();
+        let xs = arena.alloc(g, k * 4)?;
+        xs.write(0, &x);
+        let ids: Vec<u32> = (0..TOP_K as u32).map(|i| i % NEXP as u32).collect();
+        let idb = arena.alloc(g, 64)?;
+        idb.write(0, &ids);
+        let sc: Vec<f32> = (0..128).map(|i| 1.0 + i as f32 * 0.01).collect();
+        let scale = arena.alloc(g, 512)?;
+        scale.write(0, &sc);
+        let tick = arena.alloc(g, 256)?;
+        tick.write(0, &[1u32, 0, 1, 0]);
+        let ff = rows / 2;
+        let yc = arena.alloc(g, TOP_K * rows * 4)?;
+        let ys = arena.alloc(g, TOP_K * rows * 4)?;
+        // ---- decode: SITU 0/1 x TLDS 0/1 x WAVES 1/2/4/8
+        for situ in [0u32, 1] {
+            let m = if situ == 1 { ff } else { rows };
+            for wv in [1u32, 2, 4, 8] {
+                if 64 * wv > g.max_wg {
+                    continue;
+                }
+                for tlds in [false, true] {
+                    let spec = gpu::mmv6_spec_full(fmt, true, k, wv, Some(tlds), 0, 2, false, situ == 1);
+                    let grid = (rows.div_ceil(gpu::mmv6_rpw(fmt, k) * wv as usize) as u32, 1, TOP_K as u32);
+                    yc.write(0, &vec![0f32; TOP_K * rows]);
+                    ys.write(0, &vec![0f32; TOP_K * rows]);
+                    let mut rec = Rec::new(g, false)?;
+                    rec.begin(g, false)?;
+                    let pc = g.pipe("mmv6", &spec)?;
+                    let mut push = Push::new()
+                        .p(wc.addr).p(xs.addr).p(yc.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+                        .u(rb as u32).u(k as u32).u(m as u32).u(TOP_K as u32).u(k as u32).u(m as u32)
+                        .u(TOP_K as u32).u(canon_eb as u32).u(0).u(0).f(1.0).u(TOP_K as u32).p(tabs.addr);
+                    if situ == 1 {
+                        push = push.f(model.hp.situ_beta).f(model.hp.situ_lb);
+                    }
+                    rec.dispatch(g, &pc, &push, grid);
+                    let ps = g.pipe("mmv6", &gpu::mmv6_spec_soa(spec.clone(), true))?;
+                    let mut push = Push::new()
+                        .p(ws.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+                        .u(rb as u32).u(k as u32).u(m as u32).u(TOP_K as u32).u(k as u32).u(m as u32)
+                        .u(TOP_K as u32).u(eb as u32).u(0).u(0).f(1.0).u(TOP_K as u32).p(tabs.addr)
+                        .soa(Some(sp));
+                    if situ == 1 {
+                        push = push.f(model.hp.situ_beta).f(model.hp.situ_lb);
+                    }
+                    rec.dispatch(g, &ps, &push, grid);
+                    rec.end(g)?;
+                    let f = g.fence()?;
+                    gpu::submit(g, g.cq, rec.cb, f)?;
+                    gpu::wait(g, f, 0)?;
+                    unsafe { g.device.destroy_fence(f, None) };
+                    let a: Vec<f32> = yc.read(0, TOP_K * rows);
+                    let b: Vec<f32> = ys.read(0, TOP_K * rows);
+                    let bad = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                    let nonzero = a.iter().filter(|v| v.is_finite() && **v != 0.0).count();
+                    let ok = bad == 0 && nonzero >= TOP_K * m / 2 && b.iter().all(|v| v.is_finite());
+                    fails += !ok as usize;
+                    eprintln!(
+                        "soa     fmt {fmt:2} {name:34} mmv6 situ{situ} w{wv} t{}: {bad} bit-different, {nonzero} finite nonzero {}",
+                        tlds as u32,
+                        if ok { "ok" } else { "FAIL" }
+                    );
+                }
+            }
+        }
+        // ---- prefill: dense tiles over the same weight bytes (raw staging is row-local)
+        let nb = 8usize;
+        let xp: Vec<f32> = (0..nb * k).map(|_| lcg(&mut seed)).collect();
+        let xps = arena.alloc(g, xp.len() * 4)?;
+        xps.write(0, &xp);
+        let yr = rows * nb;
+        let yc = arena.alloc(g, yr * 4)?;
+        let ys = arena.alloc(g, yr * 4)?;
+        let ones = arena.alloc(g, 128)?;
+        ones.write(0, &vec![1f32; 32]);
+        // (label, spec without the SoA flag, tile rows). gemm2 decodes all four formats; gemm_mmq v4/v5 only
+        // carry an IQ3_XXS raw branch (mmq_fmt admits 9), which is exactly what the engine dispatches them for.
+        let mut arms: Vec<(&'static str, Vec<u32>, usize)> =
+            vec![("gemm2 RAW1", vec![fmt, 0, 16, 4, 16, 1, 1, 0, 8, 1, 0, 0], 128)];
+        if fmt == 9 {
+            arms.push(("mmq4 RAW1", vec![fmt, 0, 16, 4, 32, 1, 1, 1, 0, 0], 128));
+            arms.push(("mmq5 RAW1", vec![fmt, 0, 16, 4, 32, 1, 1, 1, 0, 0, 8], 128));
+            // wave 7 A256: RM = 4 -> TM = 64, TK = 64, RAW = 0 (the global SoA reads)
+            arms.push(("mmq5 A256", vec![9, 0, 16, 4, 64, 1, 1, 0, 0, 0, 4], 64));
+        }
+        for (label, base, tm) in arms {
+            let kern = if label.starts_with("gemm2") { "gemm2" } else { "gemm_mmq_v5" };
+            let spec = base.clone();
+            let mut spec_soa = base.clone();
+            spec_soa.push(1);
+            let (pc, ps) = match (g.pipe(kern, &spec), g.pipe(kern, &spec_soa)) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(e), _) | (_, Err(e)) => {
+                    eprintln!("soa     fmt {fmt:2} {name:34} {label}: pipeline {e} (skipped)");
+                    continue;
+                }
+            };
+            let grid = (rows.div_ceil(tm) as u32, nb.div_ceil(64) as u32, 1);
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let mk = |w: &gpu::Slice, y: &gpu::Slice, s: Option<crate::model::Soa>| {
+                Push::new()
+                    .p(w.addr).p(xps.addr).p(y.addr).p(tick.addr).p(xps.addr).p(xps.addr)
+                    .p(ones.addr).p(tabs.addr)
+                    .u(rb as u32).u(k as u32).u(rows as u32).u(nb as u32).u(k as u32).u(rows as u32)
+                    .u(eb as u32).u(1).u(0)
+                    .soa(s)
+            };
+            let push = mk(&wc, &yc, None);
+            rec.dispatch(g, &pc, &push, grid);
+            let push = mk(&ws, &ys, Some(sp));
+            rec.dispatch(g, &ps, &push, grid);
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe { g.device.destroy_fence(f, None) };
+            let a: Vec<f32> = yc.read(0, yr);
+            let b: Vec<f32> = ys.read(0, yr);
+            let bad = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            let nonzero = a.iter().filter(|v| v.is_finite() && **v != 0.0).count();
+            let ok = bad == 0 && nonzero >= yr / 2 && b.iter().all(|v| v.is_finite());
+            fails += !ok as usize;
+            eprintln!("soa     fmt {fmt:2} {name:34} prefill {label}: {bad} bit-different, {nonzero} finite nonzero {}", if ok { "ok" } else { "FAIL" });
+        }
+    }
+    Ok(fails)
+}
+
 /// topk.comp (L-005): the two-stage exact top-32 per output row against a CPU reference (value desc, ties by lower
 /// id, NaN last), on synthetic vocab-shaped rows: a tie-dense row (all top-32 places are equal-valued ties, two
 /// clusters landing in different stage-1 slices) and a row whose highest values are NaN.
@@ -900,6 +1072,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     // SiTU epilogue fusion: unfused mmv6 + situ vs fused mmv6 SITU = 1 (filter: situ_fuse)
     if filter.is_empty() || filter == "situ_fuse" {
         fails += situ_fuse_check(&g, &mut arena, &tabs, model)?;
+    }
+    // load-time SoA repack of ffn_gate_up_exps: canonical vs plane layout, decode + prefill (filter: soa)
+    if filter.is_empty() || filter == "soa" {
+        fails += soa_check(&g, &mut arena, &tabs, model)?;
     }
     // P5 bit-exact MoE weight dedup: router_dedup + mmv6_moe_dedup vs router + mmv6 (filter: moe_dedup)
     if filter.is_empty() || filter == "moe_dedup" {
@@ -1948,7 +2124,22 @@ pub fn bench(model: &Model, device: &str) -> Result<()> {
         let eb = if moe { rb * m } else { 0 };
         let pairs = if moe { 8u32 } else { 1 };
         let bytes = rb * m * pairs as usize;
-        let mut variants: Vec<(String, &'static str, Vec<u32>, usize)> = vec![("mmv".into(), "mmv", vec![fmt, 1, moe as u32, 0], m)];
+        // SoA twin of the gate_up tensor (CHERRY_GATE_UP_SOA arm of the engine): the plane layout is benchmarked
+        // on the SAME bytes/pool so the A/B isolates the load structure, not the data
+        let soa = if moe && (6..=9).contains(&fmt) && info.dims.len() == 3 {
+            crate::model::soa_repack(fmt, &[k, m, info.dims[2]], data)
+        } else {
+            None
+        };
+        let wsoa = match &soa {
+            Some((_, planed, _)) => {
+                let s = host.alloc(&g, planed.len() + 64)?;
+                s.write(0, planed);
+                Some(s)
+            }
+            None => None,
+        };
+        let mut variants: Vec<(String, &'static str, Vec<u32>, usize, u32)> = vec![("mmv".into(), "mmv", vec![fmt, 1, moe as u32, 0], m, 0)];
         for r in [4u32, 8, 16, 32] {
             let rw = ((rb + 7) / 4) as u32;
             if r as usize * rw as usize > 8192 {
@@ -1959,19 +2150,19 @@ pub fn bench(model: &Model, device: &str) -> Result<()> {
             }
             for bw in [0u32, 1, 2, 3] {
                 let tag = ["", " raw", " notab", " constx"][bw as usize];
-                variants.push((format!("mmv3 R{r}{tag}"), "mmv3", vec![fmt, 1, moe as u32, r, rw, 1, 0, bw], m.div_ceil(r as usize)));
+                variants.push((format!("mmv3 R{r}{tag}"), "mmv3", vec![fmt, 1, moe as u32, r, rw, 1, 0, bw], m.div_ceil(r as usize), 0));
                 if bw == 0 {
                     let kx = if k * 4 <= 18 * 1024 { k as u32 } else { 0 };
-                    variants.push((format!("mmv3 R{r} xlds"), "mmv3", vec![fmt, 1, moe as u32, r, rw, 1, kx, 0], m.div_ceil(r as usize)));
+                    variants.push((format!("mmv3 R{r} xlds"), "mmv3", vec![fmt, 1, moe as u32, r, rw, 1, kx, 0], m.div_ceil(r as usize), 0));
                 }
             }
         }
         for r in [8u32, 16] {
             let sp = gpu::mmv4_spec(rb, k, r as usize);
             if (sp[0] * sp[1]) as usize * 4 <= 28 * 1024 && sp[2] <= 4 {
-                variants.push((format!("mmv4 R{r}"), "mmv4", vec![fmt, moe as u32, sp[0], sp[1], sp[2], 0], m.div_ceil(r as usize)));
+                variants.push((format!("mmv4 R{r}"), "mmv4", vec![fmt, moe as u32, sp[0], sp[1], sp[2], 0], m.div_ceil(r as usize), 0));
                 for npw in [72u32, 144, 288] {
-                    variants.push((format!("mmv4p R{r} W{npw}"), "mmv4p", vec![fmt, moe as u32, sp[0], sp[1], sp[2], 1], npw as usize));
+                    variants.push((format!("mmv4p R{r} W{npw}"), "mmv4p", vec![fmt, moe as u32, sp[0], sp[1], sp[2], 1], npw as usize, 0));
                 }
             }
         }
@@ -1980,22 +2171,36 @@ pub fn bench(model: &Model, device: &str) -> Result<()> {
                 let mut sp = gpu::mmv6_spec(fmt, moe, k, wv);
                 sp[7] = sg;
                 sp[9] = ko;
-                variants.push((format!("mmv6 w{wv} s{sg} ko{ko}"), "mmv6", sp, m.div_ceil(gpu::mmv6_rpw(fmt, k) * wv as usize)));
+                variants.push((format!("mmv6 w{wv} s{sg} ko{ko}"), "mmv6", sp, m.div_ceil(gpu::mmv6_rpw(fmt, k) * wv as usize), 0));
             }
         }
         if !moe && gpu::mmv7_fmt(fmt) && k % 256 == 0 {
             for wv in [1u32, 2, 4, 8] {
-                variants.push((format!("mmv7 nb4 w{wv}"), "mmv7", gpu::mmv7_spec(fmt, 4, k, wv), m.div_ceil(8 * wv as usize)));
+                variants.push((format!("mmv7 nb4 w{wv}"), "mmv7", gpu::mmv7_spec(fmt, 4, k, wv), m.div_ceil(8 * wv as usize), 0));
             }
-            variants.push(("mmv nb4".into(), "mmv", vec![fmt, 4, 0, 0], m));
+            variants.push(("mmv nb4".into(), "mmv", vec![fmt, 4, 0, 0], m, 0));
+        }
+        if soa.is_some() {
+            // A/B arms on the plane layout: same waves / TLDS axes the tuner sweeps
+            for (wv, tlds_off, unr) in [(2u32, false, 1u32), (4, false, 1), (8, false, 1), (8, true, 1), (16, false, 1)] {
+                if 64 * wv > g.max_wg {
+                    continue;
+                }
+                let sp = gpu::mmv6_spec_soa(gpu::mmv6_spec_full(fmt, moe, k, wv, if tlds_off { Some(false) } else { None }, unr, 2, false, false), true);
+                let gx = m.div_ceil(gpu::mmv6_rpw(fmt, k) * wv as usize);
+                variants.push((format!("mmv6 soa w{wv} u{unr} t{}", (!tlds_off) as u32), "mmv6", sp, gx, 1));
+            }
         }
         variants.retain(|v| v.1 != "mmv3" || !v.0.contains(' ') || v.0.ends_with("R8") || v.0.ends_with("R16"));
-        for (label, kern, spec, wgs) in variants {
+        for (label, kern, spec, wgs, sa) in variants {
             let p = g.pipe(if kern == "mmv4p" { "mmv4" } else { kern }, &spec)?;
             let rows_n = if label.contains("nb4") { 4 } else { pairs };
+            let wa = if sa == 1 { wsoa.as_ref().map_or(w.addr, |s| s.addr) } else { w.addr };
+            let sp = if sa == 1 { soa.as_ref().map(|(p, _, _)| *p) } else { None };
             let push = Push::new()
-                .p(w.addr).p(x.addr).p(y.addr).p(tick.addr).p(ids.addr).p(ones.addr)
-                .u(rb as u32).u(k as u32).u(m as u32).u(rows_n).u(k as u32).u(m as u32).u(8).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr);
+                .p(wa).p(x.addr).p(y.addr).p(tick.addr).p(ids.addr).p(ones.addr)
+                .u(rb as u32).u(k as u32).u(m as u32).u(rows_n).u(k as u32).u(m as u32).u(8).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr)
+                .soa(sp);
             let mut rec = Rec::new(&g, false)?;
             let reps = 20;
             rec.begin(&g, true)?;
