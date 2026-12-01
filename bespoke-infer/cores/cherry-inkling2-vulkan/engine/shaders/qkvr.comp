@@ -2,7 +2,12 @@
 // Per row, in place: Q = clip(Q * qclip, thr) per head (x tau on full-attention layers), K = clip(K, thr),
 // V = rmsnorm(V) per head (no gain), R = clip(R * rclip, rthr) (x tau). clip: x * clamp(thr / (|x| + 1e-6), 0, 1).
 #include "common.glsl"
-layout(local_size_x = 64) in;
+// ROI #5b: constant_id 1 is the WORKGROUP SIZE (thread count), not the row count: 64 = one 64-lane
+// row, 256 = four rows (one wave64 subgroup each). Each subgroup reduces only its own row, so the
+// row arithmetic is identical to the 1-row build; `wg_sum` must NOT be used when ROWS > 1.
+layout(local_size_x_id = 1) in;
+layout(constant_id = 1) const uint WGS = 64u;
+const uint ROWS = WGS >> 6u;
 // ROI #20: KEYS/V-head arms may be compiled out (the conv_kv_fused arm performs them on the fused
 // path). Default 1 keeps every unfused / prefill / QSA / emu visit verbatim; KV = 0 kills only the
 // 24..39 branch, Q 0..23 and R 40..63 stay byte-identical. The spec word is part of the pipe key.
@@ -14,26 +19,35 @@ layout(push_constant, scalar) uniform P {
     uint emu;           // 1: emulate llama.cpp CPU flash attention (Q rounded through q8_0) for oracle calibration
     uint rot;           // 1: Hadamard-rotate q, k, v heads (low-bit KV; attn_merge rotates the output back)
 } p;
+uint lane() { return gl_LocalInvocationID.x & 63u; }
+// ROI #5b: with one row per workgroup `wg_sum` is the old reduction (gl_NumSubgroups == 1 -> subgroupAdd);
+// with four rows every 64-lane subgroup owns exactly one row, and a wave-local reduction cannot mix
+// them. `live` is uniform inside a subgroup, so a dead row never enters a barrier.
+float row_sum(float x, bool live) {
+    if (WGS == 64u) return wg_sum(x);
+    return subgroupAdd(x);
+}
 // head h (wave-wide), nd dims at a, optional per-dim scale; returns nothing, writes in place
-void clip_head(uint64_t a, uint nd, uint64_t sc, bool usesc, float thr, float mul) {
-    uint t = gl_LocalInvocationID.x;
+void clip_head(uint64_t a, uint nd, uint64_t sc, bool usesc, float thr, float mul, bool live) {
+    uint t = lane();
     float vals[2];
     float ss = 0.0;
     for (uint j = 0u; j < 2u; ++j) {
         uint i = t + 64u * j;
         float x = 0.0;
-        if (i < nd) { x = F32(a).v[i]; if (usesc) x *= F32(sc).v[i]; }
+        if (live && i < nd) { x = F32(a).v[i]; if (usesc) x *= F32(sc).v[i]; }
         vals[j] = x; ss += x * x;
     }
-    ss = wg_sum(ss);
+    ss = row_sum(ss, live);
     float nrm = sqrt(ss) + 1e-6;
     float f = clamp(thr / nrm, 0.0, 1.0);
-    for (uint j = 0u; j < 2u; ++j) { uint i = t + 64u * j; if (i < nd) F32(a).v[i] = vals[j] * f * mul; }
+    for (uint j = 0u; j < 2u; ++j) { uint i = t + 64u * j; if (live && i < nd) F32(a).v[i] = vals[j] * f * mul; }
 }
 // normalized Walsh-Hadamard transform of a 128-dim head held as (x0 = dim t, x1 = dim t + 64) by 64 lanes
-void fwht(uint64_t a) {
-    uint t = gl_LocalInvocationID.x;
-    float x0 = F32(a).v[t], x1 = F32(a).v[t + 64u];
+void fwht(uint64_t a, bool live) {
+    uint t = lane();
+    float x0 = live ? F32(a).v[t] : 0.0;
+    float x1 = live ? F32(a).v[t + 64u] : 0.0;
     float s0 = x0 + x1, s1 = x0 - x1;
     x0 = s0; x1 = s1;
     for (uint st = 32u; st > 0u; st >>= 1) {
@@ -43,23 +57,27 @@ void fwht(uint64_t a) {
         x1 = hi ? o1 - x1 : x1 + o1;
     }
     const float nrm = 0.08838834764831845;   // 1 / sqrt(128)
-    F32(a).v[t] = x0 * nrm; F32(a).v[t + 64u] = x1 * nrm;
+    if (live) { F32(a).v[t] = x0 * nrm; F32(a).v[t + 64u] = x1 * nrm; }
 }
 
 void main() {
-    uint row = gl_WorkGroupID.x;
-    if (row >= tick_n(p.tick)) return;
+    // ROI #5b: four rows per workgroup; row r is the 64-lane subgroup (t >> 6). The last workgroup may
+    // hold 1..3 rows: every lane stays on the same path (no early return before a barrier) and the
+    // dead rows guard their loads / stores instead.
+    uint row = gl_WorkGroupID.x * ROWS + (gl_LocalInvocationID.x >> 6u);
+    bool live = row < tick_n(p.tick);
+    if (WGS == 64u && !live) return;   // 1-row grid is exact: a uniform workgroup exit
     uint head = gl_WorkGroupID.y;   // 0..23 Q, 24..31 K, 32..39 V, 40..63 R
     float tau = 1.0;
-    if (p.full != 0u) {
+    if (p.full != 0u && live) {
         float pos = float(row_pos(p.tick, row));
         tau = 1.0 + p.alpha * log(max((pos + 1.0) / p.floor_, 1.0));
     }
-    uint t = gl_LocalInvocationID.x;
+    uint t = lane();
     if (head < 24u) {
         uint64_t qa = p.q + uint64_t(row * 3072u + head * 128u) * 4u;
-        clip_head(qa, 128u, p.qclip + head * 128u * 4u, true, p.thr, tau);
-        if ((p.rot & 1u) != 0u) { barrier(); fwht(qa); }
+        clip_head(qa, 128u, p.qclip + head * 128u * 4u, true, p.thr, tau, live);
+        if ((p.rot & 1u) != 0u) { barrier(); fwht(qa, live); }
         if (p.emu != 0u) {
             barrier();
             // q8_0 round trip per 32 dims (d = amax/127 stored as f16)
@@ -74,18 +92,18 @@ void main() {
         }
     } else if (KV != 0u && head < 40u) {
         if (head < 32u) {
-            clip_head(p.k + uint64_t(row * 1024u + (head - 24u) * 128u) * 4u, 128u, p.qclip, false, p.thr, 1.0);
-            if ((p.rot & 2u) != 0u) { barrier(); fwht(p.k + uint64_t(row * 1024u + (head - 24u) * 128u) * 4u); }
+            clip_head(p.k + uint64_t(row * 1024u + (head - 24u) * 128u) * 4u, 128u, p.qclip, false, p.thr, 1.0, live);
+            if ((p.rot & 2u) != 0u) { barrier(); fwht(p.k + uint64_t(row * 1024u + (head - 24u) * 128u) * 4u, live); }
         } else {
             uint64_t a = p.v + uint64_t(row * 1024u + (head - 32u) * 128u) * 4u;
-            float x0 = F32(a).v[t], x1 = F32(a).v[t + 64u];
-            float ss = wg_sum(x0 * x0 + x1 * x1);
+            float x0 = live ? F32(a).v[t] : 0.0, x1 = live ? F32(a).v[t + 64u] : 0.0;
+            float ss = row_sum(x0 * x0 + x1 * x1, live);
             float s = 1.0 / sqrt(ss / 128.0 + p.eps);
-            F32(a).v[t] = x0 * s; F32(a).v[t + 64u] = x1 * s;
-            if ((p.rot & 4u) != 0u) { barrier(); fwht(a); }
+            if (live) { F32(a).v[t] = x0 * s; F32(a).v[t + 64u] = x1 * s; }
+            if ((p.rot & 4u) != 0u) { barrier(); fwht(a, live); }
         }
     } else if (head >= 40u) {
         uint h = head - 40u;
-        clip_head(p.r + uint64_t(row * 384u + h * 16u) * 4u, 16u, p.rclip + h * 16u * 4u, true, p.rthr, tau);
+        clip_head(p.r + uint64_t(row * 384u + h * 16u) * 4u, 16u, p.rclip + h * 16u * 4u, true, p.rthr, tau, live);
     }
 }

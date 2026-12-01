@@ -21,10 +21,14 @@ layout(push_constant, scalar) uniform P {
     uint nmax, kind, slot, nsw, ring;
     uint window, extent, which, tail_cap, tslot, tres;
     float scale;
+    uint64_t k, v;   // ROI #7: f32 K / V rows for the SRC32 batch branch (dead otherwise)
 } p;
 #define RT 21u
 #define KB 16u
 layout(constant_id = 4) const uint FP16 = 0u;   // L-020a5: f16 K / V staging + f32-accumulator dots (ids 0..3: kv.glsl)
+// ROI #7: read the f32 k/v rows for in-batch keys instead of the f16 batch cells (only armed on plain
+// prefill; verify keeps the fmt-7 batch cells). id 5 does not collide with FP16 (id 4).
+layout(constant_id = 5) const uint SRC32 = 0u;
 // 128 dims as 4 slices of 8 vec4, slice stride 9 vec4: the 4 lanes of a query read different banks.
 // v2: the FP32 staging exists only for FP16 = 0 (its reads / writes are compile-time dead otherwise),
 // so the FP16 build's LDS drops to ~16.5 KiB -> 3 WG/CU instead of 1.
@@ -185,7 +189,16 @@ void main() {
                             cap = p.nmax; ci = r0 + (kpos - base);
                             fmt = kv_fmt_bb(kv);
                         }
-                        kv_row8(fmt, bat_data_f(plane, cap, fmt, g, ci), bat_scale_f(plane, cap, fmt, g, ci), l8, v);
+                        if (SRC32 != 0u && kpos >= sealed) {
+                            // ROI #7: the f32 row (the f16 batch cell was never written). Slice l8
+                            // covers dims [8*l8, 8*l8 + 8) of head g, exactly kv_row8's mapping; the
+                            // row is the RUN-relative in-batch row ci, not the tile row.
+                            uint64_t fs = (kv == 0u ? p.k : p.v)
+                                + (uint64_t(ci) * 1024u + uint64_t(g) * 128u + uint64_t(l8) * 8u) * 4ul;
+                            for (uint e2 = 0u; e2 < 8u; ++e2) v[e2] = F32(fs + uint64_t(e2) * 4ul).v[0];
+                        } else {
+                            kv_row8(fmt, bat_data_f(plane, cap, fmt, g, ci), bat_scale_f(plane, cap, fmt, g, ci), l8, v);
+                        }
                     }
                 }
                 if (FP16 == 0u) {   // v2: the FP32 staging writes only exist in the FP32 build

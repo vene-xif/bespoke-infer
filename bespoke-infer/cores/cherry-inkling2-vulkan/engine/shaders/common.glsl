@@ -57,7 +57,12 @@ float f16_at(uint64_t a) { return unpackHalf2x16(uint(U16(a).v[0])).x; }
 
 // Workgroup-wide reductions that work for any subgroup size (wave64 on GCN: one subgroup per 64 threads; llvmpipe
 // for CPU-side correctness runs has 8). Must be called in uniform control flow.
+// WG_RED_SPEC (attn_merge): the C1 single-chunk pipeline never calls these, so its scratch is one element.
+#ifdef WG_RED_SPEC
+shared float wg_red[C1 == 0u ? 128u : 1u];
+#else
 shared float wg_red[128];
+#endif
 float wg_sum(float x) {
     float s = subgroupAdd(x);
     if (gl_NumSubgroups == 1u) return s;

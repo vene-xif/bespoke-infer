@@ -2,9 +2,15 @@
 // Copy the batch K/V rows into the cache: pool pages for full-attention slots (never dispatched for a KVarN
 // pool format: those cells are written by kvarn_seal from the bf16 tail), rings for sliding-window slots.
 #include "kv.glsl"
+#include "kvq_shared.glsl"
 layout(local_size_x = 64) in;
+// ROI #7: 1 = the f32 k/v rows are the source (the f16 batch cells were never written). The
+// destination cell is the one the addressing/copy path already uses (the batch/ring format for
+// rings, the pool format for paged slots, equal for non-KVarN pools by KvFmt::spec).
+layout(constant_id = 4) const uint SRC32 = 0u;
 layout(push_constant, scalar) uniform P {
     uint64_t bkv, base, tick, page_bytes, slot_off;
+    uint64_t k, v;   // ROI #7: f32 source rows (dead when SRC32 = 0)
     uint nmax, kind, slot, nsw, ring;
 } p;
 void main() {
@@ -15,6 +21,19 @@ void main() {
     uint64_t pt = row_pt(p.tick, r);
     uint rs = row_ring(p.tick, r);
     for (uint kv = 0u; kv < 2u; ++kv) {
+        if (SRC32 != 0u) {
+            // quantize from f32: 32 threads per plane = 8 kv heads x 4 sub-blocks (kvq.comp's split)
+            if ((gl_LocalInvocationID.x >> 5) != kv) continue;
+            uint fmt = kv_fmt_bb(kv);   // the destination format the cell addressing uses
+            if (kvn_fmt(fmt)) continue; // KVarN cells are sealed from the tail; never write them here
+            uint u = gl_LocalInvocationID.x & 31u;
+            uint kvh = (u >> 2) & 7u, blk = u & 3u;
+            uint64_t dp; uint cap, idx;
+            cache_loc(c, pt, rs, kv, pos, dp, cap, idx);
+            F32 src = F32((kv == 0u ? p.k : p.v) + (uint64_t(r) * 1024u + uint64_t(kvh) * 128u + uint64_t(blk) * 32u) * 4ul);
+            kv_quant32(fmt, src, blk, bat_data_f(dp, cap, fmt, kvh, idx), bat_scale_f(dp, cap, fmt, kvh, idx));
+            continue;
+        }
         uint fmt = kv == 0u ? KVB : VVB;   // the batch planes carry the batch formats
         uint dw = kv_cell(fmt) / 4u;       // words per head row: data then the scale words
         uint64_t sp = batch_plane(p.bkv, p.nmax, kv);

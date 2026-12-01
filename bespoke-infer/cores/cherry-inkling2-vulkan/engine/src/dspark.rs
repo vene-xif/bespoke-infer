@@ -743,8 +743,8 @@ impl Draft {
     /// 3 layer0 norm-rope + attention, 4 layer0 output + FFN, 5 layers 1..2 + final norm, 6 chain steps, 7 readback copy.
     pub fn record_range(&self, c: &Card, hp: &crate::model::Hp, emu: bool, rec: &mut Rec, w: usize, a: u32, b: u32, dev: bool) -> Result<()> {
         let g = &c.g;
-        let k8 = K { emu, c, hp, tick: self.dtick.addr, n: DBLOCK, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false, qsa_union: false, qsa_union8: false, arms: 0, runs1: true };
-        let ko = K { emu, c, hp, tick: self.otick.addr, n: 1, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false, qsa_union: false, qsa_union8: false, arms: 0, runs1: true };
+        let k8 = K { emu, c, hp, tick: self.dtick.addr, n: DBLOCK, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false, qsa_union: false, qsa_union8: false, arms: 0, runs1: true, nrun: 1, chunk_keyed: false };
+        let ko = K { emu, c, hp, tick: self.otick.addr, n: 1, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false, qsa_union: false, qsa_union8: false, arms: 0, runs1: true, nrun: 1, chunk_keyed: false };
         if dev && a <= 1 && 1 < b {
             // H0: anchor row = gain * rmsnorm(dequant(token_embd[ctl.anchor])) -> cur[0].
             // Written before the chain consumes cur; no host embed_row / scalar rmsnorm round-trip.
@@ -865,7 +865,7 @@ impl Draft {
     /// spec_ctl / dtick / sel_ctl so the same CB replays for every round and width.
     fn record_dflash2(&self, c: &Card, hp: &crate::model::Hp, emu: bool, rec: &mut Rec) -> Result<()> {
         let g = &c.g;
-        let k8 = K { emu, c, hp, tick: self.dtick.addr, n: DBLOCK, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false, qsa_union: false, qsa_union8: false, arms: 0, runs1: true };
+        let k8 = K { emu, c, hp, tick: self.dtick.addr, n: DBLOCK, multi: false, spec: 0, maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false, qsa_union: false, qsa_union8: false, arms: 0, runs1: true, nrun: 1, chunk_keyed: false };
         // Rewind the TARGET model's 48-layer conv states after partial acceptance (same as DSpark group 0).
         self.rewind(c, rec, g)?;
         // MODE 3: row 0 = norm(anchor embedding), rows 1..7 = the constant mask embedding.

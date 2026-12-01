@@ -284,6 +284,12 @@ enum Cmd {
         /// steps excluded from the average (replay-record + clock ramp)
         #[arg(long, default_value_t = 4)]
         warm: usize,
+        /// rows in the decode microbatch (distinct sequences; 1/4/8 gate)
+        #[arg(long, default_value_t = 1)]
+        rows: usize,
+        /// optional raw f32 logits dump for paired bit-identity comparison
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -1039,26 +1045,43 @@ fn main() -> Result<()> {
             f.flush()?;
             eprintln!("dumped {nt} tokens x {TAP_DIM} f32 to {} in {:.1}s", out.display(), t0.elapsed().as_secs_f64());
         }
-        Cmd::BenchRam { depth, steps, warm } => {
+        Cmd::BenchRam { depth, steps, warm, rows, out } => {
             anyhow::ensure!(warm < steps, "--warm {warm} must be < --steps {steps}");
-            let mut e = Engine::new(&cli.model, &cli.device, 2, cli.pool_pages)?;
+            anyhow::ensure!((1..=8).contains(&rows), "--rows must be 1..=8 (got {rows})");
+            let mut e = Engine::new(&cli.model, &cli.device, rows.max(2), cli.pool_pages)?;
             anyhow::ensure!(e.qsa_enabled(), "bench-ram needs --qsa <indexer>: only masked passes can read a host pool");
             let pages = depth.div_ceil(256) + 1;
-            anyhow::ensure!(pages <= 2048, "bench depth {depth} needs {pages} pages (limit 2048 x 256)");
-            e.set_pages(0, &(0..pages as u32).collect::<Vec<_>>());
-            // nothing to copy out: the whole context exists only as zero-filled host pages
-            e.qsa_ram_evict(0, pages)?;
-            e.qsa_advance(0, depth as u32);
-            // L-020a4: a KVarN recipe on a host pool needs the seal frontier pre-sealed (see
-            // `preseal_for_bench`): without it the decode reads its whole context from the tail ring
-            if e.card.kvf.kvarn() {
-                e.preseal_for_bench(0, depth as u32);
+            let total_pages = pages * rows;
+            anyhow::ensure!(total_pages <= 2048, "bench depth {depth} x {rows} rows needs {total_pages} pages (limit 2048 x 256)");
+            anyhow::ensure!(total_pages <= e.npages(), "bench depth {depth} x {rows} rows needs {total_pages} pages (pool has {})", e.npages());
+            e.qsa_ram_evict(0, total_pages)?;
+            for r in 0..rows {
+                // distinct page ranges keep every row on its own sequence, so `multi` stays false and the
+                // gate exercises the real decode (n, 24, 1) path for each row count.
+                e.set_pages(r, &((r * pages) as u32..((r + 1) * pages) as u32).collect::<Vec<_>>());
+                e.qsa_advance(r, depth as u32);
+                // L-020a4: a KVarN recipe on a host pool needs the seal frontier pre-sealed (see
+                // `preseal_for_bench`): without it the decode reads its whole context from the tail ring
+                if e.card.kvf.kvarn() {
+                    e.preseal_for_bench(r, depth as u32);
+                }
             }
+            let mut dump = Vec::new();
             let mut tavg = 0.0f64;
             for si in 0..steps {
                 let pos = (depth + si) as u32;
                 let t1 = std::time::Instant::now();
-                e.run(&Batch { rows: vec![(0usize, pos, 1000 + si as u32)], outs: vec![0], img_rows: vec![] })?;
+                let logits = e.run(&Batch {
+                    rows: (0..rows).map(|r| (r, pos, 1000 + si as u32 + r as u32)).collect(),
+                    outs: vec![0], img_rows: vec![],
+                })?;
+                if out.is_some() {
+                    for row in &logits {
+                        for &v in row {
+                            dump.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
                 // ROI #10-B proof: opt-in per-step trace for the 512-token re-record spike A/B.
                 if std::env::var("CHERRY_STEP_TRACE").is_ok_and(|v| v != "0") {
                     eprintln!("step {si} pos {pos} ms {:.3}", t1.elapsed().as_secs_f64() * 1e3);
@@ -1067,7 +1090,10 @@ fn main() -> Result<()> {
                     tavg += t1.elapsed().as_secs_f64();
                 }
             }
-            eprintln!("bench-ram {depth}: {} decode steps, {:.2} ms/step", steps - warm, tavg * 1e3 / (steps - warm) as f64);
+            if let Some(p) = out {
+                std::fs::write(&p, &dump).context("write --out")?;
+            }
+            eprintln!("bench-ram {depth} rows={rows}: {} decode steps, {:.2} ms/step", steps - warm, tavg * 1e3 / (steps - warm) as f64);
         }
         Cmd::SparseProbe { tokens, prompt, steps, chunk, modes, warm, ram_evict, out } => {
             use std::io::Write;

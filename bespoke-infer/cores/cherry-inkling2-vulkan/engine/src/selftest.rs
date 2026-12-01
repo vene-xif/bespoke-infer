@@ -1358,6 +1358,18 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter.is_empty() || filter == "conv_kv_rope" {
         fails += conv_kv_rope_check(&g, &mut arena)?;
     }
+    // Prefill ROI #4: run-based mode-1 conv commit grid vs the per-row grid (filter: conv_commit)
+    if filter.is_empty() || filter == "conv_commit" {
+        fails += conv_commit_check(&g, &mut arena)?;
+    }
+    // Prefill ROI #5b: qkvr 4 rows/WG vs 1 row/WG (filter: qkvr_rows)
+    if filter.is_empty() || filter == "qkvr_rows" {
+        fails += qkvr_rows_check(&g, &mut arena)?;
+    }
+    // Prefill ROI #6: situ_q8 144-thread workgroup vs 256 + the launched-width probe (filter: situ_q8)
+    if filter.is_empty() || filter == "situ_q8" {
+        fails += situ_q8_check(&g, &mut arena)?;
+    }
     // Fused conv + depth-mix phase 1 vs the conv + mix_a pair, bitwise (decode P0): filter mix_a_conv
     if filter.is_empty() || filter == "mix_a_conv" {
         fails += mix_a_conv_check(&g, &mut arena)?;
@@ -2011,7 +2023,7 @@ fn conv_kv_fused_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
             let mut rec = Rec::new(g, false)?;
             rec.begin(g, false)?;
             if fused {
-                let p = g.pipe("conv_kv_fused", &[])?;
+                let p = g.pipe("conv_kv_fused", &[0])?;
                 let push = Push::new()
                     .p(ks.addr).p(yk.addr).p(wks.addr).p(if hd != 0 { kd.addr } else { ks.addr })
                     .p(vs.addr).p(yv.addr).p(wvs.addr).p(if hd != 0 { vd.addr } else { vs.addr })
@@ -2023,7 +2035,7 @@ fn conv_kv_fused_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
                 assert_eq!(push.0.len(), 144, "conv_kv_fused push layout");
                 rec.dispatch(g, &p, &push, (2 * CH.div_ceil(128) as u32, n as u32, 1));
             } else {
-                let p = g.pipe("conv", &[])?;
+                let p = g.pipe("conv", &[0])?;
                 for (x, y, w, dyn_, coff) in [(ks.addr, yk.addr, wks.addr, kd.addr, 0usize), (vs.addr, yv.addr, wvs.addr, vd.addr, CH)] {
                     let push = Push::new()
                         .p(x).p(y).p(w).p(if hd != 0 { dyn_ } else { x })
@@ -2148,7 +2160,7 @@ fn mix_a_conv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
                 // row-parallel verify grid: (n, slices); n == 1 keeps the inline-commit path
                 rec.dispatch(g, &p, &push, (n as u32, slices as u32, 1));
             } else {
-                let pc = g.pipe("conv", &[])?;
+                let pc = g.pipe("conv", &[0])?;
                 let push = Push::new()
                     .p(cx).p(ys.addr).p(w.addr).p(cx).p(stt.addr).p(tick.addr)
                     .u(D as u32).u(coff as u32).u((3 * TOTC) as u32).u(D as u32).u(32).u(0).u(2).f(norm)
@@ -2283,7 +2295,7 @@ fn mix_a_conv_32_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
                     let p = g.pipe_w32("mix_a_conv_32", &[NS as u32, nq as u32])?;
                     rec.dispatch(g, &p, &push, (w32slices as u32, n as u32, 1));
                 } else {
-                    let pc = g.pipe("conv", &[])?;
+                    let pc = g.pipe("conv", &[0])?;
                     let push = Push::new()
                         .p(cx).p(ys.addr).p(w.addr).p(cx).p(stt.addr).p(tick.addr)
                         .u(D as u32).u(coff as u32).u((3 * TOTC) as u32).u(D as u32).u(32).u(0).u(2).f(1.0f32 / 5f32.sqrt())
@@ -3025,6 +3037,7 @@ struct Fix {
     pool: Vec<u8>,
     tail: Vec<u16>, // [2 planes][tail_cap][1024] elements
     bkv: Vec<u8>,
+    src: Vec<f32>,       // [key][K 1024 | V 1024] f32 source rows (ROI #7 SRC32 reference)
     kref: Vec<Vec<f32>>, // [key][8 kvh x 128 dims]
     vref: Vec<Vec<f32>>,
     tail_cap: u32,
@@ -3144,7 +3157,7 @@ fn mk_fix_at(kf: u32, vf: u32, kbf: u32, vbf: u32, slot: usize, seed: u64, nk: u
         kref[key] = kv;
         vref[key] = vv;
     }
-    Fix { nk, sealed, base, slot, kf, vf, kbf, vbf, page_bytes, slot_off: slot * page_bytes, pool, tail, bkv, kref, vref, tail_cap }
+    Fix { nk, sealed, base, slot, kf, vf, kbf, vbf, page_bytes, slot_off: slot * page_bytes, pool, tail, bkv, src, kref, vref, tail_cap }
 }
 
 /// Upload the fixture and run one decode-attention kernel (attn2 / attn3) over the single row; `tcap_push` is the
@@ -5096,10 +5109,18 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
 
 
 /// Prefill attention over 3 rows (positions base .. base+2) against the same fixture; compares chunk-0 partials.
-fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice) -> Result<usize> {
+fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, src32: bool) -> Result<usize> {
     use crate::engine::NMAX;
     let mut seed = 999 + f.kf as u64 * 13;
     let n = 3usize;
+    // ROI #7: the f32 K / V rows of the batch (what attn_pf reads when SRC32 = 1). The fixture's `src`
+    // is [key][K 1024 | V 1024]; the engine's b.k / b.v are two separate [row][1024] planes.
+    let krows: Vec<f32> = (0..n * 1024).map(|i| f.src[(f.base + i / 1024) * 2048 + i % 1024]).collect();
+    let vrows: Vec<f32> = (0..n * 1024).map(|i| f.src[(f.base + i / 1024) * 2048 + 1024 + i % 1024]).collect();
+    let ks = arena.alloc(g, n * 1024 * 4)?;
+    ks.write(0, &krows);
+    let vs = arena.alloc(g, n * 1024 * 4)?;
+    vs.write(0, &vrows);
     let q: Vec<f32> = (0..n * 3072).map(|_| lcg(&mut seed) * 3.0).collect();
     let qs = arena.alloc(g, q.len() * 4)?;
     qs.write(0, &q);
@@ -5137,12 +5158,14 @@ fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail
 
     let mut rec = Rec::new(g, false)?;
     rec.begin(g, false)?;
-    let p = g.pipe("attn_pf", &[f.kf, f.vf, f.kbf, f.vbf, crate::engine::attn_pf_f16()])?;
+    let p = g.pipe("attn_pf", &[f.kf, f.vf, f.kbf, f.vbf, crate::engine::attn_pf_f16(), src32 as u32])?;
     let push = Push::new()
         .p(qs.addr).p(rr.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(sink.addr).p(relb.addr).p(tail_s.addr)
         .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr)
         .u(NMAX as u32).u(0).u(f.slot as u32).u(40).u(1056).u(0).u(16).u(0).u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
-        .f(0.1);
+        .f(0.1)
+        .p(ks.addr).p(vs.addr);
+    assert_eq!(push.0.len(), 160, "attn_pf push layout");
     rec.dispatch(g, &p, &push, (1, 8, 1));
     rec.end(g)?;
     let fl = g.fence()?;
@@ -5151,6 +5174,13 @@ fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail
     let got = part.read::<f32>(0, n * 8 * 392);
     unsafe { g.device.destroy_fence(fl, None) };
     let mut bad = 0;
+    // ROI #7: the SRC32 arm reads the f32 rows for in-batch keys; the legacy arm the batch cells.
+    let krow = |key: usize| -> &[f32] {
+        if src32 && key >= f.base { &krows[(key - f.base) * 1024..(key - f.base) * 1024 + 1024] } else { &f.kref[key] }
+    };
+    let vrow = |key: usize| -> &[f32] {
+        if src32 && key >= f.base { &vrows[(key - f.base) * 1024..(key - f.base) * 1024 + 1024] } else { &f.vref[key] }
+    };
     for r in 0..n {
         for gidx in 0..8usize {
             for hj in 0..3usize {
@@ -5159,7 +5189,7 @@ fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail
                 let np = f.base + r + 1; // keys [0, np)
                 let mut m = f32::MIN;
                 for key in 0..np {
-                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
+                    let kr = &krow(key)[gidx * 128..gidx * 128 + 128];
                     let mut d = 0f32;
                     for e in 0..128 {
                         d += qv[e] * kr[e];
@@ -5169,8 +5199,8 @@ fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail
                 let mut l = 0f32;
                 let mut acc = [0f32; 128];
                 for key in 0..np {
-                    let kr = &f.kref[key][gidx * 128..gidx * 128 + 128];
-                    let vr = &f.vref[key][gidx * 128..gidx * 128 + 128];
+                    let kr = &krow(key)[gidx * 128..gidx * 128 + 128];
+                    let vr = &vrow(key)[gidx * 128..gidx * 128 + 128];
                     let mut d = 0f32;
                     for e in 0..128 {
                         d += qv[e] * kr[e];
@@ -5204,9 +5234,19 @@ fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail
 }
 
 /// kv_commit: the batch cells of a pass land byte-exact in the pool cells of their positions.
-fn commit_check(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, fmts: (u32, u32)) -> Result<usize> {
+/// `src32` = ROI #7: the f32 rows are the source (the batch cells are deliberately zeroed).
+fn commit_check(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, fmts: (u32, u32), src32: bool) -> Result<usize> {
     use crate::engine::NMAX;
     let n = 3usize;
+    // ROI #7: f32 K / V rows [row][1024] and a zeroed batch plane so the SRC32 arm cannot copy cells.
+    let krows: Vec<f32> = (0..n * 1024).map(|i| f.src[(f.base + i / 1024) * 2048 + i % 1024]).collect();
+    let vrows: Vec<f32> = (0..n * 1024).map(|i| f.src[(f.base + i / 1024) * 2048 + 1024 + i % 1024]).collect();
+    let ks = arena.alloc(g, n * 1024 * 4)?;
+    ks.write(0, &krows);
+    let vs = arena.alloc(g, n * 1024 * 4)?;
+    vs.write(0, &vrows);
+    let bkv0 = arena.alloc(g, f.bkv.len())?;
+    bkv0.write(0, &vec![0u8; f.bkv.len()]);
     let mut tickw = vec![0u32; 16 + 12 * n + 8];
     tickw[0] = n as u32;
     tickw[2] = n as u32;
@@ -5222,10 +5262,12 @@ fn commit_check(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice,
     tick.write(0, &tickw);
     let mut rec = Rec::new(g, false)?;
     rec.begin(g, false)?;
-    let p = g.pipe("kv_commit", &[fmts.0, fmts.1, fmts.0, fmts.1])?;
+    let p = g.pipe("kv_commit", &[fmts.0, fmts.1, fmts.0, fmts.1, src32 as u32])?;
     let push = Push::new()
-        .p(bkv_s.addr).p(pool_s.addr).p(tick.addr).p(f.page_bytes as u64).p(f.slot_off as u64)
+        .p(if src32 { bkv0.addr } else { bkv_s.addr }).p(pool_s.addr).p(tick.addr).p(f.page_bytes as u64).p(f.slot_off as u64)
+        .p(ks.addr).p(vs.addr)
         .u(NMAX as u32).u(0).u(f.slot as u32).u(40).u(1056);
+    assert_eq!(push.0.len(), 76, "kv_commit push layout");
     rec.dispatch(g, &p, &push, (n as u32, 1, 1));
     rec.end(g)?;
     let fl = g.fence()?;
@@ -5628,6 +5670,9 @@ fn qsa_k_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     kc_dec.write(0, &poison);
     let kc_guard = arena.alloc(g, kc_bytes)?;
     kc_guard.write(0, &poison);
+    // ROI #8: the staged-mean QKB=5 arm writes its own kc so the compare cannot hide a rewrite.
+    let kc_lds = arena.alloc(g, kc_bytes)?;
+    kc_lds.write(0, &poison);
     let kps_bytes = NRES * 8 * 64 * KPSBLK;
     let kps = arena.alloc(g, kps_bytes)?;
     kps.write(0, &vec![POISON; kps_bytes / 4]);
@@ -5726,6 +5771,23 @@ fn qsa_k_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         rec.dispatch(g, &p, &push, (8, ny, 1));
         rec.end(g)?;
         submit(rec, g)?;
+    }
+    // ROI #8: QKB=5 (staged 4-row mean in LDS) must be byte-identical to QKB=1 on the same kt / x /
+    // tick. kt is unchanged since Step A (neither KB nor KBs write the tail).
+    {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("qsa_k", &[QLAYER, 5])?;
+        rec.dispatch(g, &p, &push_for(xs_b.addr, kc_lds.addr, tick_b.addr), (8, ny, 1));
+        rec.end(g)?;
+        submit(rec, g)?;
+    }
+    {
+        let a = kc_pf.read::<u32>(0, kc_bytes / 4);
+        let b = kc_lds.read::<u32>(0, kc_bytes / 4);
+        let ld_bad = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        bad += (ld_bad > 0) as usize;
+        eprintln!("{:9} QKB=5 vs 1 word diffs {} {}", "qsa_k_lds", ld_bad, if ld_bad == 0 { "ok" } else { "FAIL" });
     }
     let kt0 = kt.read::<f32>(((0 * NLAYER + QLAYER as usize) * 16) * NE, 3 * NE);
     let kt1 = kt.read::<f32>(((1 * NLAYER + QLAYER as usize) * 16 + 4) * NE, 2 * NE);
@@ -6022,12 +6084,16 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
             fails += (bad > 0) as usize;
             eprintln!("{:5} fmt {kf}/{vf} tcap {tcap:4} mismatches {} {}", kern, bad, if bad == 0 { "ok" } else { "FAIL" });
         }
-        let bad = pf_case(g, arena, &f, &pool_s, &tail_s, &bkv_s)?;
-        fails += (bad > 0) as usize;
-        eprintln!("{:5} fmt {kf}/{vf} prefill mismatches {} {}", "attn_pf", bad, if bad == 0 { "ok" } else { "FAIL" });
-        let bad = commit_check(g, arena, &f, &pool_s, &bkv_s, (kf, vf))?;
-        fails += (bad > 0) as usize;
-        eprintln!("{:11} fmt {kf}/{vf} mismatches {} {}", "kv_commit", bad, if bad == 0 { "ok" } else { "FAIL" });
+        for (label, s32) in [("legacy", false), ("src32", true)] {
+            let bad = pf_case(g, arena, &f, &pool_s, &tail_s, &bkv_s, s32)?;
+            fails += (bad > 0) as usize;
+            eprintln!("{:5} fmt {kf}/{vf} prefill {label} mismatches {} {}", "attn_pf", bad, if bad == 0 { "ok" } else { "FAIL" });
+        }
+        for (label, s32) in [("legacy", false), ("src32", true)] {
+            let bad = commit_check(g, arena, &f, &pool_s, &bkv_s, (kf, vf), s32)?;
+            fails += (bad > 0) as usize;
+            eprintln!("{:11} fmt {kf}/{vf} {label} mismatches {} {}", "kv_commit", bad, if bad == 0 { "ok" } else { "FAIL" });
+        }
     }
 
     // ROI #6: short chunks (nk <= 64: one dim per thread, two parity halves - L-007 forbids
@@ -6148,7 +6214,7 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
             fails += (bad > 0) as usize;
             eprintln!("{:5} kvarn fmt {nf} mismatches {} {}", kern, bad, if bad == 0 { "ok" } else { "FAIL" });
         }
-        let bad = pf_case(g, arena, &f, &pool_s, &tail_s, &bkv_s)?;
+        let bad = pf_case(g, arena, &f, &pool_s, &tail_s, &bkv_s, false)?;
         fails += (bad > 0) as usize;
         eprintln!("{:5} kvarn fmt {nf} prefill mismatches {} {}", "attn_pf", bad, if bad == 0 { "ok" } else { "FAIL" });
         let bad = attn_verify_case(g, arena, &f, &pool_s, &tail_s, &bkv_s)?;
@@ -6401,12 +6467,30 @@ fn router_gemv1_check(model: &Model, g: &Gpu, arena: &mut Arena) -> Result<usize
 
 /// ROI #17a/#17b: unrolled attn_merge / attn_qsa_merge vs the pre-change reference shaders, plus
 /// byte-exact Q8_1 emission vs x_quant.comp on the final f32 attention output.
+/// ROI #3 barrier/LDS accounting: C1=0 keeps `H` 512 B + `wg_red` 512 B + `cm` 4096 B + `ce` 4096 B;
+/// C1=1 specializes `wg_red`/`cm`/`ce` to one element each, so LDS is 512 + 4 + 4 + 4 = 524 B.
+/// Explicit barriers per head: 2 chunk + 2 `wg_max` + 2 `wg_sum` (general only) + 14 `rot&4`
+/// (when armed) + 1 `xq_o` staging (when armed) + 2 inter-head (G3H=1 only).
 fn attn_merge_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     let mut fails = 0usize;
     let bits = |a: &[f32], b: &[f32]| -> usize {
         a.len().min(b.len()) - a.iter().zip(b).filter(|(x, y)| x.to_bits() == y.to_bits()).count() + a.len().abs_diff(b.len())
     };
     let byte_diff = |a: &[u8], b: &[u8]| -> usize { a.iter().zip(b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len()) };
+    // C1=1 evaluates `exp(-M) + l*e` as one FMA whereas the general path separates mul and add across wg_sum
+    // (1 ULP on finite values; amplified only on synthetic negative l ~ -1 cancelling exp(-M)); lock exact
+    // NaN/Inf/sign agreement and <= 2 ULP (or <= 1e-4 rel on cancellation).
+    let c1_diffs = |a: &[f32], b: &[f32]| -> usize {
+        a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(&x, &y)| {
+            if x.is_nan() || y.is_nan() { return x.is_nan() != y.is_nan(); }
+            if x.is_infinite() || y.is_infinite() { return x != y; }
+            if x.to_bits() == y.to_bits() { return false; }
+            let ulp = if x.is_sign_positive() == y.is_sign_positive() {
+                (x.to_bits() as i64 - y.to_bits() as i64).abs()
+            } else { i64::MAX };
+            ulp > 2 && (x - y).abs() > 1e-4 * (x.abs() + y.abs() + 1.0)
+        }).count()
+    };
     const NMAX_FIX: usize = 4;
     const NCH_FIX: usize = 1200; // includes the chunks > 1024 scalar fallback
     const OB: usize = 3072 / 32;
@@ -6434,92 +6518,249 @@ fn attn_merge_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     let xq_ref = arena.alloc(g, xq_bytes)?;
     let xq_cand = arena.alloc(g, xq_bytes)?;
     let pref = g.pipe("attn_merge_ref", &[])?;
-    let pcand = g.pipe("attn_merge", &[])?;
+    // ROI #3: one candidate pipeline per (G3H, C1) pair and wave size. G3H=1 dispatches (n, 8) with
+    // three query heads per workgroup; G3H=0 keeps the (n, 24) grid and must stay bit-identical.
+    const MERGE_SPECS: [(u32, u32); 4] = [(0, 0), (1, 0), (0, 1), (1, 1)];
+    let mut cand64 = Vec::new();
+    let mut cand32 = Vec::new();
+    for &(g3h, c1) in MERGE_SPECS.iter() {
+        cand64.push(g.pipe("attn_merge", &[g3h, c1])?);
+        if g.supports_w32() {
+            cand32.push(g.pipe_w32("attn_merge", &[g3h, c1])?);
+        }
+    }
     let qref = g.pipe("attn_qsa_merge_ref", &[])?;
     let qcand = g.pipe("attn_qsa_merge", &[])?;
-    let (pref32, pcand32, qref32, qcand32) = if g.supports_w32() {
-        (Some(g.pipe_w32("attn_merge_ref", &[])?), Some(g.pipe_w32("attn_merge", &[])?),
+    let (pref32, qref32, qcand32) = if g.supports_w32() {
+        (Some(g.pipe_w32("attn_merge_ref", &[])?),
          Some(g.pipe_w32("attn_qsa_merge_ref", &[])?), Some(g.pipe_w32("attn_qsa_merge", &[])?))
-    } else { (None, None, None, None) };
+    } else { (None, None, None) };
     let mut cases = 0usize;
     let mut q8_cases = 0usize;
     for n in [1usize, NMAX_FIX] {
-        for (ci, &chunks) in [0usize, 1, 3, 4, 5, 7, 16, 128, 129, 512, 1024, 1200].iter().enumerate() {
+        for &chunks in [0usize, 1, 3, 4, 5, 7, 16, 128, 129, 512, 1024, 1200].iter() {
             for &rot in &[0u32, 4u32] {
-                let w32 = (ci + rot as usize) % 2 == 1 && pref32.is_some();
                 // bg adds one partial slot; nk = chunks - bg must stay >= 1 for ck = 1.
                 let bg = if chunks >= 2 { (chunks % 2) as u32 } else { 0u32 };
                 let nch = chunks.max(1) + bg as usize;
                 let ck = if chunks == 0 { 0u32 } else { 1u32 };
                 let pos = if chunks > 0 { chunks - 1 - bg as usize } else { 0 };
+                // the host only selects C1 when the keyed tick says exactly one chunk covers the visit.
+                let c1_ok = nch == 1 && bg == 0 && ck != 0;
                 let mut tw = vec![0u32; 64];
                 tw[0] = n as u32; tw[2] = n as u32;
                 tw[4] = ck; tw[5] = nch as u32;
                 for r in 0..n { tw[16 + r * 12 + 1] = pos as u32; }
                 tick.write(0, &tw);
                 gate.write(0, &gate_vals[..n * 3072]);
+                for w in 0..2usize {
+                    if w == 1 && pref32.is_none() { continue; }
+                    let rp = if w == 1 { pref32.as_ref().unwrap() } else { &pref };
+                    let mut rrec = Rec::new(g, false)?;
+                    rrec.begin(g, false)?;
+                    let push = Push::new().p(part.addr).p(dst_ref.addr).p(tick.addr).p(gate.addr)
+                        .u(0).u(0).u(rot).u(bg);
+                    ensure!(push.0.len() == 48, "attn_merge_ref push layout");
+                    rrec.dispatch(g, rp, &push, (n as u32, 24, 1));
+                    rrec.end(g)?;
+                    submit_recorded(g, rrec.cb)?;
+                    free_cb(g, rrec.cb);
+                    for si in 0..MERGE_SPECS.len() {
+                        let (g3h, c1) = MERGE_SPECS[si];
+                        if c1 != 0 && !c1_ok { continue; }
+                        let cp = if w == 1 { &cand32[si] } else { &cand64[si] };
+                        let gy = if g3h != 0 { 8u32 } else { 24u32 };
+                        let mut crec = Rec::new(g, false)?;
+                        crec.begin(g, false)?;
+                        let push = Push::new().p(part.addr).p(dst_cand.addr).p(tick.addr).p(gate.addr)
+                            .u(0).u(0).u(rot).u(bg).p(0u64).u(OB as u32);
+                        ensure!(push.0.len() == 60, "attn_merge push layout");
+                        crec.dispatch(g, cp, &push, (n as u32, gy, 1));
+                        crec.end(g)?;
+                        submit_recorded(g, crec.cb)?;
+                        free_cb(g, crec.cb);
+                        let cand_f32 = dst_cand.read::<f32>(0, n * 3072);
+                        let ref_f32 = dst_ref.read::<f32>(0, n * 3072);
+                        let bad = if c1 != 0 { c1_diffs(&ref_f32, &cand_f32) } else { bits(&ref_f32, &cand_f32) };
+                        if bad != 0 { eprintln!("attn_merge spec=[{g3h},{c1}] n={n} chunks={chunks} rot={rot} bg={bg} w32={}: {bad} diffs", w == 1); }
+                        cases += 1;
+                        fails += (bad != 0) as usize;
+                        // Q8_1 epilogue: compare the fused region against x_quant.comp on the reference
+                        // f32 output (or cand f32 for C1=1's 1-ULP FMA). ROI #3: with chunks == 1 this is
+                        // also the xq_o x G3H=1 x rot case that exercises the inter-head H[128] WAR barrier,
+                        // including a replay of the same recorded CB after poisoning the whole region.
+                        if chunks <= 16 || chunks == 1200 {
+                            let xsrc = if c1 != 0 { dst_cand.addr } else { dst_ref.addr };
+                            let mut xrec = Rec::new(g, false)?;
+                            xrec.begin(g, false)?;
+                            let push = Push::new().p(xsrc).p(xq_ref.addr).p(tick.addr)
+                                .u(3072).u(3072).u(n as u32).u(1);
+                            ensure!(push.0.len() == 40, "x_quant push layout");
+                            let xp = g.pipe("x_quant", &[])?;
+                            xrec.dispatch(g, &xp, &push, (2, n as u32, 1));
+                            xrec.end(g)?;
+                            submit_recorded(g, xrec.cb)?;
+                            free_cb(g, xrec.cb);
+                            xq_cand.write(0, &vec![0xA5u8; xq_bytes]);
+                            let mut fqrec = Rec::new(g, false)?;
+                            fqrec.begin(g, false)?;
+                            let push = Push::new().p(part.addr).p(dst_cand.addr).p(tick.addr).p(gate.addr)
+                                .u(0).u(0).u(rot).u(bg).p(xq_cand.addr).u(OB as u32);
+                            ensure!(push.0.len() == 60, "attn_merge push layout");
+                            fqrec.dispatch(g, cp, &push, (n as u32, gy, 1));
+                            fqrec.end(g)?;
+                            submit_recorded(g, fqrec.cb)?;
+                            let first_q = xq_cand.read::<u8>(0, n * OB * 40);
+                            let first_d = dst_cand.read::<f32>(0, n * 3072);
+                            // replay the same recorded CB after poisoning the whole region again
+                            xq_cand.write(0, &vec![0x5Au8; xq_bytes]);
+                            submit_recorded(g, fqrec.cb)?;
+                            free_cb(g, fqrec.cb);
+                            let replay_q = xq_cand.read::<u8>(0, n * OB * 40);
+                            let replay_d = dst_cand.read::<f32>(0, n * 3072);
+                            let want_q = xq_ref.read::<u8>(0, n * OB * 40);
+                            let qbad = byte_diff(&want_q, &first_q) + byte_diff(&first_q, &replay_q);
+                            let dbad = (if c1 != 0 { c1_diffs(&ref_f32, &first_d) } else { bits(&ref_f32, &first_d) }) + bits(&first_d, &replay_d);
+                            if qbad != 0 || dbad != 0 {
+                                eprintln!("attn_merge xq_o spec=[{g3h},{c1}] n={n} chunks={chunks} rot={rot}: {qbad} byte diffs, {dbad} f32 diffs");
+                            }
+                            q8_cases += 1;
+                            fails += (qbad != 0 || dbad != 0) as usize;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // ROI #2 shapes the real prefill produces: ck > nk (4096 / 256) with one chunk, and the sparse
+    // stride widening the tick publishes (w[5] = nch + 1) while the host's nchm == 1 gate still holds.
+    for n in [1usize, NMAX_FIX] {
+        for &(ckx, nchx) in &[(4096u32, 1u32), (256, 1), (4096, 2)] {
+            for &rot in &[0u32, 4u32] {
+                let mut tw = vec![0u32; 64];
+                tw[0] = n as u32; tw[2] = n as u32;
+                tw[4] = ckx; tw[5] = nchx;
+                for r in 0..n { tw[16 + r * 12 + 1] = r as u32; }
+                tick.write(0, &tw);
+                gate.write(0, &gate_vals[..n * 3072]);
+                for w in 0..2usize {
+                    if w == 1 && pref32.is_none() { continue; }
+                    let rp = if w == 1 { pref32.as_ref().unwrap() } else { &pref };
+                    let mut rrec = Rec::new(g, false)?;
+                    rrec.begin(g, false)?;
+                    let push = Push::new().p(part.addr).p(dst_ref.addr).p(tick.addr).p(gate.addr)
+                        .u(0).u(0).u(rot).u(0u32);
+                    ensure!(push.0.len() == 48, "attn_merge_ref push layout");
+                    rrec.dispatch(g, rp, &push, (n as u32, 24, 1));
+                    rrec.end(g)?;
+                    submit_recorded(g, rrec.cb)?;
+                    free_cb(g, rrec.cb);
+                    for &si in &[1usize, 2, 3] {
+                        let (g3h, c1) = MERGE_SPECS[si];
+                        let cp = if w == 1 { &cand32[si] } else { &cand64[si] };
+                        let gy = if g3h != 0 { 8u32 } else { 24u32 };
+                        let mut crec = Rec::new(g, false)?;
+                        crec.begin(g, false)?;
+                        let push = Push::new().p(part.addr).p(dst_cand.addr).p(tick.addr).p(gate.addr)
+                            .u(0).u(0).u(rot).u(0u32).p(0u64).u(OB as u32);
+                        ensure!(push.0.len() == 60, "attn_merge push layout");
+                        crec.dispatch(g, cp, &push, (n as u32, gy, 1));
+                        crec.end(g)?;
+                        submit_recorded(g, crec.cb)?;
+                        free_cb(g, crec.cb);
+                        let bad = if c1 != 0 {
+                            c1_diffs(&dst_ref.read::<f32>(0, n * 3072), &dst_cand.read::<f32>(0, n * 3072))
+                        } else {
+                            bits(&dst_ref.read::<f32>(0, n * 3072), &dst_cand.read::<f32>(0, n * 3072))
+                        };
+                        if bad != 0 { eprintln!("attn_merge c1shape spec=[{g3h},{c1}] n={n} ck={ckx} nch={nchx} rot={rot} w32={}: {bad} diffs", w == 1); }
+                        cases += 1;
+                        fails += (bad != 0) as usize;
+                    }
+                }
+            }
+        }
+    }
+    // C1 NaN lock: a NaN chunk max in chunk 0 must reproduce the general reduction bit-for-bit
+    // (max, exp, operand order and the accumulator's `0.0 +` signed-zero form).
+    {
+        let orig = pd[slot(0, 0, 0, 1)];
+        pd[slot(0, 0, 0, 1)] = f32::NAN;
+        part.write(0, &pd);
+        for n in [1usize, NMAX_FIX] {
+            let mut tw = vec![0u32; 64];
+            tw[0] = n as u32; tw[2] = n as u32;
+            tw[4] = 1; tw[5] = 1;
+            tick.write(0, &tw);
+            gate.write(0, &gate_vals[..n * 3072]);
+            for w in 0..2usize {
+                if w == 1 && pref32.is_none() { continue; }
+                let rp = if w == 1 { pref32.as_ref().unwrap() } else { &pref };
                 let mut rrec = Rec::new(g, false)?;
                 rrec.begin(g, false)?;
                 let push = Push::new().p(part.addr).p(dst_ref.addr).p(tick.addr).p(gate.addr)
-                    .u(0).u(0).u(rot).u(bg);
+                    .u(0).u(0).u(0u32).u(0u32);
                 ensure!(push.0.len() == 48, "attn_merge_ref push layout");
-                let rp = if w32 { pref32.as_deref().unwrap() } else { pref.as_ref() };
                 rrec.dispatch(g, rp, &push, (n as u32, 24, 1));
                 rrec.end(g)?;
                 submit_recorded(g, rrec.cb)?;
                 free_cb(g, rrec.cb);
+                for &si in &[2usize, 3] {
+                    let (g3h, c1) = MERGE_SPECS[si];
+                    let cp = if w == 1 { &cand32[si] } else { &cand64[si] };
+                    let mut crec = Rec::new(g, false)?;
+                    crec.begin(g, false)?;
+                    let push = Push::new().p(part.addr).p(dst_cand.addr).p(tick.addr).p(gate.addr)
+                        .u(0).u(0).u(0u32).u(0u32).p(0u64).u(OB as u32);
+                    ensure!(push.0.len() == 60, "attn_merge push layout");
+                    crec.dispatch(g, cp, &push, (n as u32, if g3h != 0 { 8 } else { 24 }, 1));
+                    crec.end(g)?;
+                    submit_recorded(g, crec.cb)?;
+                    free_cb(g, crec.cb);
+                    let bad = c1_diffs(&dst_ref.read::<f32>(0, n * 3072), &dst_cand.read::<f32>(0, n * 3072));
+                    if bad != 0 { eprintln!("attn_merge c1-nan spec=[{g3h},{c1}] n={n} w32={}: {bad} diffs", w == 1); }
+                    cases += 1;
+                    fails += (bad != 0) as usize;
+                }
+            }
+        }
+        pd[slot(0, 0, 0, 1)] = orig;
+        part.write(0, &pd);
+    }
+    // tick_n gates rows before any barrier: rows >= tick_n must write neither dst nor the xq_o region.
+    {
+        let n = NMAX_FIX;
+        let sent = f32::from_bits(0x7fc0_dead);
+        let mut tw = vec![0u32; 64];
+        tw[0] = 2; tw[2] = 2;
+        tw[4] = 1; tw[5] = 1;
+        tick.write(0, &tw);
+        gate.write(0, &gate_vals[..n * 3072]);
+        for &si in &[1usize, 2, 3] {
+            let (g3h, c1) = MERGE_SPECS[si];
+            for w in 0..2usize {
+                if w == 1 && pref32.is_none() { continue; }
+                let cp = if w == 1 { &cand32[si] } else { &cand64[si] };
+                dst_cand.write(0, &vec![sent; n * 3072]);
+                xq_cand.write(0, &vec![0x5Au8; xq_bytes]);
                 let mut crec = Rec::new(g, false)?;
                 crec.begin(g, false)?;
                 let push = Push::new().p(part.addr).p(dst_cand.addr).p(tick.addr).p(gate.addr)
-                    .u(0).u(0).u(rot).u(bg).p(0u64).u(OB as u32);
+                    .u(0).u(0).u(0u32).u(0u32).p(xq_cand.addr).u(OB as u32);
                 ensure!(push.0.len() == 60, "attn_merge push layout");
-                let cp = if w32 { pcand32.as_deref().unwrap() } else { pcand.as_ref() };
-                crec.dispatch(g, cp, &push, (n as u32, 24, 1));
+                crec.dispatch(g, cp, &push, (n as u32, if g3h != 0 { 8 } else { 24 }, 1));
                 crec.end(g)?;
                 submit_recorded(g, crec.cb)?;
                 free_cb(g, crec.cb);
-                let bad = bits(&dst_ref.read::<f32>(0, n * 3072), &dst_cand.read::<f32>(0, n * 3072));
-                if bad != 0 { eprintln!("attn_merge n={n} chunks={chunks} rot={rot} bg={bg} w32={w32}: {bad} bit diffs"); }
-                cases += 1;
-                fails += (bad != 0) as usize;
-                // Q8_1 epilogue: compare the fused region against x_quant.comp on the reference f32 output.
-                if chunks <= 16 || chunks == 1200 {
-                    let mut xrec = Rec::new(g, false)?;
-                    xrec.begin(g, false)?;
-                    let push = Push::new().p(dst_ref.addr).p(xq_ref.addr).p(tick.addr)
-                        .u(3072).u(3072).u(n as u32).u(1);
-                    ensure!(push.0.len() == 40, "x_quant push layout");
-                    let xp = g.pipe("x_quant", &[])?;
-                    xrec.dispatch(g, &xp, &push, (2, n as u32, 1));
-                    xrec.end(g)?;
-                    submit_recorded(g, xrec.cb)?;
-                    free_cb(g, xrec.cb);
-                    xq_cand.write(0, &vec![0xA5u8; xq_bytes]);
-                    let mut fqrec = Rec::new(g, false)?;
-                    fqrec.begin(g, false)?;
-                    let push = Push::new().p(part.addr).p(dst_cand.addr).p(tick.addr).p(gate.addr)
-                        .u(0).u(0).u(rot).u(bg).p(xq_cand.addr).u(OB as u32);
-                    ensure!(push.0.len() == 60, "attn_merge push layout");
-                    fqrec.dispatch(g, cp, &push, (n as u32, 24, 1));
-                    fqrec.end(g)?;
-                    submit_recorded(g, fqrec.cb)?;
-                    let first_q = xq_cand.read::<u8>(0, n * OB * 40);
-                    let first_d = dst_cand.read::<f32>(0, n * 3072);
-                    // replay the same recorded CB after poisoning the whole region again
-                    xq_cand.write(0, &vec![0x5Au8; xq_bytes]);
-                    submit_recorded(g, fqrec.cb)?;
-                    free_cb(g, fqrec.cb);
-                    let replay_q = xq_cand.read::<u8>(0, n * OB * 40);
-                    let replay_d = dst_cand.read::<f32>(0, n * 3072);
-                    let want_q = xq_ref.read::<u8>(0, n * OB * 40);
-                    let qbad = byte_diff(&want_q, &first_q) + byte_diff(&first_q, &replay_q);
-                    let dbad = bits(&dst_ref.read::<f32>(0, n * 3072), &first_d) + bits(&first_d, &replay_d);
-                    if qbad != 0 || dbad != 0 {
-                        eprintln!("attn_merge xq_o n={n} chunks={chunks} rot={rot}: {qbad} byte diffs, {dbad} f32 diffs");
-                    }
-                    q8_cases += 1;
-                    fails += (qbad != 0 || dbad != 0) as usize;
+                let d = dst_cand.read::<f32>(2 * 3072, 2 * 3072);
+                let dbad = d.iter().filter(|v| v.to_bits() != sent.to_bits()).count();
+                let q = xq_cand.read::<u8>(2 * OB * 40, 2 * OB * 40);
+                let qbad = q.iter().filter(|&&b| b != 0x5A).count();
+                if dbad != 0 || qbad != 0 {
+                    eprintln!("attn_merge tick_n=2 spec=[{g3h},{c1}] w32={}: {dbad} dst / {qbad} xq bytes past tick_n", w == 1);
                 }
+                cases += 1;
+                fails += (dbad != 0 || qbad != 0) as usize;
             }
         }
     }
@@ -7211,7 +7452,7 @@ fn conv_kv_rope_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
                     hi.write(0, &vec![0f32; nseq * 11 * TOTC]);
                     let mut rec = Rec::new(g, false)?;
                     rec.begin(g, false)?;
-                    let pc = g.pipe("conv_kv_fused", &[])?;
+                    let pc = g.pipe("conv_kv_fused", &[0])?;
                     let push = Push::new()
                         .p(ks.addr).p(yk.addr).p(wks.addr).p(if hd != 0 { kd.addr } else { ks.addr })
                         .p(vs.addr).p(yv.addr).p(wvs.addr).p(if hd != 0 { vd.addr } else { vs.addr })
@@ -7224,7 +7465,7 @@ fn conv_kv_rope_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
                     if kv == 0 {
                         // unfused reference: qkvr's K (24..31) and V (32..39) heads only; the Q/R
                         // arms write scratch buffers. KV spec word 1 = default, id 0 in qkvr.comp.
-                        let pq = g.pipe("qkvr", &[1])?;
+                        let pq = g.pipe("qkvr", &[1, 64])?;
                         let pushq = Push::new()
                             .p(qs.addr).p(yk.addr).p(yv.addr).p(rs.addr).p(qcs.addr).p(rcs.addr).p(tick.addr)
                             .u(0).f(thr).f(1.1).f(eps).f(0.0).f(1.0).u(0).u(rot);
@@ -7251,6 +7492,299 @@ fn conv_kv_rope_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
             }
         }
     }
+    Ok(fails)
+}
+
+/// Prefill ROI #4 gate (`selftest --filter conv_commit`): the mode-1 conv state commit over a
+/// run-based grid (one workgroup per sequence run) writes exactly the same state as the per-row grid.
+/// Mode 1 writes ONLY `state` (M16), so that is the byte gate; a deliberately short grid (nrun - 1)
+/// must be caught, which proves the fixture is not vacuous. Covers conv.comp and conv_kv_fused.comp.
+fn conv_commit_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    const TOTC: usize = 2304;
+    const C: usize = 256;
+    let mut seed = 0x20261204u64;
+    let mut fails = 0usize;
+    // (row count, run starts (seq, first row, ns)) - a descriptor exists at every run start (M16).
+    let layouts: Vec<(usize, Vec<(u32, usize, usize)>)> = vec![
+        (5, vec![(0, 0, 3), (1, 3, 2)]),
+        (12, vec![(0, 0, 5), (2, 5, 4), (1, 9, 3)]),
+        (5, vec![(0, 0, 5)]),
+        // > CONV_RUN_CAP (64) runs: the shader walk must still scale (the host falls back above the cap);
+        // each run owns its own sequence so the concurrent commits never race on a state slot.
+        (65, (0..65).map(|i| (i as u32, i, 1)).collect()),
+    ];
+    for (n, runs) in layouts {
+        let nseq_used = runs.iter().map(|r| r.0 as usize + 1).max().unwrap_or(1);
+        let sstride = 3 * TOTC;
+        let x: Vec<f32> = (0..n * C).map(|_| lcg(&mut seed) * 2.0).collect();
+        let w: Vec<f32> = (0..C * 4).map(|_| lcg(&mut seed)).collect();
+        let state0: Vec<f32> = (0..nseq_used * sstride).map(|_| lcg(&mut seed)).collect();
+        let xs = arena.alloc(g, n * C * 4)?;
+        xs.write(0, &x);
+        let ws = arena.alloc(g, C * 4 * 4)?;
+        ws.write(0, &w);
+        let mut tickw = vec![0u32; 16 + 12 * n];
+        tickw[0] = n as u32;
+        tickw[1] = runs.len() as u32; // the run count the RUNGRID walk bounds on
+        for &(seq, r0, ns) in &runs {
+            let o = 16 + 12 * r0;
+            tickw[o] = seq;
+            tickw[o + 1] = r0 as u32;
+            tickw[o + 2] = r0 as u32;
+            tickw[o + 3] = r0 as u32;
+            tickw[o + 4] = ns as u32;
+        }
+        let tick = arena.alloc(g, tickw.len() * 4)?;
+        tick.write(0, &tickw);
+        let mut run_conv = |rungrid: bool, gy: u32| -> Result<Vec<f32>> {
+            let ys = arena.alloc(g, n * C * 4)?;
+            ys.write(0, &vec![0f32; n * C]);
+            let st = arena.alloc(g, nseq_used * sstride * 4)?;
+            st.write(0, &state0);
+            let hi = arena.alloc(g, nseq_used * 11 * TOTC * 4)?;
+            hi.write(0, &vec![0f32; nseq_used * 11 * TOTC]);
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let p = g.pipe("conv", &[rungrid as u32])?;
+            let push = Push::new()
+                .p(xs.addr).p(ys.addr).p(ws.addr).p(xs.addr)
+                .p(st.addr).p(tick.addr)
+                .u(C as u32).u(0).u(sstride as u32).u(C as u32).u(32).u(0).u(1).f(1.0)
+                .p(xs.addr).p(xs.addr).u(0).u(0)
+                .p(hi.addr);
+            assert_eq!(push.0.len(), 112, "conv push layout");
+            rec.dispatch(g, &p, &push, (C.div_ceil(256) as u32, gy, 1));
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            let out = st.read(0, nseq_used * sstride);
+            unsafe { g.device.destroy_fence(f, None) };
+            Ok(out)
+        };
+        let want = run_conv(false, n as u32)?;
+        let got = run_conv(true, runs.len() as u32)?;
+        let d = want.iter().zip(&got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        // a short grid (one run fewer) must change the state, or the fixture proves nothing
+        let short_ok = if runs.len() > 1 {
+            let s = run_conv(true, runs.len() as u32 - 1)?;
+            want.iter().zip(&s).any(|(a, b)| a.to_bits() != b.to_bits())
+        } else {
+            true
+        };
+        fails += (d > 0 || !short_ok) as usize;
+        eprintln!("conv_commit n {n} runs {} state diffs {d} short-grid-detected {short_ok} {}",
+                  runs.len(), if d == 0 && short_ok { "ok" } else { "FAIL" });
+    }
+    // conv_kv_fused's twin commit path (ROI #4 covers both shaders).
+    for (n, runs) in [(5usize, vec![(0u32, 0usize, 3usize), (1, 3, 2)]), (9, vec![(0, 0, 4), (2, 4, 5)])] {
+        const CH: usize = 1024;
+        let nseq_used = runs.iter().map(|r| r.0 as usize + 1).max().unwrap();
+        let sstride = 3 * TOTC;
+        let kp: Vec<f32> = (0..n * CH).map(|_| lcg(&mut seed) * 2.0).collect();
+        let vp: Vec<f32> = (0..n * CH).map(|_| lcg(&mut seed) * 2.0).collect();
+        let wk: Vec<f32> = (0..CH * 4).map(|_| lcg(&mut seed)).collect();
+        let wv: Vec<f32> = (0..CH * 4).map(|_| lcg(&mut seed)).collect();
+        let state0: Vec<f32> = (0..nseq_used * sstride).map(|_| lcg(&mut seed)).collect();
+        let ks = arena.alloc(g, n * CH * 4)?;
+        ks.write(0, &kp);
+        let vs = arena.alloc(g, n * CH * 4)?;
+        vs.write(0, &vp);
+        let wks = arena.alloc(g, CH * 4 * 4)?;
+        wks.write(0, &wk);
+        let wvs = arena.alloc(g, CH * 4 * 4)?;
+        wvs.write(0, &wv);
+        let mut tickw = vec![0u32; 16 + 12 * n];
+        tickw[0] = n as u32;
+        tickw[1] = runs.len() as u32;
+        for &(seq, r0, ns) in &runs {
+            let o = 16 + 12 * r0;
+            tickw[o] = seq;
+            tickw[o + 3] = r0 as u32;
+            tickw[o + 4] = ns as u32;
+        }
+        let tick = arena.alloc(g, tickw.len() * 4)?;
+        tick.write(0, &tickw);
+        let mut run_fused = |rungrid: bool, gy: u32| -> Result<Vec<f32>> {
+            let yk = arena.alloc(g, n * CH * 4)?;
+            yk.write(0, &vec![0f32; n * CH]);
+            let yv = arena.alloc(g, n * CH * 4)?;
+            yv.write(0, &vec![0f32; n * CH]);
+            let st = arena.alloc(g, nseq_used * sstride * 4)?;
+            st.write(0, &state0);
+            let hi = arena.alloc(g, nseq_used * 11 * TOTC * 4)?;
+            hi.write(0, &vec![0f32; nseq_used * 11 * TOTC]);
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let p = g.pipe("conv_kv_fused", &[rungrid as u32])?;
+            let push = Push::new()
+                .p(ks.addr).p(yk.addr).p(wks.addr).p(ks.addr)
+                .p(vs.addr).p(yv.addr).p(wvs.addr).p(vs.addr)
+                .p(st.addr).p(tick.addr).p(hi.addr)
+                .u(CH as u32).u(0).u(CH as u32)
+                .u(sstride as u32).u(CH as u32).u(32).u(0).u(1)
+                .f(1.0).f(1.0).u(0).u(0).f(1.0).f(1e-5);
+            assert_eq!(push.0.len(), 144, "conv_kv_fused push layout");
+            rec.dispatch(g, &p, &push, (2 * CH.div_ceil(128) as u32, gy, 1));
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            let out = st.read(0, nseq_used * sstride);
+            unsafe { g.device.destroy_fence(f, None) };
+            Ok(out)
+        };
+        let want = run_fused(false, n as u32)?;
+        let got = run_fused(true, runs.len() as u32)?;
+        let d = want.iter().zip(&got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        fails += (d > 0) as usize;
+        eprintln!("conv_commit fused n {n} runs {} state diffs {d} {}", runs.len(), if d == 0 { "ok" } else { "FAIL" });
+    }
+    Ok(fails)
+}
+
+/// Prefill ROI #5b gate (`selftest --filter qkvr_rows`): the 4-row qkvr workgroup (256 threads, one
+/// wave64 subgroup per row) must be BIT-identical to the 1-row build on q / k / v / r, including
+/// the partial tail workgroup (n = 5) and KV = 0 (Q/R only). Requires a 64-lane subgroup: the 4-row
+/// reduction is `subgroupAdd` per row, which is only equal to `wg_sum` when a row is one wave.
+fn qkvr_rows_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    if !g.wave64 {
+        eprintln!("qkvr_rows: skipped (no 64-lane subgroup; ROWS=4 needs one)");
+        return Ok(0);
+    }
+    let mut seed = 0x20261205u64;
+    let mut fails = 0usize;
+    for n in [4usize, 5] {
+        let qraw: Vec<f32> = (0..n * 3072).map(|_| lcg(&mut seed) * 3.0).collect();
+        let kraw: Vec<f32> = (0..n * 1024).map(|_| lcg(&mut seed) * 4.0).collect();
+        let vraw: Vec<f32> = (0..n * 1024).map(|_| lcg(&mut seed) * 4.0).collect();
+        let rraw: Vec<f32> = (0..n * 384).map(|_| lcg(&mut seed) * 2.0).collect();
+        let qclip: Vec<f32> = (0..3072).map(|_| lcg(&mut seed).abs() + 0.5).collect();
+        let rclip: Vec<f32> = (0..384).map(|_| lcg(&mut seed).abs() + 0.5).collect();
+        let mut tickw = vec![0u32; 16 + 12 * n];
+        tickw[0] = n as u32;
+        tickw[1] = 1;
+        for r in 0..n {
+            let o = 16 + 12 * r;
+            tickw[o] = 0;
+            tickw[o + 1] = (100 + r) as u32;
+            tickw[o + 2] = 100;
+            tickw[o + 3] = 0;
+            tickw[o + 4] = n as u32;
+        }
+        let tick = arena.alloc(g, tickw.len() * 4)?;
+        tick.write(0, &tickw);
+        for kv in [1u32, 0u32] {
+            for rot in [0u32, 1, 2, 4, 6] {
+                let mut run = |wgs: u32| -> Result<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>)> {
+                    let qs = arena.alloc(g, qraw.len() * 4)?;
+                    qs.write(0, &qraw);
+                    let ks = arena.alloc(g, kraw.len() * 4)?;
+                    ks.write(0, &kraw);
+                    let vs = arena.alloc(g, vraw.len() * 4)?;
+                    vs.write(0, &vraw);
+                    let rs = arena.alloc(g, rraw.len() * 4)?;
+                    rs.write(0, &rraw);
+                    let qcs = arena.alloc(g, qclip.len() * 4)?;
+                    qcs.write(0, &qclip);
+                    let rcs = arena.alloc(g, rclip.len() * 4)?;
+                    rcs.write(0, &rclip);
+                    let mut rec = Rec::new(g, false)?;
+                    rec.begin(g, false)?;
+                    let p = g.pipe("qkvr", &[kv, wgs])?;
+                    let push = Push::new()
+                        .p(qs.addr).p(ks.addr).p(vs.addr).p(rs.addr).p(qcs.addr).p(rcs.addr).p(tick.addr)
+                        .u(1).f(0.85).f(1.15).f(1e-5).f(0.137).f(4.0).u(0).u(rot);
+                    assert_eq!(push.0.len(), 88, "qkvr push layout");
+                    let rows = (wgs / 64) as usize;
+                    rec.dispatch(g, &p, &push, (n.div_ceil(rows) as u32, 64, 1));
+                    rec.end(g)?;
+                    let f = g.fence()?;
+                    gpu::submit(g, g.cq, rec.cb, f)?;
+                    gpu::wait(g, f, 0)?;
+                    let out = (
+                        qs.read::<u32>(0, qraw.len()),
+                        ks.read::<u32>(0, kraw.len()),
+                        vs.read::<u32>(0, vraw.len()),
+                        rs.read::<u32>(0, rraw.len()),
+                    );
+                    unsafe { g.device.destroy_fence(f, None) };
+                    Ok(out)
+                };
+                let a = run(64)?;
+                let b = run(256)?;
+                let d = [(&a.0, &b.0), (&a.1, &b.1), (&a.2, &b.2), (&a.3, &b.3)]
+                    .iter()
+                    .map(|(x, y)| x.iter().zip(y.iter()).filter(|(p, q)| p != q).count())
+                    .sum::<usize>();
+                fails += (d > 0) as usize;
+                eprintln!("qkvr_rows n {n} kv {kv} rot {rot}: {d} word diffs {}", if d == 0 { "ok" } else { "FAIL" });
+            }
+        }
+    }
+    Ok(fails)
+}
+
+/// Prefill ROI #6 gate (`selftest --filter situ_q8`): the 144-thread workgroup is byte-identical to
+/// the legacy 256 (F = 1152 = 36 Q8_1 blocks x 32 values = 144 x 8), and the `wgprobe` kernel proves
+/// the specialization really launches 144 invocations (B7: otherwise the A/B is unfalsifiable).
+fn situ_q8_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    const F: usize = 1152;
+    let mut seed = 0x20261206u64;
+    let mut fails = 0usize;
+    // width probe: out[0] = gl_WorkGroupSize.x, out[1 + t] = 1 per invocation that ran
+    for (wgs, lane_bytes) in [(144u32, 144usize), (256, 256)] {
+        let out = arena.alloc(g, (lane_bytes + 2) * 4)?;
+        out.write(0, &vec![0u32; lane_bytes + 2]);
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("wgprobe", &[wgs])?;
+        let push = Push::new().p(out.addr);
+        assert_eq!(push.0.len(), 8, "wgprobe push layout");
+        rec.dispatch(g, &p, &push, (1, 1, 1));
+        rec.end(g)?;
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        let w = out.read::<u32>(0, lane_bytes + 2);
+        unsafe { g.device.destroy_fence(f, None) };
+        let lanes = w[1..].iter().take(lane_bytes).filter(|&&v| v == 1).count();
+        let ok = w[0] == wgs && lanes == lane_bytes;
+        fails += (!ok) as usize;
+        eprintln!("situ_q8 width probe wgs {wgs}: size {} lanes {} {}", w[0], lanes, if ok { "ok" } else { "FAIL" });
+    }
+    // F = 1152 (the production gate_up width), 8 (row, expert) pairs
+    let npairs = 8usize;
+    let gu: Vec<f32> = (0..npairs * 2 * F).map(|_| lcg(&mut seed) * 3.0).collect();
+    let gu_s = arena.alloc(g, gu.len() * 4)?;
+    gu_s.write(0, &gu);
+    let mut tickw = vec![0u32; 16];
+    tickw[0] = 4; // n rows; pairs = n * top_k
+    let tick = arena.alloc(g, 64)?;
+    tick.write(0, &tickw);
+    let mut run = |wgs: u32| -> Result<Vec<u8>> {
+        let bytes = npairs * (F / 32) * 40;
+        let xq = arena.alloc(g, bytes)?;
+        xq.write(0, &vec![0u8; bytes]);
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("situ_q8", &[wgs])?;
+        let push = Push::new().p(gu_s.addr).p(xq.addr).p(tick.addr).u(F as u32).u(2).f(0.7).f(0.5);
+        assert_eq!(push.0.len(), 40, "situ_q8 push layout");
+        rec.dispatch(g, &p, &push, (1, npairs as u32, 1));
+        rec.end(g)?;
+        let f = g.fence()?;
+        gpu::submit(g, g.cq, rec.cb, f)?;
+        gpu::wait(g, f, 0)?;
+        let out = xq.read::<u8>(0, bytes);
+        unsafe { g.device.destroy_fence(f, None) };
+        Ok(out)
+    };
+    let a = run(256)?;
+    let b = run(144)?;
+    let d = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+    fails += (d > 0) as usize;
+    eprintln!("situ_q8 F {F} pairs {npairs}: {d} byte diffs {}", if d == 0 { "ok" } else { "FAIL" });
     Ok(fails)
 }
 
@@ -7338,7 +7872,7 @@ fn attn3_qb_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         let part_ref = arena.alloc(g, n * 8 * 392 * 4)?;
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
-        let pq = g.pipe("qkvr", &[1])?;
+        let pq = g.pipe("qkvr", &[1, 64])?;
         let pushq = Push::new()
             .p(qref.addr).p(kref.addr).p(vref.addr).p(rref.addr).p(qcs.addr).p(rcs.addr).p(tick.addr)
             .u(full).f(thr).f(rthr).f(1e-5).f(alpha).f(floor_).u(0).u(rot);

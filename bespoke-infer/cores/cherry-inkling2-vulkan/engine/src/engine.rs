@@ -111,6 +111,117 @@ fn qsa_k_fold() -> bool {
     *ON
 }
 
+/// Prefill ROI #4 (spec `CHERRY_CONV_COMMIT_GRID`): mode-1 conv state commit launches one workgroup per
+/// sequence RUN instead of one per batch row. Strict 0/1, default 1 (GPU-verified -4.72 ms / 4096 tok,
+/// 0 bit diffs); 0 opts out. A recorded CB freezes the grid, so the arm rides replay bit 7 (plus `nrun`
+/// in the key).
+fn conv_rungrid() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_CONV_RUNGRID") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_CONV_RUNGRID must be 0 or 1 (got {v})"),
+            },
+            Err(_) => true,
+        }
+    });
+    *ON
+}
+
+/// Upper bound on `K::nrun` for the ROI #4 reduced commit grid: above it the arm stays inactive and the
+/// legacy `grid.y = n` is used. 64 runs x 9 channel workgroups is already a full RX 6900 XT.
+const CONV_RUN_CAP: usize = 64;
+
+/// Prefill ROI #5a (spec: the `CHERRY_CONV_KV_ROPE` predicate widened to prefill): arm `conv_kv_fused`
+/// with kv = 1 on prefill visits. Strict 0/1, default 1 (GPU-verified -11.46 ms / 4096 tok, 0 bit diffs);
+/// 0 opts out. The decode arm stays `CHERRY_CONV_KV_ROPE`.
+fn pf_kv_fuse() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_PF_KV_FUSE") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_PF_KV_FUSE must be 0 or 1 (got {v})"),
+            },
+            Err(_) => true,
+        }
+    });
+    *ON
+}
+
+/// Prefill ROI #5b (spec `CHERRY_QKVR_ROWS`): four rows per qkvr workgroup (256 threads, one wave64 per
+/// row) on prefill. Strict 0/1, default 0; requires `Gpu::wave64` and the ROI #5a arm (replay bit 8).
+fn qkvr_4row() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_QKVR_4ROW") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_QKVR_4ROW must be 0 or 1 (got {v})"),
+            },
+            Err(_) => false,
+        }
+    });
+    *ON
+}
+
+/// Prefill ROI #6: `situ_q8` workgroup size (F = 1152 = 36 Q8_1 blocks = 144 threads x 8 values).
+/// Strict 0 | 144 | 256; 0 means the legacy 256. Boot-time only (the pipe spec is frozen into recorded CBs).
+pub(crate) fn situ_q8_wgs() -> u32 {
+    static WGS: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_SITU_Q8_WGS") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => 256,
+                Ok(n @ (144 | 256)) => n,
+                _ => panic!("CHERRY_SITU_Q8_WGS must be 0, 144 or 256 (got {v})"),
+            },
+            Err(_) => 256,
+        }
+    });
+    *WGS
+}
+
+/// Prefill ROI #7 (spec `CHERRY_PF_F32SRC`): skip the f32 -> f16 batch-cell round trip on plain prefill
+/// (spec == 0): `attn_pf` reads the f32 k/v rows and `kv_commit` quantizes from f32. Strict 0/1, default 0.
+/// Not bit-identical by design (removing the f16 rounding); KVarN seal and spec=2 verify stay untouched.
+fn pf_no_kvq() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_PF_NO_KVQ") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_PF_NO_KVQ must be 0 or 1 (got {v})"),
+            },
+            Err(_) => true, // GPU-verified -9.45 ms / 4096 tok & -22% KL vs short.ref.f32; 0 opts out
+        }
+    });
+    *ON
+}
+
+/// Prefill ROI #8 (spec `CHERRY_QSA_PF_MEAN`): `qsa_k` QKB==1 stages the 4-row mean in LDS once per half
+/// instead of recomputing it per lane. Strict 0/1, default 1 (GPU-verified -1.29 ms / 4096 tok, 0 bit
+/// diffs); 0 opts out (replay bit 10: the pipe spec changes).
+fn qsa_k_lds() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_QSAK_LDS") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_QSAK_LDS must be 0 or 1 (got {v})"),
+            },
+            Err(_) => true,
+        }
+    });
+    *ON
+}
+
+/// The decode-shaped `qsa_k` KB splits its dot EIGHT ways and finalizes in a second dispatch (QKB=2/3/4).
+/// Prefill visits keep the block-parallel QKB=1 shape. `n <= 116` bounds the 64-entry partial window.
+fn qsa_k_sliced(n: usize) -> bool {
+    n <= 116 && std::env::var("CHERRY_QSA_KB").map_or(true, |v| v != "0")
+}
+
 /// ROI #10-B: collapse the prefill-only `pfz` key bits on decode/verify segments. Strict 0/1, default 0:
 /// a recorded CB must never silently change its replay identity without a paired A/B.
 fn cb_pfz_stable() -> bool {
@@ -285,9 +396,12 @@ fn attn3_qb() -> bool {
 /// QSA full visits. `conv_kv_fused` with kv=1 performs qkvr's K clip + FWHT and V rmsnorm + FWHT;
 /// qkvr then runs with KV=0 (Q/R only) and reltab stays in place. It does not depend on attn3's
 /// QB/TAB path, so CHERRY_CONV_KV_ROPE can be A/B'd alone.
+/// Prefill ROI #5a: `CHERRY_PF_KV_FUSE` widens the same arm to prefill; the decode arm keeps its own
+/// toggle so each can be A/B'd (and reverted) independently.
 fn conv_kv_fuse_arm(k: &K) -> bool {
-    conv_kv_fuse() && conv_kv_rope() && !k.emu && !k.pf()
-        && !(k.n >= 2 && pf_fam("attn")) && !attn_pf_off() && !skip("conv")
+    conv_kv_fuse()
+        && (if k.pf() { pf_kv_fuse() } else { conv_kv_rope() })
+        && !k.emu && !(k.n >= 2 && pf_fam("attn")) && !attn_pf_off() && !skip("conv")
 }
 
 /// Decode P0 (plan rank 1): fold the two post convolutions into the depth mix that consumes them
@@ -381,11 +495,88 @@ fn mix32_on() -> bool {
     std::env::var("CHERRY_MIX32").is_ok_and(|v| v == "1")
 }
 
+/// ROI #2: row-key budget for the prefill chunk size. The budget is per dispatch (`n * ck` keys, the
+/// partials scale as `n * nch * 8 * 1568`), so a wide prefill batch gets the smallest chunk that keeps
+/// `nch` under control instead of trading merge work for occupancy. Only batches with `n >= 128` use it;
+/// decode keeps the n-independent chunk so spec-verify rows stay bit-identical to solo.
+const PF_ROWKEY_BUDGET: usize = 7_300_000;
+
+/// ROI #2: prefill row-key budget toggle. Strict 0/1, default 0 (initial landing arm: a clean paired A/B);
+/// 1 enables `PF_ROWKEY_BUDGET`. Parsed once at boot, like the other spec toggles.
+fn pf_chunk_budget() -> usize {
+    static B: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_PF_CHUNK_BUDGET") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => 0,
+                Ok(1) => PF_ROWKEY_BUDGET,
+                _ => panic!("CHERRY_PF_CHUNK_BUDGET must be 0 or 1 (got {v})"),
+            },
+            Err(_) => PF_ROWKEY_BUDGET, // GPU-verified -34.5 ms attn_merge / 4096 tok; 0 opts out
+        }
+    });
+    *B
+}
+
+/// (keys per chunk, chunks) for `n` rows over up to `maxkeys` keys: the partials of all rows fit PART_BYTES.
+/// `budget != 0` raises the chunk size for prefill-sized batches so fewer partials are merged (ROI #2).
+fn attn_chunk_with_budget(n: usize, maxkeys: usize, min: usize, budget: usize) -> (usize, usize) {
+    let nch_max = (PART_BYTES / (n * 8 * 392 * 4)).max(1);
+    // never divide by ck == 0, even for maxkeys == 0 AND min == 0
+    let mut ck = maxkeys.div_ceil(nch_max).max(min).next_multiple_of(256).max(256);
+    if n >= 128 && budget != 0 {
+        let want = (budget / n).max(256).next_multiple_of(256);
+        ck = ck.max(want.min(maxkeys.next_multiple_of(256)));
+    }
+    (ck, maxkeys.div_ceil(ck)) // maxkeys == 0 => (256, 0), no division by zero
+}
+
 /// (keys per chunk, chunks) for `n` rows over up to `maxkeys` keys: the partials of all rows fit PART_BYTES
 fn attn_chunk(n: usize, maxkeys: usize, min: usize) -> (usize, usize) {
-    let nch_max = (PART_BYTES / (n * 8 * 392 * 4)).max(1);
-    let ck = maxkeys.div_ceil(nch_max).max(min).next_multiple_of(256);
-    (ck, maxkeys.div_ceil(ck))
+    attn_chunk_with_budget(n, maxkeys, min, pf_chunk_budget())
+}
+
+/// (ck, nch) published in the tick for `which`, derived ONLY from replay-key fields (`nb`, `maxkeys`,
+/// `spec`). Callers pass the actual row count; this helper rounds it exactly like `write_tick` does.
+fn attn_tick_chunk(n: usize, spec: u8, maxkeys: (u32, u32), which: u32) -> (usize, usize) {
+    let nb = if spec == 2 { n.min(NMAX) } else { n.next_power_of_two().min(NMAX) };
+    if which == 0 {
+        attn_chunk(nb, maxkeys.0 as usize, ckf_min())
+    } else {
+        attn_chunk(nb, maxkeys.1 as usize, 256)
+    }
+}
+
+/// ROI #3: `attn_merge` grid (n, 8) with three query heads per kv head (`G3H = 1`). Landing default 0
+/// (clean paired A/B); after the gate the default becomes `k.pf() && k.n >= gemm_min()`, which is identical
+/// to `k.pf()` for every normal prefill and keeps n <= 8 decode on the (n, 24) grid. Strict 0/1.
+fn merge_3h(k: &K) -> bool {
+    static ON: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_ATTN_MERGE_3H") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => Some(false),
+                Ok(1) => Some(true),
+                _ => panic!("CHERRY_ATTN_MERGE_3H must be 0 or 1 (got {v})"),
+            },
+            Err(_) => None,
+        }
+    });
+    ON.unwrap_or(k.pf() && k.n >= gemm_min())
+}
+
+/// ROI #3: `attn_merge` single-chunk fast path (`C1 = 1`). Host only sets it when the tick says one chunk
+/// fits the whole visited range. Strict 0/1, default 0 (clean paired A/B).
+fn merge_c1_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_ATTN_MERGE_C1") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_ATTN_MERGE_C1 must be 0 or 1 (got {v})"),
+            },
+            Err(_) => true, // GPU-verified 1024 B LDS & -2.4 ms over 3H; 0 opts out
+        }
+    });
+    *ON
 }
 
 /// gemm2: waves past the item's tokens skip the math (AUX_WSKIP=0: off). The wave-uniform form (scalar branch); the
@@ -541,13 +732,22 @@ fn router_gemv1_on() -> bool {
     std::env::var("CHERRY_ROUTER_GEMV1").is_ok_and(|v| v == "1")
 }
 /// ROI #16: replay-key arm bit; the new n=1 arm wins over `CHERRY_ROUTER_FUSED`'s bit 0.
-const ARM_ROUTER_GEMV1: u8 = 1 << 4;
+const ARM_ROUTER_GEMV1: u16 = 1 << 4;
 /// ROI #20: the full conv_kv_fused + attn3 fusion changes the recorded dispatch set (qkvr and
 /// reltab disappear) and push layout. Bit 5 keeps a toggled binary from replaying an unfused CB.
-const ARM_ATTN_FUSE: u8 = 1 << 5;
+const ARM_ATTN_FUSE: u16 = 1 << 5;
 /// ROI #20 follow-up: the K/V-only arm changes conv_kv_fused's push and qkvr's spec word (KV=0)
-/// on all eligible layers, including QSA visits that cannot use attn3's QB/TAB path.
-const ARM_CONV_KV_ROPE: u8 = 1 << 6;
+/// on all eligible layers, including QSA visits that cannot use attn3's QB/TAB path. Prefill ROI #5a
+/// rides the same bit (the prefill arm changes the same dispatch set).
+const ARM_CONV_KV_ROPE: u16 = 1 << 6;
+/// Prefill ROI #4: the mode-1 conv commit grid is `nrun` instead of `n` (bit 7).
+const ARM_CONV_RUNGRID: u16 = 1 << 7;
+/// Prefill ROI #5b: qkvr launches four rows per workgroup (bit 8).
+const ARM_QKVR_4ROW: u16 = 1 << 8;
+/// Prefill ROI #7: `attn_pf` reads the f32 k/v rows and `kv_commit` quantizes from f32 (bit 9).
+const ARM_PF_NO_KVQ: u16 = 1 << 9;
+/// Prefill ROI #8: `qsa_k` QKB==1 stages the block mean in LDS (bit 10).
+const ARM_QSAK_LDS: u16 = 1 << 10;
 
 /// ROI #17b: emit `o`'s Q8_1 input in attn_merge's epilogue (H[128] 16-lane / 4-XOR-shuffle).
 /// Verified on RX 6900 XT: 32/32 Q8_1 byte-compare ok, 32k spec-check 0/64 mismatches, paired
@@ -1360,9 +1560,9 @@ pub struct Card {
     pub recs: Vec<std::cell::RefCell<Rec>>,
     /// replayed command buffers by (microbatch slot, row bucket, output bucket, multi-row sequence, candidate path,
     /// speculation mode, shallow context, sparse attention, tap-dump capture) + (pfz, union, union8,
-    /// dev, arms, runs1, ROI #10-C armed-rewind bit). The union8 bit keeps a wide recorded CB from
-    /// replaying past 131072 active tokens.
-    pub cache: std::cell::RefCell<std::collections::HashMap<((usize, usize, usize, bool, bool, u8, bool, bool, bool, bool, bool), (usize, bool, bool, bool, u8, bool, bool)), Rec>>,
+    /// dev, arms, runs1, ROI #10-C armed-rewind bit, ROI #4 nrun). The union8 bit keeps a wide recorded
+    /// CB from replaying past 131072 active tokens.
+    pub cache: std::cell::RefCell<std::collections::HashMap<((usize, usize, usize, bool, bool, u8, bool, bool, bool, bool, bool), (usize, bool, bool, bool, u16, bool, bool, u16), (u32, u32)), Rec>>,
     /// speculative drafter (LOG L-006) and its replayed draft command buffers, keyed by draft width W
     pub draft: Option<crate::dspark::Draft>,
     /// `prefill_dump_taps` staging: [4][NMAX][D] f32 on device + host readback, allocated on first use
@@ -1420,6 +1620,8 @@ struct RoundPlan {
     /// wide CB must not be replayed after the active depth crosses 131072 tokens.
     qsa_union8: bool,
     runs1: bool,
+    /// Prefill ROI #4: sequence runs of this batch (`tick` word 1 walk); the reduced mode-1 conv grid.
+    nrun: u16,
 }
 
 /// Rows of one microbatch.
@@ -2007,10 +2209,18 @@ pub struct K<'a> {
     pub qsa_union8: bool,
     /// L-027 Card B arm bits, computed once per recording from the effective tune choices: bit0 fused
     /// router (VR=0), bit1 packed ctrl_down, bit2 packed ctrl_post, bit3 conv mode-2 reduced grid,
-    /// bit4 ROI #16 n=1 fused router GEMV (wins over bit 0 when both toggles are set).
-    pub arms: u8,
+    /// bit4 ROI #16 n=1 fused router GEMV (wins over bit 0 when both toggles are set), bits 5..10 the
+    /// conv/attn fusion and prefill ROI #4-#8 arms.
+    pub arms: u16,
     /// L-027 Card B: every verify row belongs to one sequence run (conv mode 2's `i == 0` rule).
     pub runs1: bool,
+    /// Prefill ROI #4: number of sequence runs in the batch (maximal same-`res` row groups, the tick's
+    /// `nseq`). Only the reduced mode-1 conv commit grid reads it.
+    pub nrun: u16,
+    /// ROI #2/#3: this recording's replay key pins the tick's chunk counts (both visits), so
+    /// `attn_merge` may take the single-chunk fast path. False on decode and on the never-replayed
+    /// record-and-submit paths (arms_for never reads it; `..k` inherits it).
+    pub chunk_keyed: bool,
 }
 
 impl K<'_> {
@@ -2019,6 +2229,13 @@ impl K<'_> {
     /// multi-row sequences when two microbatches interleave on a card (root cause not found; LOG L-019).
     pub fn pf(&self) -> bool {
         self.n >= gemm_min() || self.multi
+    }
+
+    /// Prefill ROI #4: the reduced mode-1 commit grid (`nrun` workgroups, one per sequence run) when
+    /// the arm is live; `None` keeps the legacy `grid.y = n`.
+    fn conv_rungrid_y(&self, only: u32) -> Option<u32> {
+        (only == 1 && pf_visit(self) && conv_rungrid() && self.nrun > 0 && self.nrun as usize <= CONV_RUN_CAP)
+            .then_some(self.nrun as u32)
     }
 
     fn g(&self) -> &Gpu {
@@ -3155,6 +3372,19 @@ fn seal_plan(
     Ok((jobs, tile0))
 }
 
+/// The visit-level prefill predicate shared by the dispatches and the replay arm bits (mirrors
+/// `K::visit`: forced `AUX_PF_FAM=attn`, emu and the attn_pf-off switch keep the decode kernels).
+fn pf_visit(k: &K) -> bool {
+    (k.pf() || k.n >= 2 && pf_fam("attn")) && !k.emu && !attn_pf_off()
+}
+
+/// Prefill ROI #5b: qkvr rows per workgroup (1 = 64 threads, 4 = 256 threads). Four rows need the
+/// ROI #5a prefill arm (conv_kv_fused owns K/V) and a 64-lane subgroup: `subgroupAdd` is the row
+/// reduction only when each row is exactly one wave.
+fn qkvr_rows(k: &K, pf: bool) -> u32 {
+    if pf && k.n >= 4 && pf_kv_fuse() && qkvr_4row() && k.g().wave64 { 4 } else { 1 }
+}
+
 impl Engine {
     pub fn new(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>) -> Result<Engine> {
         Self::new_ex(path, pci, nres, pool_pages, None, None, None)
@@ -3351,26 +3581,23 @@ impl Engine {
         // rows, not rounded up to 8. Other buckets keep the replay nb = next_power_of_two(n) so tick.nchf
         // ALWAYS equals attn_pf's gz.
         let nb = if spec == 2 { n.min(NMAX) } else { n.next_power_of_two().min(NMAX) };
-        let chunking = |rows: usize, maxkeys: usize, min: usize| -> (u32, u32) {
-            let (ck, nch) = attn_chunk(rows, maxkeys, min);
-            (ck as u32, nch as u32)
-        };
-        let (ckf, nchf) = chunking(nb, maxkeys_full, ckf_min());
-        let (cks, nchs) = chunking(n, maxkeys_swa, 256);
+        let (ckf, nchf) = attn_tick_chunk(nb, spec, (maxkeys_full as u32, maxkeys_swa as u32), 0);
+        // ROI #2/RT1 B1: SWA uses `nb`, NOT the actual row count, so `nchs` is a function of key fields.
+        let (cks, nchs) = attn_tick_chunk(nb, spec, (maxkeys_full as u32, maxkeys_swa as u32), 1);
         // L-009: with bg compensation the partial stride is one chunk wider (the virtual tail chunk); the attn3
         // dispatch keeps the real chunk count, the extra slot is written by attn_bg alone. Only batches that can
         // actually run sparse (n <= SPARSE_ROWS) widen: for others the extra slot could exceed the PART budget.
         let nchf_stride =
             if n <= SPARSE_ROWS && self.card.sparse_on.get() && self.card.sparse.as_ref().is_some_and(|s| s.bg && !s.mass) { nchf + 1 } else { nchf };
-        w[4] = ckf;
-        w[5] = nchf_stride;
-        w[6] = cks;
-        w[7] = nchs;
+        w[4] = ckf as u32;
+        w[5] = nchf_stride as u32;
+        w[6] = cks as u32;
+        w[7] = nchs as u32;
         // indirect dispatch args of the attention kernels (replayed command buffers read the grid from here)
-        w[8] = nchf;
+        w[8] = nchf as u32;
         w[9] = 8;
         w[10] = n as u32;
-        w[12] = nchs;
+        w[12] = nchs as u32;
         w[13] = 8;
         w[14] = n as u32;
         {
@@ -3559,9 +3786,14 @@ impl Engine {
             Kind::Swa(_) => (c.kvf.kswa, c.kvf.vswa),
         };
         let rot = c.kvf.rot_mask(kf, vf);
-        let pf = (k.pf() || k.n >= 2 && pf_fam("attn")) && !self.emu && !attn_pf_off();
+        let pf = pf_visit(k);
         let kv_fuse = conv_kv_fuse_arm(k);
-        let afuse = kv_fuse && attn3_qb()
+        // Prefill ROI #7: plain or draft-capture prefill (spec != 2) may read the f32 k/v rows directly.
+        // Verify (spec 2) keeps kvq + the fmt-7 batch cells: that is the frozen KVarN/spec-check contract.
+        let src32 = pf && k.spec != 2 && pf_no_kvq();
+        // B6: `afuse` is DERIVED from kv_fuse; prefill has no attn3 QB/TAB mirror of qkvr's Q clip and
+        // R clip, so it must stay off there even when the ROI #5a prefill K/V arm is armed.
+        let afuse = kv_fuse && !pf && attn3_qb()
             && std::env::var("AUX_NO_ATTN3").is_err()
             && !(k.qsa && matches!(v.kind, Kind::Full(i) if self.qsa_slot_ok(i)));
         // Decode P2.1: one fused K+V dispatch (conv_kv_fused) replaces the pair; CHERRY_NO_CONV_FUSE=1
@@ -3620,7 +3852,10 @@ impl Engine {
             // KV rides the pipe spec key (constant_id 0, shader default 1u). With the K/V-only
             // arm, conv_kv_fused already clipped/normalized K and V, so qkvr runs with KV=0 and
             // touches only heads 0..23 (Q) and 40..63 (R); reltab below stays in place.
-            let p = g.pipe("qkvr", &[(!kv_fuse) as u32])?;
+            // ROI #5b: constant_id 1 is the THREAD COUNT (64 = one row, 256 = four rows; each
+            // 64-lane subgroup owns one row, so `subgroupAdd` is the row reduction).
+            let qrows = qkvr_rows(k, pf);
+            let p = g.pipe("qkvr", &[(!kv_fuse) as u32, 64 * qrows])?;
             let push = Push::new()
                 .p(b.q.addr)
                 .p(b.k.addr)
@@ -3641,7 +3876,7 @@ impl Engine {
             if qa_head {
                 rec.group_begin_t("L1117a");
             }
-            rec.dispatch(g, &p, &push, (k.n as u32, 64, 1));
+            rec.dispatch(g, &p, &push, (k.n.div_ceil(qrows as usize) as u32, 64, 1));
         } else if qa_head {
             rec.group_begin_t("L1117a");
         }
@@ -3661,7 +3896,7 @@ impl Engine {
             // slack; a completed-block count can never exceed ceil(n/4), and `nb` is the recorded
             // bucket, so replay keeps the baked grid valid. SLICES stays the shader's plain const 8
             // (qsa_k.comp hardcodes 288 dims/slice and qsa.rs sizes kps for 8): no slices knob.
-            let sliced = k.n <= 116 && std::env::var("CHERRY_QSA_KB").map_or(true, |v| v != "0");
+            let sliced = qsa_k_sliced(k.n);
             let nbnew = k.n.div_ceil(4).max(1) as u32;
             let tight = qsa_k_grid_tight();
             let fold = sliced && qsa_k_fold();
@@ -3674,7 +3909,8 @@ impl Engine {
                 let gy = if tight { nbnew } else { (k.n / 4 + 3) as u32 * 2 };
                 rec.dispatch(g, &pk, &push, (8, gy, 8));
             } else {
-                let pk = g.pipe("qsa_k", &[i as u32, 1])?;
+                // ROI #8: QKB=5 stages the block mean in LDS (same grid / epilogue as QKB=1).
+                let pk = g.pipe("qsa_k", &[i as u32, if qsa_k_lds() { 5 } else { 1 }])?;
                 let ny = if tight { nbnew } else { (k.n / 4 + 3) as u32 };
                 rec.dispatch(g, &pk, &push, (8, ny, 1));
             }
@@ -3719,9 +3955,13 @@ impl Engine {
             }
         }
         let sp = c.kvf.spec(v.kind);
-        let p = g.pipe("kvq", &sp)?;
-        let push = Push::new().p(b.k.addr).p(b.v.addr).p(b.bkv.addr).p(k.tick).u(NMAX as u32);
-        rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
+        // ROI #7: the f32 -> f16 batch cells exist only for the readers that need them (attn_pf's
+        // legacy path and kv_commit's copy). The SRC32 arm reads / quantizes the f32 rows below.
+        if !src32 {
+            let p = g.pipe("kvq", &sp)?;
+            let push = Push::new().p(b.k.addr).p(b.v.addr).p(b.bkv.addr).p(k.tick).u(NMAX as u32);
+            rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
+        }
         // L-007: the bf16 tail ring of a KVarN slot gets the same (already rotated) rows, exact
         let ts = match v.kind { Kind::Full(i) => c.kvf.tslot(i), Kind::Swa(_) => usize::MAX };
         if ts != usize::MAX && std::env::var("AUX_NO_TAIL").is_err() {
@@ -3989,11 +4229,11 @@ impl Engine {
             // wave 7: the f16 attn_pf tile (L-020a5 staging) is wave32-safe (0 / 3,211,264 bit-diffs on the
             // 6900 XT) and 1.208x @ 4k / 1.188x @ 16k on pipe_w32; FP16 = 0 keeps wave64 (faster there).
             // CHERRY_ATTN_PF_W64=1 forces the wave64 twin for a clean A/B.
-            let spec = [sp[0], sp[1], sp[2], sp[3], attn_pf_f16()];
+            let pspec = [sp[0], sp[1], sp[2], sp[3], attn_pf_f16(), src32 as u32];
             let pp = if attn_pf_f16() != 0 && g.supports_w32() && std::env::var("CHERRY_ATTN_PF_W64").is_err() {
-                g.pipe_w32("attn_pf", &spec)?
+                g.pipe_w32("attn_pf", &pspec)?
             } else {
-                g.pipe("attn_pf", &spec)?
+                g.pipe("attn_pf", &pspec)?
             };
             let pushp = Push::new()
                 .p(b.q.addr)
@@ -4019,7 +4259,11 @@ impl Engine {
                 .u(c.tail_cap as u32)
                 .u(if ts == usize::MAX { 0 } else { ts as u32 })
                 .u((c.kvf.ntslots() * 2 * c.tail_cap * 2048) as u32)
-                .f(1.0 / (hp.hd as f32).sqrt());
+                .f(1.0 / (hp.hd as f32).sqrt())
+                // ROI #7: the f32 k/v rows for the SRC32 batch branch (dead otherwise).
+                .p(b.k.addr)
+                .p(b.v.addr);
+            assert_eq!(pushp.0.len(), 160, "attn_pf push layout");
             // L-022: split the full-attention key range for ALL formats past the TDR threshold
             // (KVarN keeps its unconditional L-020a split). attn_chunk bounds one dispatch to ck
             // keys and caps nch by PART_BYTES (n=1024 -> <= 5, n=512 -> <= 10 chunks); attn_merge
@@ -4027,7 +4271,7 @@ impl Engine {
             // a prefill batch, so a z-window keyed off the segment's klo would not line up with
             // merge's per-row chunk slots (L-020a's exactness condition is window = 0).
             let gz = if which == 0 && (sp[0] >= 12 || k.maxkeys.0 as usize > ATTN_PF_SPLIT_FROM) {
-                attn_chunk(k.n.next_power_of_two().min(NMAX), k.maxkeys.0 as usize, ckf_min()).1 as u32
+                attn_tick_chunk(k.n, k.spec, k.maxkeys, 0).1 as u32
             } else {
                 1
             };
@@ -4090,6 +4334,7 @@ impl Engine {
             // shared arrays sized for the largest chunk this batch size can produce at the longest context
             // L-007: the arrays (S / VAD / VSC) only need the largest chunk this visit can dispatch, and acc2
             // the card's subgroup count - attn3's LDS decides the small-context occupancy (depth-0 A/B, LOG L-007)
+            debug_assert!(k.n <= 16, "attn3 KMAX sizing requires a decode-sized batch");
             let ck = attn_chunk(k.n, MAXPAGES * 256, if which == 0 { ckf_min() } else { 256 }).0;
             let want = if which == 0 { k.maxkeys.0 as usize } else { k.maxkeys.1 as usize };
             let kmax = if want == 0 { ck } else { ck.min(want) }.next_power_of_two().clamp(256, 1024);
@@ -4129,8 +4374,12 @@ impl Engine {
             rec.dispatch_indirect(g, &p, &push, &c.mb[m].tick.sub(if which == 0 { 32 } else { 48 }, 12));
         }
         if ts == usize::MAX {
-            let pc = g.pipe("kv_commit", &sp)?;
-            let pushc = Push::new().p(b.bkv.addr).p(base).p(k.tick).p(c.page_bytes as u64).p(so).u(NMAX as u32).u(kind).u(slot).u(40).u(RING as u32);
+            // ROI #7: SRC32 quantizes from the f32 rows (id 4). KVarN pools never reach here
+            // (tslot != usize::MAX), so the sealed-cell / spec=2 contract is untouched.
+            let pc = g.pipe("kv_commit", &[sp[0], sp[1], sp[2], sp[3], src32 as u32])?;
+            let pushc = Push::new().p(b.bkv.addr).p(base).p(k.tick).p(c.page_bytes as u64).p(so)
+                .p(b.k.addr).p(b.v.addr).u(NMAX as u32).u(kind).u(slot).u(40).u(RING as u32);
+            assert_eq!(pushc.0.len(), 76, "kv_commit push layout");
             rec.dispatch(g, &pc, &pushc, (k.n as u32, 1, 1));
         }
         rec.group_end(g);
@@ -4143,11 +4392,19 @@ impl Engine {
             assert_eq!(pushm.0.len(), 56, "attn_qsa_merge push layout");
             rec.dispatch(g, &pm, &pushm, (k.n as u32, 24, 1));
         } else {
+            // ROI #3: one workgroup folds all three query heads of a kv head (grid (n, 8)); with C1
+            // the shader skips the chunk reduction when the keyed tick proves one chunk covers the
+            // whole visited range. Both spec constants are baked into the recorded pipeline.
+            let (ckm, nchm) = attn_tick_chunk(k.n, k.spec, k.maxkeys, which);
+            let mk = if which == 0 { k.maxkeys.0 } else { k.maxkeys.1 } as usize;
+            let bgv: u32 = spv.filter(|s| s.bg && !s.mass).map_or(0, |_| 1);
+            let c1: u32 = (merge_c1_on() && k.pf() && k.spec != 2 && k.chunk_keyed && ckm != 0 && nchm == 1 && ckm >= mk && bgv == 0) as u32;
+            let g3h: u32 = (merge_3h(k) && !k.emu) as u32;
             // wave 7: attn_merge is wave32-safe (drops VGPRs 72 -> 64); CHERRY_ATTN_MERGE_W64=1 forces wave64
             let p = if g.supports_w32() && std::env::var("CHERRY_ATTN_MERGE_W64").is_err() {
-                g.pipe_w32("attn_merge", &[])?
+                g.pipe_w32("attn_merge", &[g3h, c1])?
             } else {
-                g.pipe("attn_merge", &[])?
+                g.pipe("attn_merge", &[g3h, c1])?
             };
             // ROI #17b: emit o's Q8_1 input here when the strict toggle is on and o would otherwise
             // re-quantize in mmv_l_q4. The dedicated region starts after every q4_pf/x_quant_pf region
@@ -4171,10 +4428,10 @@ impl Engine {
             // barrier owed to o's dot4 reader. Do not add a second rec.barrier here (it was a no-op
             // on the pending flag, but implied a barrier the dispatch had already emitted).
             let push = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).p(b.gte.addr)
-                .u(window).u(which).u(rot).u(spv.filter(|s| s.bg && !s.mass).map_or(0, |_| 1))
+                .u(window).u(which).u(rot).u(bgv)
                 .p(xq_o).u(o_blocks as u32);
             assert_eq!(push.0.len(), 60, "attn_merge push layout");
-            rec.dispatch(g, &p, &push, (k.n as u32, 24, 1));
+            rec.dispatch(g, &p, &push, (k.n as u32, if g3h != 0 { 8 } else { 24 }, 1));
         }
 
         }
@@ -4415,7 +4672,7 @@ impl Engine {
                 k.n * hp.top_k,
                 ff = hp.ff
             );
-            let p = g.pipe("situ_q8", &[])?;
+            let p = g.pipe("situ_q8", &[situ_q8_wgs()])?;
             let push = Push::new().p(b.gu.addr).p(b.xq.addr).p(k.tick).u(hp.ff as u32).u(hp.top_k as u32).f(hp.situ_beta).f(hp.situ_lb);
             assert_eq!(push.0.len(), 40, "situ_q8 push layout");
             rec.tag = Some("situ_q8");
@@ -4769,7 +5026,8 @@ impl Engine {
         }
         let c = k.c;
         let g = &c.g;
-        let p = g.pipe("conv", &[])?;
+        let rungrid = k.conv_rungrid_y(only);
+        let p = g.pipe("conv", &[rungrid.is_some() as u32])?;
         let state = k.conv_state(*v);
         for mode in only..only + 1 {
             let push = Push::new()
@@ -4794,7 +5052,8 @@ impl Engine {
                 // L-006: the verify batch also writes its conv input history (state rollback after rejection)
                 .p(k.conv_hist(*v))
 ;
-    rec.dispatch(g, &p, &push, (ch.div_ceil(256) as u32, if mode == 2 && k.spec == 2 && k.runs1 { 1 } else { k.n as u32 }, 1));
+            let gy = rungrid.unwrap_or(if mode == 2 && k.spec == 2 && k.runs1 { 1 } else { k.n as u32 });
+            rec.dispatch(g, &p, &push, (ch.div_ceil(256) as u32, gy, 1));
         }
         Ok(())
     }
@@ -4811,7 +5070,8 @@ impl Engine {
         const CH: u32 = 1024;
         let c = k.c;
         let g = &c.g;
-        let p = g.pipe("conv_kv_fused", &[])?;
+        let rungrid = k.conv_rungrid_y(only);
+        let p = g.pipe("conv_kv_fused", &[rungrid.is_some() as u32])?;
         let state = k.conv_state(*v);
         // L-006: the verify batch also writes both streams' conv input history (same rule as conv_mode)
         let hist = k.conv_hist(*v);
@@ -4846,8 +5106,9 @@ impl Engine {
         assert_eq!(push.0.len(), 144, "conv_kv_fused push layout");
         assert!(push.0.len() <= 256, "conv_kv_fused push exceeds the 256 B layout");
         // ROI #20: 64 lanes cover one 128-dim head (dims t and t + 64); grid.x = 2 * CH / 128 = 16
-        // K/V head tiles, grid.y mirrors conv_mode.
-        rec.dispatch(g, &p, &push, (2 * CH.div_ceil(128), if only == 2 && k.spec == 2 && k.runs1 { 1 } else { k.n as u32 }, 1));
+        // K/V head tiles, grid.y mirrors conv_mode (ROI #4: one workgroup per run in mode 1).
+        let gy = rungrid.unwrap_or(if only == 2 && k.spec == 2 && k.runs1 { 1 } else { k.n as u32 });
+        rec.dispatch(g, &p, &push, (2 * CH.div_ceil(128), gy, 1));
         Ok(())
     }
 
@@ -4860,8 +5121,8 @@ impl Engine {
 
     /// L-027 Card B: compute the recorded arm bits ONCE from the effective choices. The same bits ride
     /// the replay key, so a cached CB can never replay under a different arm after a re-tune or env change.
-    fn arms_for(&self, k: &K) -> Result<u8> {
-        let mut a = 0u8;
+    fn arms_for(&self, k: &K) -> Result<u16> {
+        let mut a = 0u16;
         // loop-control weights live only on the loop layers; never assume layer 0 has them.
         let layer = |name: &str| self.card.w.layers.values().find_map(|l| l.opt(name));
         let nb = k.n.next_power_of_two() as u32;
@@ -4896,13 +5157,31 @@ impl Engine {
         // 9-word attn3 spec is used). Bits 6 and 5 keep an env flip from replaying the wrong CB.
         if conv_kv_fuse_arm(k) {
             a |= ARM_CONV_KV_ROPE;
-            if attn3_qb() && std::env::var("AUX_NO_ATTN3").is_err() {
+            if attn3_qb() && std::env::var("AUX_NO_ATTN3").is_err() && !pf_visit(k) {
                 a |= ARM_ATTN_FUSE;
             }
         }
+        // Prefill ROI #4: the mode-1 commit grid is `nrun` (conversion of the recorded grid). The bit
+        // is unconditional under the toggle because the recorded `grid.y` is the RECORDING batch's run
+        // count: a replay of the same bucket must never reuse a CB recorded for another run layout.
+        if conv_rungrid() && k.nrun > 0 && k.nrun as usize <= CONV_RUN_CAP {
+            a |= ARM_CONV_RUNGRID;
+        }
+        // Prefill ROI #5b: qkvr's pipe spec carries the thread count (64 / 256).
+        if qkvr_rows(k, pf_visit(k)) == 4 {
+            a |= ARM_QKVR_4ROW;
+        }
+        // Prefill ROI #7: plain or draft-capture prefill (spec != 2) drops the f16 batch-cell round trip.
+        if pf_visit(k) && k.spec != 2 && pf_no_kvq() {
+            a |= ARM_PF_NO_KVQ;
+        }
+        // Prefill ROI #8: the block-parallel qsa_k shape only (the sliced decode shapes are untouched).
+        if qsa_k_lds() && k.qsa && !qsa_k_sliced(k.n) {
+            a |= ARM_QSAK_LDS;
+        }
         Ok(a)
     }
-    fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool, qsa_chain: bool, qsa_union: bool, qsa_union8: bool, runs1: bool, dev: bool, has_img: bool) -> Result<vk::CommandBuffer> {
+    fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool, qsa_chain: bool, qsa_union: bool, qsa_union8: bool, runs1: bool, nrun: u16, dev: bool, has_img: bool) -> Result<vk::CommandBuffer> {
         let c = &self.card;
         let dump = c.tap_dump_on.get();
         // L-007: the attn3 arrays are sized per command buffer by the deepest row of the batch, so the replay
@@ -4916,7 +5195,7 @@ impl Engine {
         let oracle_live = c.sparse.as_ref().is_some_and(|s| c.sparse_on.get() && s.method == 4);
         // L-027: arm bits are a property of the recorded dispatches; computing them here (before the
         // cache lookup) makes a re-tune or env flip land under a fresh key, never silently on an old CB.
-        let kp = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms: 0, runs1 };
+        let kp = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms: 0, runs1, nrun, chunk_keyed: false };
         let arms = self.arms_for(&kp)?;
         // L-017 Phase B: a host-resident pool answers only QSA-armed passes; dense passes on an
         // unarmed stream would read O(depth^2/chunk) bytes over PCIe. An armed short pass is the
@@ -4927,7 +5206,7 @@ impl Engine {
         }
         if has_img || self.prof || self.emu || oracle_live || c.recs[m].borrow().step.is_some() || std::env::var("AUX_NO_REPLAY").is_ok() {
             let mut rec = c.recs[m].borrow_mut();
-            self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1, dev, has_img)?;
+            self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1, nrun, dev, has_img, true)?;
             return Ok(rec.cb);
         }
         let nb = if spec == 2 { n.min(NMAX) } else { n.next_power_of_two().min(NMAX) };
@@ -4938,17 +5217,33 @@ impl Engine {
         // n=3/5/7 verify batches as prefill. Prefill keeps the exact chunk/split bits unchanged.
         let pf = (kp.pf() || n >= 2 && pf_fam("attn")) && !self.emu && !attn_pf_off();
         let pf_split = maxkeys.0 as usize > ATTN_PF_SPLIT_FROM;
-        let pf_chunks = if pf_split || self.card.kvf.kvarn() {
+        // ROI #2/#3: the tick's `(ck, nch)` selected for this visit is now a function of the shape key
+        // below (`nchs` moved to `nb`, `nchf` can move with the row-key budget). A recorded CB bakes the
+        // grid from the tick, so pin both chunk counts whenever `attn_pf`'s grid is part of the
+        // recording (`pf`) or the pfz arm is not collapsed; zero on decode keeps ROI #10-B's no-churn arm.
+        let chunk_keyed = !cb_pfz_stable() || pf;
+        let pf_chunks = if chunk_keyed || pf_split || self.card.kvf.kvarn() {
             attn_chunk(nb, maxkeys.0 as usize, ckf_min()).1
         } else {
             1
         };
         let pfz = if cb_pfz_stable() && !pf { 0 } else { (pf_chunks << 1) | (pf_split as usize) };
+        // ROI #2/RT1 B1 + RT2 blocker: pin BOTH visits (full + SWA) so a replay can never reuse a CB
+        // whose tick chunking differs. Both values derive only from replay-key fields.
+        let (nchf_key, nchs_key) = if chunk_keyed {
+            (attn_tick_chunk(nb, spec, maxkeys, 0).1 as u32, attn_tick_chunk(nb, spec, maxkeys, 1).1 as u32)
+        } else {
+            (0u32, 0u32)
+        };
         // ROI #10-C: the arm bit is a property of the recorded dispatch (the guarded rewind sits at
         // the CB head), so it must be part of the replay identity. Off => always false.
         let rewind_armed = spec_rewind_merge() && self.rewind_armed;
+        // ROI #4: the recorded `conv` mode-1 grid is the recording batch's run count, so `nrun` must
+        // ride the key whenever the arm can be live (off => 0: no extra CBs for a plain shape change).
+        let nrun_key = if conv_rungrid() && nrun > 0 && nrun as usize <= CONV_RUN_CAP { nrun } else { 0 };
         let key = ((m, nb, ob, multi, cands, spec, shallow, sparse, qsa, qsa_chain, dump),
-                   (pfz, qsa_union, qsa_union8, dev, arms, runs1, rewind_armed));
+                   (pfz, qsa_union, qsa_union8, dev, arms, runs1, rewind_armed, nrun_key),
+                   (nchf_key, nchs_key));
         if std::env::var("CHERRY_CB_TRACE").is_ok_and(|v| v != "0") {
             eprintln!("record new CB: key={key:?} pos={} cached={}", maxkeys.0, c.cache.borrow().len());
         }
@@ -4956,17 +5251,17 @@ impl Engine {
             return Ok(r.cb);
         }
         let mut rec = Rec::new(&c.g, false)?;
-        self.record_into(&mut rec, m, nb, ob, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1, dev, false)?;
+        self.record_into(&mut rec, m, nb, ob, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1, nrun, dev, false, chunk_keyed)?;
         let cb = rec.cb;
         c.cache.borrow_mut().insert(key, rec);
         Ok(cb)
     }
 
-    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool, qsa_chain: bool, qsa_union: bool, qsa_union8: bool, arms: u8, runs1: bool, dev: bool, has_img: bool) -> Result<()> {
+    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool, qsa_chain: bool, qsa_union: bool, qsa_union8: bool, arms: u16, runs1: bool, nrun: u16, dev: bool, has_img: bool, chunk_keyed: bool) -> Result<()> {
         let c = &self.card;
         let g = &c.g;
         let dump = c.tap_dump_on.get();
-        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1 };
+        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1, nrun, chunk_keyed };
         rec.begin(g, self.prof)?;
         // ROI #10-C: a plain (spec=0) segment carries the guarded conv rewind at its head. The shader
         // reads ctl[3] at replay time, so the flag set by `spec_flush_rewind` survives until this CB
@@ -5500,7 +5795,10 @@ impl Engine {
             }
         }
         let runs1 = batch.rows.windows(2).all(|w| w[0].0 == w[1].0);
-        Ok(RoundPlan { multi, maxkeys, qsa, qsa_chain, qsa_union, qsa_union8, runs1 })
+        // ROI #4: the mode-1 conv commit grid runs once per maximal same-sequence group (the tick's
+        // `nseq`). Count them here, once, next to the qsa run walk.
+        let nrun = batch.rows.windows(2).filter(|w| w[0].0 != w[1].0).count() as u16 + 1;
+        Ok(RoundPlan { multi, maxkeys, qsa, qsa_chain, qsa_union, qsa_union8, runs1, nrun })
     }
 
     /// Shared part of `run` / `run_cands`: write the tick, record-or-replay, submit, wait.
@@ -5508,8 +5806,8 @@ impl Engine {
         self.drain_seal("tick")?;
         let (n, nout) = (batch.rows.len(), batch.outs.len());
         let pl = self.plan_batch(batch, spec, false)?;
-        let RoundPlan { multi, maxkeys, qsa, qsa_chain, qsa_union, qsa_union8, runs1 } = pl;
-        let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys, qsa, qsa_chain, qsa_union, qsa_union8, runs1, false, !batch.img_rows.is_empty())?;
+        let RoundPlan { multi, maxkeys, qsa, qsa_chain, qsa_union, qsa_union8, runs1, nrun } = pl;
+        let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys, qsa, qsa_chain, qsa_union, qsa_union8, runs1, nrun, false, !batch.img_rows.is_empty())?;
         gpu::submit(&self.card.g, self.card.g.cq, cb, self.card.fences[0])?;
         // spin a while before blocking: decode-step latency is the point
         gpu::wait(&self.card.g, self.card.fences[0], 500_000)?;
@@ -6752,7 +7050,7 @@ impl Engine {
             cb
         };
         let verify_cb = self.segment_cb(0, w + 1, w + 1, pl.multi, true, 2, pl.maxkeys,
-            pl.qsa, pl.qsa_chain, pl.qsa_union, pl.qsa_union8, pl.runs1, true, false)?;
+            pl.qsa, pl.qsa_chain, pl.qsa_union, pl.qsa_union8, pl.runs1, pl.nrun, true, false)?;
         let c = &self.card;
         let mut cbs = Vec::with_capacity(3);
         // R1: peek, never take, across the fallible submit.
@@ -7671,6 +7969,72 @@ mod seal_tests {
         assert_eq!(pending, Some(7));
         keep_pending(&mut pending, Some(9));
         assert_eq!(pending, Some(9));
+    }
+}
+
+#[cfg(test)]
+mod pf_chunk_tests {
+    use super::{attn_chunk_with_budget, PART_BYTES, PF_ROWKEY_BUDGET};
+
+    fn nch(n: usize, maxkeys: usize, min: usize, budget: usize) -> usize {
+        attn_chunk_with_budget(n, maxkeys, min, budget).1
+    }
+
+    /// ROI #2 landing arm: with the budget off the pair must equal the pre-change formula everywhere
+    /// (decode bit-lock), including the `min == 0 && maxkeys == 0` corner that must not divide by zero.
+    #[test]
+    fn budget_off_is_the_pre_change_formula() {
+        for n in 1..=16usize {
+            for &mk in &[0usize, 1, 255, 256, 512, 1024, 2048, 8192, 131072] {
+                for &min in &[128usize, 256, 512] {
+                    let nch_max = (PART_BYTES / (n * 8 * 392 * 4)).max(1);
+                    let ck = mk.div_ceil(nch_max).max(min).next_multiple_of(256).max(256);
+                    assert_eq!(
+                        attn_chunk_with_budget(n, mk, min, 0),
+                        (ck, mk.div_ceil(ck)),
+                        "n={n} maxkeys={mk} min={min}"
+                    );
+                }
+            }
+        }
+        assert_eq!(attn_chunk_with_budget(8, 0, 0, 0), (256, 0), "min == 0 && maxkeys == 0 must stay finite");
+    }
+
+    /// ROI #2 budget arm: the chunk stays a 256 multiple, never shrinks below the unbudgeted value,
+    /// always covers every key, and the partials still fit PART_BYTES.
+    #[test]
+    fn budget_invariants() {
+        for &n in &[128usize, 256, 512, 1024, 2048, 4096] {
+            for &mk in &[128usize, 1024, 2048, 4096, 16384, 32768, 131072] {
+                let (ck, chunk) = attn_chunk_with_budget(n, mk, 512, PF_ROWKEY_BUDGET);
+                assert_eq!(ck % 256, 0, "n={n} maxkeys={mk}: ck {ck}");
+                assert!(ck >= 256, "n={n} maxkeys={mk}: ck {ck}");
+                assert!(
+                    ck >= attn_chunk_with_budget(n, mk, 512, 0).0,
+                    "n={n} maxkeys={mk}: budget shrank the chunk"
+                );
+                assert!(ck * chunk >= mk, "n={n} maxkeys={mk}: {ck}*{chunk} < maxkeys");
+                assert!(
+                    n * 8 * chunk * 1568 <= PART_BYTES,
+                    "n={n} maxkeys={mk}: {} B partials exceed PART_BYTES",
+                    n * 8 * chunk * 1568
+                );
+            }
+        }
+    }
+
+    /// ROI #2/RT1 B1: the replay key's `(nchf_key, nchs_key)` must separate shapes that used to collide.
+    #[test]
+    fn chunk_counts_partition_the_replay_key() {
+        // non-KVarN `pfz == 2` collision: 1024 vs 4096 keys at n = 2048 select 1 vs 2 chunks under the budget.
+        assert_eq!(nch(2048, 1024, 512, PF_ROWKEY_BUDGET), 1);
+        assert_eq!(nch(2048, 4096, 512, PF_ROWKEY_BUDGET), 2);
+        // SWA boundary with the budget OFF (control arm, decode-sized nb): 1 vs 2 chunks.
+        assert_eq!(nch(8, 256, 256, 0), 1);
+        assert_eq!(nch(8, 512, 256, 0), 2);
+        // With the budget ON the SWA chunk is pinned at one chunk for both depths (n >= 128).
+        assert_eq!(nch(2048, 256, 256, PF_ROWKEY_BUDGET), 1);
+        assert_eq!(nch(2048, 512, 256, PF_ROWKEY_BUDGET), 1);
     }
 }
 

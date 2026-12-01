@@ -1,0 +1,13 @@
+#version 460
+// Workgroup-width probe (selftest only): dst[0] = gl_WorkGroupSize.x, dst[1 + t] = 1 for every
+// invocation that actually ran. Proves a `local_size_x_id` specialization really launches WGS threads
+// (the ROI #6 A/B is otherwise unfalsifiable: idle extra lanes produce identical output anyway).
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const uint WGS = 256u;
+layout(push_constant, scalar) uniform P { uint64_t dst; } p;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (t == 0u) U32(p.dst).v[0] = gl_WorkGroupSize.x;
+    U32(p.dst + 4ul + uint64_t(t) * 4ul).v[0] = 1u;
+}

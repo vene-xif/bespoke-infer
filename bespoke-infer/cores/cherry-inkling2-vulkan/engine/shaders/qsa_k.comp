@@ -58,6 +58,9 @@ uint run_start(uint n) {
 }
 
 shared float red[4];      // per-block sum-of-squares (prefill KB and finalize KBf)
+// ROI #8: the staged 4-row mean of the block a half-workgroup owns. Sized 1 outside QKB = 5 so the
+// decode pipelines keep the old LDS footprint; the staged form is 9 KiB -> >= 6 WGs/CU.
+shared float mean[QKB == 5u ? NE : 1u];
 
 void main() {
     const uint run = gl_WorkGroupID.x;
@@ -145,6 +148,52 @@ void main() {
             for (uint s = 0u; s < SLICES; ++s) acc += F32(pb + uint64_t(s) * (128ul * 4ul)).v[0];
         }
         red[t >> 6u] = subgroupAdd(act ? acc * acc : 0.0);   // one value per wave (per-lane writes would race)
+        barrier();
+        if (act) {
+            const bool halfA = (t >> 7u) == 0u;
+            float ss = (halfA ? red[0] + red[1] : red[2] + red[3]) * (1.0f / 128.0f);
+            float scale = inversesqrt(ss + 1e-6f);
+            float y = acc * scale * F32(p.w + uint64_t(QLAYER) * LSTRIDE + KNOFF + uint64_t(d) * 4ul).v[0];
+            float y1 = subgroupShuffleXor(y, 1u);
+            if ((t & 1u) == 0u) U32(p.kc + uint64_t(res * 8u + QLAYER) * uint64_t(p.nblk) * 256ul + uint64_t(b) * 256ul).v[d >> 1u] = packHalf2x16(vec2(y, y1));
+        }
+        return;
+    }
+
+    // QKB == 5 (ROI #8): prefill KB with the mean staged once per block half. Output is byte-identical
+    // to QKB == 1: the same blocked mean formula, the same ascending e order and the same * 0.25f.
+    if (QKB == 5u) {
+        const uint b0 = (pos0 >> 2u) + gl_WorkGroupID.y * 2u;
+        float acc = 0.0;
+        for (uint hl = 0u; hl < 2u; ++hl) {
+            const uint bh = b0 + hl;
+            const bool acth = i0 + nseq <= n && bh >= (pos0 >> 2u) && bh < p.nblk && 4u * bh + 3u <= pos_end;
+            uint64_t sh[4];
+            [[unroll]]
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint pos = 4u * bh + j;
+                sh[j] = pos >= pos0 ? p.x + uint64_t(i0 + (pos - pos0)) * (NE * 4ul) : kt + uint64_t(pos & 15u) * (NE * 4ul);
+            }
+            // all 256 threads stage the whole block (NE = 2304 = 9 x 256): one 4-row mean per dim
+            for (uint e = t; e < NE; e += 256u) {
+                mean[e] = acth ? (F32(sh[0]).v[e] + F32(sh[1]).v[e] + F32(sh[2]).v[e] + F32(sh[3]).v[e]) * 0.25f : 0.0;
+            }
+            barrier();
+            // this half's 128 lanes run the ordered dot (the other half is idle in this epoch)
+            if (act && (t >> 7u) == hl) {
+                for (uint e = 0u; e < NE; e += 2u) {
+                    // w[e][d], w[e+1][d] in-dim-major (QSAT): dword loads, the (d, d+1) pair broadcast
+                    // within the lane pair - exactly the QKB == 1 arithmetic, one mean load per dim.
+                    vec2 wp0 = unpackHalf2x16(U32(wk + uint64_t(e) * 256ul + uint64_t(d & 126u) * 2ul).v[0]);
+                    vec2 wp1 = unpackHalf2x16(U32(wk + uint64_t(e + 1u) * 256ul + uint64_t(d & 126u) * 2ul).v[0]);
+                    float w0 = wp0[d & 1u];
+                    float w1 = wp1[d & 1u];
+                    acc += mean[e] * w0 + mean[e + 1u] * w1;
+                }
+            }
+            barrier();
+        }
+        red[t >> 6u] = subgroupAdd(act ? acc * acc : 0.0);
         barrier();
         if (act) {
             const bool halfA = (t >> 7u) == 0u;

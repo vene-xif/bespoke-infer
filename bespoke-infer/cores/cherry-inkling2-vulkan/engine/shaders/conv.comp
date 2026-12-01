@@ -8,6 +8,9 @@
 // x[r][c] = sum_e rw[r][e] * dn[r * k + e][c] (the MoE combine).
 #include "common.glsl"
 layout(local_size_x = 256) in;
+// ROI #4: mode 1 commits once per sequence RUN (grid.y = nrun) instead of once per batch row
+// (grid.y = n). The run walk reads only the tick block, so the dispatch is bit-identical.
+layout(constant_id = 0) const uint RUNGRID = 0u;
 layout(push_constant, scalar) uniform P {
     uint64_t x, y, w, dyn, state, tick;
     uint C;          // channels of this convolution
@@ -71,6 +74,20 @@ void main() {
     uint c = gl_GlobalInvocationID.x;
     if (c >= p.C) return;
     uint r = gl_WorkGroupID.y;
+    if (p.mode == 1u && RUNGRID != 0u) {
+        // one workgroup per run: walk the run starts (same maximal-same-seq groups write_tick counts)
+        uint q = r;
+        if (q >= U32(p.tick).v[1]) return;            // more WGs than live runs: nothing to commit
+        uint r0 = 0u;
+        for (uint s = 0u; s < q; ++s) {
+            uint ns0 = row_nseq(p.tick, r0);
+            if (ns0 == 0u) return;                    // malformed tick: never commit garbage taps
+            r0 += ns0;
+        }
+        if (r0 >= tick_n(p.tick)) return;
+        commit(r0, row_seq(p.tick, r0), row_nseq(p.tick, r0), c);
+        return;
+    }
     if (r >= tick_n(p.tick)) return;
     uint seq = row_seq(p.tick, r), r0 = row_r0(p.tick, r), ns = row_nseq(p.tick, r);
     int i = int(r - r0);

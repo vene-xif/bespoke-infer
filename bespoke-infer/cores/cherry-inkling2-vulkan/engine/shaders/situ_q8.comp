@@ -9,7 +9,11 @@
 #include "common.glsl"
 #include "situ.glsl"
 
-layout(local_size_x = 256) in;
+layout(local_size_x_id = 0) in;
+// ROI #6: F = 1152 = 36 Q8_1 blocks x 32 values = 144 threads x 8 values, so a 144-thread workgroup
+// has no idle shader thread (legacy 256 leaves 112 idle). Same block/lane mapping; `local_size_x_id`
+// and `constant_id` MUST share slot 0 (Gpu::pipe binds spec[i] to constant_id i).
+layout(constant_id = 0) const uint WGS = 256u;
 layout(push_constant, scalar) uniform P {
     uint64_t gu, xq, tick;
     uint F, k;
@@ -26,6 +30,10 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     uint i = t * 8u;
     if (i >= p.F) return;
+    // Q8_1 block guard before any load (F % 32 == 0 is the host contract; a future F < WGS * 8
+    // must never read past the gate_up row).
+    uint blk = t >> 2u, part = t & 3u;
+    if (blk >= p.F / 32u) return;
 
     uint64_t gb = p.gu + (uint64_t(pair) * 2u * p.F + i) * 4ul;
     uint64_t ub = gb + uint64_t(p.F) * 4ul;
@@ -51,7 +59,6 @@ void main() {
     int q[8];
     [[unroll]] for (uint j = 0u; j < 8u; ++j) q[j] = clamp(int(round(v[j] * inv)), -127, 127);
     // one workgroup covers 64 blocks of 32 lanes: F <= 2048 (the host asserts the gate_up width)
-    uint blk = t >> 2u, part = t & 3u;
     uint64_t dst = p.xq + (uint64_t(pair) * (p.F / 32u) + blk) * 40ul;
     U32(dst + uint64_t(2u * part) * 4ul).v[0] = pack4(q[0], q[1], q[2], q[3]);
     U32(dst + uint64_t(2u * part + 1u) * 4ul).v[0] = pack4(q[4], q[5], q[6], q[7]);

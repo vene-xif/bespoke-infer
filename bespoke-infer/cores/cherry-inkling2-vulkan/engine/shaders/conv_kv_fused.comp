@@ -29,6 +29,8 @@
 // Both streams write disjoint channel ranges of `state` and `hist`, so no cross-stream ordering is needed.
 #include "common.glsl"
 layout(local_size_x = 64) in;
+// ROI #4: mode 1 commits once per sequence RUN (grid.y = nrun) instead of once per batch row.
+layout(constant_id = 0) const uint RUNGRID = 0u;
 layout(push_constant, scalar) uniform P {
     uint64_t xk, yk, wk, dynk;   // K: input / output / weights [C*4] / dynamic taps [rows*4*heads] (0: static)
     uint64_t xv, yv, wv, dynv;   // V: same
@@ -156,6 +158,21 @@ void main() {
         s = Side(p.xv, p.yv, p.wv, p.dynv, p.coffv, p.normv);
     }
     uint r = gl_WorkGroupID.y;
+    if (p.mode == 1u && RUNGRID != 0u) {
+        // one workgroup per run: the same tick walk as conv.comp (bit-identical commit set)
+        if (r >= U32(p.tick).v[1]) return;
+        uint r0 = 0u;
+        for (uint s = 0u; s < r; ++s) {
+            uint ns0 = row_nseq(p.tick, r0);
+            if (ns0 == 0u) return;
+            r0 += ns0;
+        }
+        if (r0 >= tick_n(p.tick)) return;
+        uint sq = row_seq(p.tick, r0), ns1 = row_nseq(p.tick, r0);
+        if (c < p.C) commit(s, r0, sq, ns1, c);
+        if (c + 64u < p.C) commit(s, r0, sq, ns1, c + 64u);
+        return;
+    }
     if (r >= tick_n(p.tick)) return;
     uint seq = row_seq(p.tick, r), r0 = row_r0(p.tick, r), ns = row_nseq(p.tick, r);
     int i = int(r - r0);
