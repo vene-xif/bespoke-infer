@@ -1,0 +1,101 @@
+#version 460
+// mix_a_conv_32.comp: wave32 twin of mix_a_conv.comp. Grid (D / 32, n, 1): sl = gl_WorkGroupID.x,
+// b = gl_WorkGroupID.y, channel i = sl * 32 + lane. 72 workgroups at n = 1 on 80 CUs instead of
+// mix_a_conv's 9 x 256-channel workgroups, so the deferred-conv mix composes with mix32.
+// Push = mix_a_32's prefix + the exact mix_a_conv conv block (176 B; pipe_w32 specializes NS/NQ).
+// Helpers xin/past/conv_row/commit/capture are verbatim from mix_a_conv.comp (FMA shape preserved).
+// n == 1: capture, conv, inline commit, mix (the only state reader). n = 2..8: WG b == 0 captures
+// the chist block; each row computes its own conv output from read-only conv_state; the post-batch
+// commit runs in mix_b_32's phase 2. Partials use mix_a_32's 60-slot reduction and [row][grid.x][60]
+// layout so mix_b_32 reads them unchanged; inactive slots are explicitly zero.
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint NS = 5u;
+layout(constant_id = 1) const uint NQ = 1u;
+layout(push_constant, scalar) uniform P {
+    uint64_t st[6]; uint64_t q, part, tick; uint ns, nq, D;
+    uint32_t pad; uint64_t cx, cy, cw, cstate, cdn, crw;
+    uint cC, ccoff, csstride, cld; float cnorm; uint cflags, ck; uint64_t chist;
+} p;
+shared float red[4][60];
+float xin(uint row, uint c) {
+    if ((p.cflags & 2u) != 0u) {
+        float s = 0.0;
+        for (uint e = 0u; e < p.ck; ++e) s += GF32(p.crw).v[row * p.ck + e] * ldf(p.cdn, uint64_t((uint64_t(row) * p.ck + e) * p.cld + c));
+        return s;
+    }
+    return ldf(p.cx, uint64_t(row) * p.cld + c);
+}
+float past(uint seq, uint tap, uint c) {
+    uint totc = p.csstride / 3u;
+    return ldf(p.cstate, uint64_t(uint64_t(seq) * p.csstride + tap * totc + p.ccoff + c));
+}
+float conv_row(uint r, uint r0, uint seq, int i, uint c) {
+    float xs[4];
+    for (int k = 0; k < 4; ++k) { int j = i - k; xs[k] = j >= 0 ? xin(r0 + uint(j), c) : past(seq, uint(3 + j), c); }
+    float o = 0.0;
+    for (uint j = 0u; j < 4u; ++j) o += xs[3u - j] * F32(p.cw).v[c * 4u + j];
+    uint64_t yi = uint64_t(r) * p.cld + c;
+    float res = (xs[0] + o) * p.cnorm;
+    if ((p.cflags & 1u) != 0u) res = ldf(p.cy, yi) + res;
+    stf(p.cy, yi, res); return res;
+}
+void commit(uint r0, uint seq, uint nseq, uint c) {
+    float h[3];
+    for (uint k = 0u; k < 3u; ++k) {
+        int j = int(nseq) - 3 + int(k);
+        h[k] = j >= 0 ? xin(r0 + uint(j), c) : past(seq, uint(int(k) + int(nseq)), c);
+    }
+    uint totc = p.csstride / 3u;
+    for (uint k = 0u; k < 3u; ++k) stf(p.cstate, uint64_t(uint64_t(seq) * p.csstride + k * totc + p.ccoff + c), h[k]);
+}
+void capture(uint seq, uint r0, uint nseq, uint c) {
+    uint totc = p.csstride / 3u; uint64_t hb = p.chist + uint64_t(seq) * 11u * totc * 4u;
+    for (uint k = 0u; k < 3u; ++k) stf(hb, k * totc + p.ccoff + c, past(seq, k, c));
+    for (uint j = 0u; j < nseq; ++j) stf(hb, (3u + j) * totc + p.ccoff + c, xin(r0 + j, c));
+}
+void main() {
+    uint sl = gl_WorkGroupID.x, b = gl_WorkGroupID.y;
+    uint nrows = tick_n(p.tick);
+    if (b >= nrows || nrows == 0u) return;
+    uint t = gl_LocalInvocationID.x;
+    uint i = sl * 32u + t;
+    bool in_ = i < p.D;
+    // The caller gates the fusion on a single run covering every row (n == 1, or spec-2 verify with
+    // runs1): row 0's (seq, r0, nseq) describes the whole batch.
+    uint seq = row_seq(p.tick, 0u), r0 = row_r0(p.tick, 0u), nseq = row_nseq(p.tick, 0u);
+    uint r = r0 + b;
+    float xout = 0.0; bool fused = false;
+    if (nrows == 1u) {
+        if (in_ && nseq == 1u) {
+            if (p.chist != 0u) capture(seq, r0, nseq, i);
+            xout = conv_row(0u, 0u, seq, 0, i); commit(0u, seq, 1u, i); fused = true;
+        }
+    } else {
+        if (b == 0u && in_ && p.chist != 0u && nseq <= 8u) capture(seq, r0, nseq, i);
+        if (in_) { xout = conv_row(r, r0, seq, int(b), i); fused = true; }
+    }
+    // mix_row with mix_a_32's 32-lane subgroup tree: all 60 slots are zeroed first so slots outside
+    // the NS/NQ-active set are deterministically 0.0 (mix_b_32 reads exactly [row][72][60]).
+    float v[NS], qv[NQ];
+    for (uint s = 0u; s < NS; ++s) v[s] = in_ && s < p.ns ? (fused && p.st[s] == p.cy ? xout : ldf(p.st[s], uint64_t(uint64_t(r) * p.D + i))) : 0.0;
+    for (uint qi = 0u; qi < NQ; ++qi) qv[qi] = in_ && qi < p.nq ? F32(p.q).v[qi * p.D + i] : 0.0;
+    float a[60];
+    for (uint k = 0u; k < 60u; ++k) a[k] = 0.0;
+    for (uint s = 0u; s < NS; ++s) {
+        for (uint s2 = 0u; s2 < NS; ++s2) if (s2 >= s) a[s * 6u + s2] = v[s] * v[s2];
+        for (uint qi = 0u; qi < NQ; ++qi) a[36u + s * 4u + qi] = v[s] * qv[qi];
+    }
+    for (uint k = 0u; k < 60u; ++k) a[k] = subgroupAdd(a[k]);
+    if (subgroupElect()) for (uint k = 0u; k < 60u; ++k) red[gl_SubgroupID][k] = a[k];
+    barrier();
+    uint64_t pb = uint64_t((uint64_t(b) * gl_NumWorkGroups.x + sl) * 60u);
+    float s0 = 0.0;
+    for (uint w = 0u; w < gl_NumSubgroups; ++w) s0 += red[w][t];
+    stf(p.part, pb + uint64_t(t), s0);
+    if (t < 28u) {
+        float s1 = 0.0;
+        for (uint w = 0u; w < gl_NumSubgroups; ++w) s1 += red[w][t + 32u];
+        stf(p.part, pb + uint64_t(t + 32u), s1);
+    }
+}

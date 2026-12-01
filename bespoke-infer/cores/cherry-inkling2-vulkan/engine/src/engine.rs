@@ -331,10 +331,11 @@ pub(crate) const DEDUP_UNR: u32 = 1;      // compiler-unrolled superblock loop (
 /// workgroup-uniform `it >= items[0]` guard retires every surplus item workgroup before its first barrier.
 pub(crate) const DEDUP_GRID_ITEMS: u32 = 64;
 
-/// Decode P2.3: depth mix on the wave32 pipelines (mix_a_32 / mix_b_32, requiredSubgroupSize = 32, D / 32 = 72
-/// partial slices instead of 9) for decode-sized batches (n <= 16). Default ON; `CHERRY_NO_MIX32=1` opts out so
-/// the same binary A/Bs the wave64 pair. Not bit-identical to wave64 (different reduction tree), row-count
-/// invariant (selftest filter mix32).
+/// Decode P2.3 / ROI #19: depth mix on the wave32 pipelines (mix_a_32 / mix_b_32, and the fused
+/// mix_a_conv_32 when a mix carries a deferred conv): requiredSubgroupSize = 32, D / 32 = 72 partial
+/// slices instead of 9. Decode-sized batches (n <= 16). Opt-in: `CHERRY_MIX32=1` enables it; default
+/// OFF until the owner has run the paired GPU A/B + KL + spec-check on the corrected polarity. The
+/// wave32 tree is not bit-identical to wave64, but row-count invariant (selftest filter mix32).
 fn mix32_on() -> bool {
     std::env::var("CHERRY_MIX32").is_ok_and(|v| v == "1")
 }
@@ -2881,21 +2882,47 @@ impl K<'_> {
         Ok(())
     }
 
+    /// ROI #19: wave32 twin of `mix_a_conv` - the same 176-B push and conv helpers, dispatched on
+    /// grid (D / 32, n, 1) with NS / NQ specialization. Phase 1 writes mix_a_32's [rows][72][60]
+    /// partials; the n >= 2 state commit still runs in phase 2 (`mix_b_32`).
+    fn mix_a_conv_32(&self, rec: &mut Rec, push_a: &Push, pc: &PendingConv, ns: usize, nq: usize) -> Result<()> {
+        let (dn, rw, kk) = pc.ci.comb.unwrap_or((pc.x, pc.x, 0));
+        let push = push_a
+            .clone()
+            .p(pc.x)
+            .p(pc.y)
+            .p(pc.w)
+            .p(self.conv_state(pc.v))
+            .p(dn)
+            .p(rw)
+            .u(D as u32)
+            .u(pc.coff as u32)
+            .u((3 * CONV_C) as u32)
+            .u(D as u32)
+            .f(pc.norm)
+            .u(pc.ci.acc as u32 | (pc.ci.comb.is_some() as u32) << 1)
+            .u(kk)
+            .p(self.conv_hist(pc.v));
+        assert_eq!(push.0.len(), 176, "mix_a_conv_32 push layout");
+        let p = self.g().pipe_w32("mix_a_conv_32", &[ns as u32, nq as u32])?;
+        rec.dispatch(self.g(), &p, &push, (D as u32 / 32, self.n as u32, 1));
+        Ok(())
+    }
+
     /// Up to two independent depth mixes side by side (one barrier per phase; each its own partial-sum buffer).
-    /// Decode batches (n <= 16) run the wave32 pair (mix_a_32 / mix_b_32): grid.x = D / 32 slices, grid.y = rows,
-    /// so the partial layout is [rows][D / 32][60] = n * 72 * 60 floats <= 16 * 72 * 60 = 69_120 < the mixp
-    /// slot size (NMAX * 9 * 60 = 552_960 floats) and mixp is reused as-is. Prefill keeps the wave64 pair.
-    /// A mix carrying a deferred conv (decode P0, see `PendingConv`) runs the wave64 pair for BOTH mixes of
-    /// the call: mix_a_conv replaces its phase 1 and writes the [rows][9][60] partial layout, so phase 2 must
-    /// read wave64 partials (mix32 is an opt-in A/B toggle and never combines with the fusion). The item with
-    /// `Some(conv)` carries the conv commit block in its phase-2 push (`mix_b` writes the post-batch
-    /// conv_state for n >= 2).
+    /// Decode batches (n <= 16) run the wave32 pair (mix_a_32 / mix_b_32): grid.x = D / 32 slices,
+    /// so the partial layout is [rows][D / 32][60] = n * 72 * 60 floats <= 16 * 72 * 60 = 69_120 <
+    /// the mixp slot size (NMAX * 9 * 60 = 552_960 floats) and mixp is reused as-is. Prefill keeps
+    /// the wave64 pair. A mix carrying a deferred conv (decode P0, see `PendingConv`) uses the wave32
+    /// phase-1 twin `mix_a_conv_32` when `w32`, so both mixes of the call share the same partial
+    /// layout; phase 2 reads/writes it via the paired shader. The item with `Some(conv)` carries the
+    /// conv commit block in its phase-2 push (mix_b / mix_b_32 commits the conv_state for n >= 2).
     pub fn mixes(&self, rec: &mut Rec, ms: &[Mix]) -> Result<()> {
         if skip("mix") {
             return Ok(());
         }
         ensure!(ms.len() <= 2);
-        let w32 = mix32_on() && self.n <= 16 && D % 32 == 0 && self.g().supports_w32() && ms.iter().all(|m| m.conv.is_none());
+        let w32 = mix32_on() && self.n <= 16 && D % 32 == 0 && self.g().supports_w32();
         let slices = D.div_ceil(256) as u32;
         let (pa, pb, grid) = if w32 {
             (self.g().pipe_w32("mix_a_32", &[])?, self.g().pipe_w32("mix_b_32", &[])?, (D as u32 / 32, self.n as u32, 1))
@@ -2945,6 +2972,7 @@ impl K<'_> {
         rec.group_begin_t("L842");
         for (m, (a, pc, _)) in ms.iter().zip(&pushes) {
             match pc {
+                Some(pc) if w32 => self.mix_a_conv_32(rec, a, pc, m.states.len(), m.nq)?,
                 Some(pc) => self.mix_a_conv(rec, a, pc, m.states.len(), m.nq)?,
                 None => rec.dispatch(self.g(), &pa, a, grid),
             }
@@ -2968,8 +2996,8 @@ pub struct Mix<'a> {
     pub ostride: usize,
     pub norm: Option<([u64; 3], f32)>,
     /// Decode P0: a convolution deferred into this mix (see `PendingConv`): phase 1 dispatches
-    /// `mix_a_conv` (grid n x slices) instead of `mix_a`, and phase 2 (`mix_b`) carries the conv
-    /// commit block; the state list must contain `pc.y`.
+    /// `mix_a_conv` (or `mix_a_conv_32` under mix32) instead of the plain phase-1 shader, and phase
+    /// 2 (`mix_b` / `mix_b_32`) carries the conv commit block; the state list must contain `pc.y`.
     pub conv: Option<PendingConv>,
 }
 

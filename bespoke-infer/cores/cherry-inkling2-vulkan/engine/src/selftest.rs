@@ -1358,6 +1358,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter.is_empty() || filter == "mix_a_conv" {
         fails += mix_a_conv_check(&g, &mut arena)?;
     }
+    // ROI #19: fused wave32 conv + depth mix vs conv.comp mode 2 + mix_a_32 / mix_b_32 (filter: mix_a_conv_32)
+    if filter.is_empty() || filter == "mix_a_conv_32" {
+        fails += mix_a_conv_32_check(&g, &mut arena)?;
+    }
     // Wave32 depth mix vs the wave64 pair (decode P2.3): filter mix32
     if filter.is_empty() || filter == "mix32" {
         fails += mix32_check(&g, &mut arena)?;
@@ -2183,6 +2187,154 @@ fn mix_a_conv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         let ok = bad == 0;
         fails += !ok as usize;
         eprintln!("mix_a_conv n {n} flags {flags} coff {coff} nq {nq} ({}): {}", if comb { "routed combine" } else { "conv input" }, if ok { "ok" } else { "FAIL" });
+    }
+    Ok(fails)
+}
+
+/// ROI #19: the wave32 fused conv + depth mix (`mix_a_conv_32` + `mix_b_32`, grid (72, n)) against
+/// the unfused `conv` mode 2 (grid (9, 1)) + `mix_a_32` + `mix_b_32` on the same bytes. Bitwise on
+/// the residual y, committed conv state, L-006 chist block, all n * 72 * 60 partials and the mix
+/// output `dst`; also row-count invariance for row 0 of y / dst between n = 1 and n = 4/8 at a fixed
+/// ostride. Both engine shapes (flags 1 plain / flags 3 routed combine) x chist on/off. GPU-only.
+/// filter: mix_a_conv_32.
+fn mix_a_conv_32_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    use crate::engine::{D, CONV_C};
+    const TOTC: usize = CONV_C;
+    const NS: usize = 5; // four blocks + the residual: the LAST state is the conv output at `cy`
+    const KE: usize = 8;
+    const NMAX: usize = 8;
+    let slices = D.div_ceil(256); // 9, conv mode 2 grid.x
+    let w32slices = D / 32; // 72, mix_a_32 / mix_a_conv_32 / mix_b_32 grid.x
+    if !g.supports_w32() {
+        eprintln!("mix_a_conv_32: {} cannot run wave32, skipped", g.name);
+        return Ok(0);
+    }
+    let mut fails = 0usize;
+    let ostride = NMAX * D; // row 0 lands at the same offset for every batch size
+    for &(flags, comb, nq, coff) in &[(1u32, false, 1usize, 2048usize), (3, true, 3, 2048 + D)] {
+        for chist in [true, false] {
+            let mut seed = 0x19a2_32u64 ^ ((flags as u64) << 32) ^ (chist as u64);
+            // Data is generated once at NMAX rows; every n uses the same prefix, so row 0 is the
+            // same fixture across batch sizes (the spec=2 invariance contract).
+            let xs: Vec<f32> = (0..NMAX * D).map(|_| lcg(&mut seed) * 2.0).collect();
+            let y0: Vec<f32> = (0..NMAX * D).map(|_| lcg(&mut seed)).collect();
+            let ws: Vec<f32> = (0..D * 4).map(|_| lcg(&mut seed)).collect();
+            let blocks: Vec<Vec<f32>> = (0..NS - 1).map(|_| (0..NMAX * D).map(|_| lcg(&mut seed)).collect()).collect();
+            let qs: Vec<f32> = (0..nq * D).map(|_| lcg(&mut seed)).collect();
+            let dns: Vec<f32> = (0..NMAX * KE * D).map(|_| lcg(&mut seed) * 2.0).collect();
+            let rws: Vec<f32> = (0..NMAX * KE).map(|_| lcg(&mut seed)).collect();
+            let state0: Vec<f32> = (0..3 * TOTC).map(|_| lcg(&mut seed)).collect();
+            let mut up = |v: &[f32]| -> Result<gpu::Slice> {
+                let s = arena.alloc(g, v.len() * 4)?;
+                s.write(0, v);
+                Ok(s)
+            };
+            let x = up(&xs)?;
+            let w = up(&ws)?;
+            let blk: Vec<gpu::Slice> = blocks.iter().map(|b| up(b)).collect::<Result<Vec<_>>>()?;
+            let q = up(&qs)?;
+            let dn = up(&dns)?;
+            let rw = up(&rws)?;
+            let tick = arena.alloc(g, (16 + 12 * NMAX) * 4)?;
+            let (cx, cdn, crw, kk) = if comb { (dn.addr, dn.addr, rw.addr, KE as u32) } else { (x.addr, x.addr, x.addr, 0u32) };
+            // fused = false: conv mode 2 + mix_a_32 + mix_b_32(zero commit); fused = true:
+            // mix_a_conv_32 + mix_b_32(with commit). Fresh destinations for every arm / batch size.
+            let mut run = |n: usize, fused: bool| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+                let ys = arena.alloc(g, n * D * 4)?;
+                let stt = arena.alloc(g, 3 * TOTC * 4)?;
+                let hi = arena.alloc(g, 11 * TOTC * 4)?;
+                let pt = arena.alloc(g, n * w32slices * 60 * 4)?;
+                let dt = arena.alloc(g, nq * NMAX * D * 4)?;
+                ys.write(0, &y0[..n * D]);
+                stt.write(0, &state0);
+                hi.write(0, &vec![0f32; 11 * TOTC]);
+                pt.write(0, &vec![0f32; n * w32slices * 60]);
+                dt.write(0, &vec![0f32; nq * NMAX * D]);
+                let mut tickw = vec![0u32; 16 + 12 * n];
+                tickw[0] = n as u32;
+                tickw[16] = 0; // row_seq(0)
+                tickw[16 + 3] = 0; // row_r0
+                tickw[16 + 4] = n as u32; // one run covers every row
+                tick.write(0, &tickw);
+                let st: Vec<u64> = blk.iter().map(|s| s.addr).chain([ys.addr]).collect();
+                let mut rec = Rec::new(g, false)?;
+                rec.begin(g, false)?;
+                if fused {
+                    let mut push = Push::new();
+                    for a in st.iter().chain(st.iter().take(1)) {
+                        push = push.p(*a); // pad to 6 as K::mixes does
+                    }
+                    let push = push.p(q.addr).p(pt.addr).p(tick.addr).u(NS as u32).u(nq as u32).u(D as u32)
+                        .p(cx).p(ys.addr).p(w.addr).p(stt.addr).p(cdn).p(crw)
+                        .u(D as u32).u(coff as u32).u((3 * TOTC) as u32).u(D as u32)
+                        .f(1.0f32 / 5f32.sqrt()).u(flags).u(kk)
+                        .p(if chist { hi.addr } else { 0 });
+                    assert_eq!(push.0.len(), 176, "mix_a_conv_32 push layout");
+                    let p = g.pipe_w32("mix_a_conv_32", &[NS as u32, nq as u32])?;
+                    rec.dispatch(g, &p, &push, (w32slices as u32, n as u32, 1));
+                } else {
+                    let pc = g.pipe("conv", &[])?;
+                    let push = Push::new()
+                        .p(cx).p(ys.addr).p(w.addr).p(cx).p(stt.addr).p(tick.addr)
+                        .u(D as u32).u(coff as u32).u((3 * TOTC) as u32).u(D as u32).u(32).u(0).u(2).f(1.0f32 / 5f32.sqrt())
+                        .p(cdn).p(crw).u(flags).u(kk)
+                        .p(if chist { hi.addr } else { 0 });
+                    rec.dispatch(g, &pc, &push, (slices as u32, 1, 1));
+                    let mut pusha = Push::new();
+                    for a in st.iter().chain(st.iter().take(1)) {
+                        pusha = pusha.p(*a);
+                    }
+                    let pusha = pusha.p(q.addr).p(pt.addr).p(tick.addr).u(NS as u32).u(nq as u32).u(D as u32);
+                    let pa = g.pipe_w32("mix_a_32", &[])?;
+                    rec.dispatch(g, &pa, &pusha, (w32slices as u32, n as u32, 1));
+                }
+                let mut pushb = Push::new();
+                for a in st.iter().chain(st.iter().take(1)) {
+                    pushb = pushb.p(*a);
+                }
+                let pushb = pushb.p(q.addr).p(dt.addr).p(tick.addr).p(pt.addr)
+                    .p(q.addr).p(q.addr).p(q.addr)
+                    .u(NS as u32).u(nq as u32).u(D as u32).u(ostride as u32).f(0.0);
+                let pushb = if fused {
+                    pushb.p(cx).p(cdn).p(crw).p(stt.addr).u(coff as u32).u((3 * TOTC) as u32).u(D as u32).u(flags).u(kk)
+                } else {
+                    pushb.p(0).p(0).p(0).p(0).u(0).u(0).u(0).u(0).u(0)
+                };
+                assert_eq!(pushb.0.len(), 180, "mix_b_32 push layout");
+                let pb = g.pipe_w32("mix_b_32", &[])?;
+                rec.dispatch(g, &pb, &pushb, (w32slices as u32, n as u32, 1));
+                rec.end(g)?;
+                let f = g.fence()?;
+                gpu::submit(g, g.cq, rec.cb, f)?;
+                gpu::wait(g, f, 0)?;
+                unsafe { g.device.destroy_fence(f, None) };
+                Ok((ys.read(0, n * D), stt.read(0, 3 * TOTC), hi.read(0, 11 * TOTC), pt.read(0, n * w32slices * 60), dt.read(0, nq * NMAX * D)))
+            };
+            let mut prev_row0: Option<(Vec<f32>, Vec<f32>)> = None; // y row 0, all query dst rows
+            for n in [1usize, 4, 8] {
+                let (ya, sa, ha, pta, da) = run(n, false)?;
+                let (yb, sb, hb, ptb, db) = run(n, true)?;
+                let mut bad = 0usize;
+                for (name, a, b) in [("y", &ya, &yb), ("state", &sa, &sb), ("hist", &ha, &hb), ("part", &pta, &ptb), ("dst", &da, &db)] {
+                    let d = a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                    bad += d;
+                    eprintln!("mix_a_conv_32 n {n} flags {flags} chist {chist} {name}: {d} bit diffs");
+                }
+                let row0 = |v: &[f32]| -> Vec<f32> { (0..nq).flat_map(|qi| v[qi * ostride..qi * ostride + D].to_vec()).collect() };
+                let cur = (yb[..D].to_vec(), row0(&db));
+                if let Some((py, pd)) = &prev_row0 {
+                    let d = cur.0.iter().zip(py).filter(|(a, b)| a.to_bits() != b.to_bits()).count()
+                        + cur.1.iter().zip(pd).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    bad += d;
+                    eprintln!("mix_a_conv_32 n {n} flags {flags} chist {chist} row0 vs n=1: {d} bit diffs");
+                } else {
+                    prev_row0 = Some(cur);
+                }
+                let ok = bad == 0;
+                fails += !ok as usize;
+                eprintln!("mix_a_conv_32 n {n} flags {flags} chist {chist} ({}): {}", if comb { "routed combine" } else { "conv input" }, if ok { "ok" } else { "FAIL" });
+            }
+        }
     }
     Ok(fails)
 }
