@@ -118,3 +118,5 @@ records/2026-12-01_segment-cb-pfz-stable_attempt01.md | gfx1030 | refine | ROI #
 records/2026-12-01_spec-rewind-in-cb_attempt01.md | gfx1030 | refine | ROI #10-C: host-only arm + guarded conv rewind at the next plain CB head; mirror keeps ctl[3] in sync
 records/2026-12-01_topk-stage2-sorted_attempt01.md | gfx1030 | refine | ROI #10-D: register-only bitonic sorted hand with exact pack key and high junk id; opt-in S2MODE
 records/2026-12-01_attn-qsa-load-overhaul_attempt01.md | gfx1030 | refine | ROI #11: BK/BW block hoist, deduped cache probe, optional unroll16 and f16 V lookahead behind QLOAD bitmask
+records/2026-12-01_roi14-union8-v-unroll_attempt01.md | gfx1030 | refine | ROI #14: 8-row D-UNION (8-bit masks, 32k-block bitmap) + V descriptor lookahead; barrier hoist rejected by red-team; CHERRY_QSA_UNION8 opt-in, static gates only
+records/2026-12-01_roi15-qsak-tight-grid-fold_attempt01.md | gfx1030 | refine | ROI #15: replay-safe ceil(nb/4) qsa_k grids + QKB=4 KBf/KT fold; SLICES stays const 8; both toggles opt-in, static gates only

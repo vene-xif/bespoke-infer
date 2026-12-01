@@ -42,10 +42,12 @@ pub const QSA_LAYER_BYTES: usize = 2_950_160;
 // (wq @0 f16, wk @2359296 f16, q_norm_w @2949120 f32, k_norm_w @2949632 f32, w_head @2950144 f32 - the shaders read these offsets)
 const QSA_WH_OFF: usize = 2_950_144;
 
-/// One `uhead` buffer (header + 4 entries per block budget) at selection budget `kblk` blocks:
-/// the single source of truth shared by the Qsa::new alloc and the cache_bytes pool arithmetic.
+/// One `uhead` buffer (header + four-entry-slack per 8-block-budget entry) at selection budget
+/// `kblk` blocks: the single source of truth shared by the Qsa::new alloc and the cache_bytes pool
+/// arithmetic. ROI #14 widened the budget from 4 to 8 rows; the legacy 4-row union emits fewer
+/// entries into the same buffer.
 pub fn uhead_bytes(kblk: u32) -> usize {
-    (8 + 4 * (4 * kblk as usize + 64)) * 4
+    (8 + 4 * (8 * kblk as usize + 64)) * 4
 }
 
 #[derive(Clone, Copy)]
@@ -219,6 +221,7 @@ impl Qsa {
         let qi = warena.alloc(g, 8 * QSA_NFULL * (QSA_HIDX * QSA_DIDX * 4))?;
         let score = warena.alloc(g, 8 * QSA_NFULL * (nblk as usize) * 4)?;
         let sel = warena.alloc(g, 8 * QSA_NFULL * (cfg.kblk as usize) * 4)?;
+        debug_assert_eq!(sel.bytes, 8 * QSA_NFULL * cfg.kblk as usize * 4, "sel row cap");
         // L-017b: decode-side block-key partials (8 E-slices x 128 dims per (res, slot, block-window
         // slot); a decode visit appends at most n/4 + 1 blocks per run, so the 64-entry window cannot
         // alias within one visit). L-017's 4-key attn3 mask buffer is gone: attn_qsa reads sel directly.
@@ -237,6 +240,7 @@ impl Qsa {
                 ensure!(nblk <= 65536, "qsa cache: nblk {nblk} > 65536");
                 ensure!(nres < 256, "qsa cache: slot_id packs res in 11 bits (nres {nres} >= 256)");
                 let req = s.alloc(g, 8 * (cfg.kblk as usize) * 12)?;
+                debug_assert_eq!(req.bytes, 8 * cfg.kblk as usize * 12, "qsa req ring row cap (ROI #2)");
                 let head = s.alloc(g, (sets as usize) * 4)?;
                 let data = s.alloc(g, data_bytes)?;
                 let meta = s.alloc(g, meta_bytes)?;
@@ -384,12 +388,13 @@ mod tests {
     }
 
     /// uhead sizing is one formula shared by the alloc and the pool arithmetic (the accounting used
-    /// to 8x over-count it); absolute sizes match the K-cap audit: K=512 -> 33,824 B, K=2048 -> 132,128 B.
+    /// to 8x over-count it); absolute sizes match the ROI #14 8-row cap: K=512 -> 66,592 B,
+    /// K=1024 -> 132,128, K=2048 -> 263,200.
     #[test]
     fn uhead_sizing() {
-        assert_eq!(uhead_bytes(512), 33_824);
-        assert_eq!(uhead_bytes(1024), 66_592);
-        assert_eq!(uhead_bytes(2048), 132_128);
+        assert_eq!(uhead_bytes(512), 66_592);
+        assert_eq!(uhead_bytes(1024), 132_128);
+        assert_eq!(uhead_bytes(2048), 263_200);
         // cache arithmetic keys on the max (kblk): per-layer entries below it change nothing
         let cfg = QsaCfg { k: [768, 384, 480, 384, 480, 384, 480, 736], kblk: 768, local: 0, sink: 4, qw: 2048, cache_mib: 256 };
         let uniform = QsaCfg { k: [768; QSA_NFULL], ..cfg };

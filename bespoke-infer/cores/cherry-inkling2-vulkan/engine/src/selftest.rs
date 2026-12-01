@@ -3039,7 +3039,7 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
         let sel_s = arena.alloc(g, 8 * nsel * 4)?; // engine layout: sel[(row*8+slot)*kstride + i] - row 0, this slot
         sel_s.write(slot * nsel, sel);
         let part = arena.alloc(g, 8 * nch * 392 * 4)?;
-        let spec = [f.kf, f.vf, f.kbf, f.vbf, kmax as u32, 4, QW, crate::engine::qsa_load_opt()];
+        let spec = [f.kf, f.vf, f.kbf, f.vbf, kmax as u32, 4, QW, 0, 128, 0, 0, crate::engine::qsa_load_opt()];
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
         let p = g.pipe("attn_qsa", &spec)?;
@@ -4318,6 +4318,170 @@ fn qsa_union_scan_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     Ok(bad)
 }
 
+/// ROI #14: eight-row union metadata, 8-bit row masks, the 32768-block bitmap and the full
+/// UC-aligned tail clear. Uses the same shader the engine selects when CHERRY_QSA_UNION8=1.
+fn qsa_union8_scan_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    const K: u32 = 128;
+    const ME: usize = 8 * K as usize + 64;
+    const SEL_ROWS: usize = 8;
+    let sel = arena.alloc(g, SEL_ROWS * 8 * K as usize * 4)?;
+    let uhead = arena.alloc(g, (8 + 4 * ME) * 4)?;
+    let qargs = arena.alloc(g, 12)?;
+    let tick = arena.alloc(g, 64)?;
+    tick.write(0, &[8u32, 1, 8, 0]);
+    assert!(uhead.bytes >= (8 + ME) * 4, "uhead must hold all union8 entries");
+    let run = |nrow: u32, nblk: u32, nsel: u32, slot: u32| -> Result<(Vec<u32>, Vec<u32>)> {
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("qsa_union8", &[])?;
+        let push = Push::new().p(sel.addr).p(uhead.addr).p(qargs.addr).p(tick.addr)
+            .u(nblk).u(K).u(nsel).u(slot).u(nrow);
+        assert_eq!(push.0.len(), 52, "qsa_union8 push layout");
+        rec.dispatch(g, &p, &push, (1, 1, 1));
+        qsa_submit(g, &mut rec)?;
+        Ok((uhead.read::<u32>(0, 8 + 4 * ME), qargs.read::<u32>(0, 3)))
+    };
+    let mut bad = 0usize;
+
+    // n = 2..8: four distinct blocks per row, so only row r's bit is set in its entries.
+    let mut sw = vec![-1i32; SEL_ROWS * 8 * K as usize];
+    for r in 0..8usize {
+        for j in 0..4usize { sw[(r * 8) * K as usize + j] = (16 * r + j) as i32; }
+    }
+    sel.write(0, &sw);
+    for n in 2..=8usize {
+        let (u, a) = run(n as u32, 32768, K, 0)?;
+        let (u2, a2) = run(n as u32, 32768, K, 0)?;
+        let (ucount, nu) = (4 * n, union_chunks(n));
+        let mut ok = u[0] == ucount as u32 && u[1] == nu as u32 && a == [nu as u32, 8, 1]
+            && u == u2 && a == a2;
+        for r in 0..n {
+            for j in 0..4usize {
+                let b = 16 * r + j;
+                // uhead entries are sorted by block, so row r's j-th block has RANK 4*r+j, not b.
+                ok &= u[8 + 4 * r + j] == (((1u32 << r) << 16) | b as u32);
+            }
+        }
+        ok &= (8 + ucount..8 + 32 * nu).all(|i| u[i] == 0); // entire UC-aligned tail
+        if !ok {
+            bad += 1;
+            eprintln!("  qsa_union8 n{n}: U/nu {}/{} args {:?}, first {:?}", u[0], u[1], a, &u[8..12]);
+        }
+    }
+
+    // Dense 256 entries (U=256, nu=8) followed by a sparse 3-entry list with bit 7 only: every
+    // stale chunk word from 8+U up to 8+UC*nu must be cleared, including the old chunk 7.
+    let mut dense = vec![-1i32; SEL_ROWS * 8 * K as usize];
+    for b in 0..256usize {
+        let r = b / 32;
+        dense[(r * 8) * K as usize + b % 32] = b as i32;
+    }
+    sel.write(0, &dense);
+    let (ud, ad) = run(8, 256, K, 0)?;
+    let mut dense_ok = ud[0] == 256 && ud[1] == 8 && ad == [8, 8, 1];
+    for b in 0..256usize {
+        let r = b / 32;
+        dense_ok &= ud[8 + b] == (((1u32 << r) << 16) | b as u32);
+    }
+    if !dense_ok {
+        bad += 1;
+        eprintln!("  qsa_union8 dense: U/nu {}/{} args {:?}", ud[0], ud[1], ad);
+    }
+    let mut sp = vec![-1i32; SEL_ROWS * 8 * K as usize];
+    sp[1] = 1;
+    sp[(3 * 8) * K as usize] = 5;
+    sp[(7 * 8) * K as usize] = 31;
+    sel.write(0, &sp);
+    uhead.write(0, &vec![0xDEAD_BEEFu32; 8 + 4 * ME]);
+    let (us, aus) = run(8, 32768, K, 0)?;
+    let mut sparse_ok = us[0] == 3 && us[1] == 1 && aus == [1, 8, 1]
+        && us[8] == ((1u32 << 16) | 1u32)
+        && us[9] == ((1u32 << 19) | 5u32)
+        && us[10] == ((1u32 << 23) | 31u32);
+    sparse_ok &= (11..40).all(|i| us[i] == 0);
+    if !sparse_ok {
+        bad += 1;
+        eprintln!("  qsa_union8 dense->sparse tail: U/nu {}/{} entries {:?}", us[0], us[1], &us[8..13]);
+    }
+
+    // Fail closed: row count, pool capacity, nsel and slot guards.
+    for (nrow, nblk, nsel, slot) in [(1u32, 32768u32, K, 0u32), (9, 32768, K, 0),
+                                     (8, 0, K, 0), (8, 32769, K, 0),
+                                     (8, 32768, 0, 0), (8, 32768, K + 1, 0), (8, 32768, K, 8)] {
+        let (u, a) = run(nrow, nblk, nsel, slot)?;
+        if u[0] != 0 || u[1] != 0 || a != [0, 8, 1] {
+            bad += 1;
+            eprintln!("  qsa_union8 guard ({nrow},{nblk},{nsel},{slot}): header {:?} args {:?}", &u[..2], a);
+        }
+    }
+
+    // Block 32767 (last bitmap bit) is valid; 32768 is dropped by the nblk guard.
+    sw.fill(-1);
+    sw[0] = 32768;
+    sw[(1 * 8) * K as usize] = 32767;
+    sel.write(0, &sw);
+    let (uf, af) = run(8, 32768, K, 0)?;
+    if uf[0] != 1 || uf[1] != 1 || uf[8] != ((1u32 << 17) | 32767u32) || af != [1, 8, 1] {
+        bad += 1;
+        eprintln!("  qsa_union8 frontier: header {:?} first {:#x} args {:?}", &uf[..2], uf[8], af);
+    }
+
+    // Per-layer K: gather exactly nsel entries per row; stale valid ids past nsel are ignored.
+    let mut sw2 = vec![-1i32; SEL_ROWS * 8 * K as usize];
+    for r in 0..8usize {
+        for j in 0..8usize { sw2[(r * 8) * K as usize + j] = (r * 8 + j) as i32; }
+        for j in 8..32usize { sw2[(r * 8) * K as usize + j] = (100 + j) as i32; }
+    }
+    sel.write(0, &sw2);
+    let (un, an) = run(8, 32768, 8, 0)?;
+    let mut ns_ok = un[0] == 64 && un[1] == 2 && an == [2, 8, 1];
+    for b in 0..64u32 {
+        ns_ok &= un[8 + b as usize] == (((1u32 << (b / 8)) << 16) | b);
+    }
+    if !ns_ok {
+        bad += 1;
+        eprintln!("  qsa_union8 nsel<kstride: U/nu {}/{} args {:?}", un[0], un[1], an);
+    }
+
+    // K=2048 ceiling: 8 rows x 2048 distinct blocks -> U=16384, nu=512.
+    {
+        let k2 = 2048u32;
+        let me2 = 8 * k2 as usize + 64;
+        let sel2 = arena.alloc(g, SEL_ROWS * 8 * k2 as usize * 4)?;
+        let uh2 = arena.alloc(g, (8 + 4 * me2) * 4)?;
+        assert!(uh2.bytes >= (8 + me2) * 4, "uhead K=2048 too small");
+        let mut w = vec![-1i32; SEL_ROWS * 8 * k2 as usize];
+        for r in 0..8usize {
+            for j in 0..k2 as usize { w[(r * 8) * k2 as usize + j] = (r * k2 as usize + j) as i32; }
+        }
+        sel2.write(0, &w);
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        let p = g.pipe("qsa_union8", &[])?;
+        let push = Push::new().p(sel2.addr).p(uh2.addr).p(qargs.addr).p(tick.addr)
+            .u(16384).u(k2).u(k2).u(0).u(8);
+        assert_eq!(push.0.len(), 52, "qsa_union8 push layout");
+        rec.dispatch(g, &p, &push, (1, 1, 1));
+        qsa_submit(g, &mut rec)?;
+        let u = uh2.read::<u32>(0, 8 + 4 * me2);
+        let a = qargs.read::<u32>(0, 3);
+        let mut ok = u[0] == 16384 && u[1] == 512 && a == [512, 8, 1];
+        for i in (0..16384usize).step_by(512) {
+            let r = i / 2048;
+            ok &= u[8 + i] == (((1u32 << r) << 16) | i as u32);
+        }
+        if !ok {
+            bad += 1;
+            eprintln!("  qsa_union8 K=2048: U/nu {}/{} args {:?}, e0 {:#x}", u[0], u[1], a, u[8]);
+        }
+    }
+    eprintln!("{:9} scan/guards mismatches {} {}", "qsa_union8", bad, if bad == 0 { "ok" } else { "FAIL" });
+    Ok(bad)
+}
+
+/// n rows -> number of UC-aligned 32-entry union chunks.
+fn union_chunks(n: usize) -> usize { (4 * n).div_ceil(32) }
+
 /// Fold QSA partials with the sink included, matching attn_qsa_merge's arithmetic.
 fn qsa_fold(part: &[f32], stride: usize, nc: usize, r: usize, g: usize, h: usize) -> (f32, f32, [f32; 128]) {
     let b = (r * 8 + g) * stride;
@@ -4335,19 +4499,19 @@ fn qsa_fold(part: &[f32], stride: usize, nc: usize, r: usize, g: usize, h: usize
 }
 
 /// L-024c end-to-end parity: per-row baseline vs exact union gather + window, all KV sources.
-fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail_s: &gpu::Slice, bkv_s: &gpu::Slice) -> Result<usize> {
+fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail_s: &gpu::Slice, bkv_s: &gpu::Slice, n: usize, wide: bool) -> Result<usize> {
     use crate::engine::NMAX;
     use std::collections::{BTreeMap, BTreeSet};
     const QW: u32 = 1024; // the QW spec constant this fixture pins (engine default)
     let kmax = crate::engine::qsa_kmax() as usize; // ROI #9: baseline and union arms use the SAME kmax
     let wch = (QW as usize + 31).div_ceil(kmax); // window chunks: qsa_union_cap / merge fold / window grid
-    let n = 4usize;
+    // ROI #14: n = 2..8 rows; `wide` selects the same pipeline the engine selects (8-bit masks).
     let k = 128u32;
     let slot = f.slot;
     let pos0 = f.nk - n;
     let kme = |pos: usize| if pos + 1 > QW as usize { (pos + 1 - QW as usize) & !31 } else { 0 };
     let nblk = f.nk.div_ceil(4) as u32;
-    let max_entries = 4 * k as usize + 64;
+    let max_entries = (if wide { 8 } else { 4 }) * k as usize + 64;
     let nch_cap = max_entries.div_ceil(32) + wch;
     let nch_base = (4 * k as usize + QW as usize + 31 + kmax - 1) / kmax;
     assert!(nch_cap <= 1024, "attn_qsa_merge cm/ce[1024] cannot fold {nch_cap} chunks");
@@ -4385,7 +4549,7 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
         for i in 0..124usize {
             sw[(r * 8 + slot) * k as usize + i] = ((i * 7 + r) % 160) as i32;
         }
-        sw[(r * 8 + slot) * k as usize + 124] = nblk as i32 - 1;
+        if wide && n == 8 { sw[(7 * 8 + slot) * k as usize + 124] = nblk as i32 - 2; } // bit-7-only block
         sw[(r * 8 + slot) * k as usize + 125] = nblk as i32;
         sw[(r * 8 + slot) * k as usize + 126] = -1;
         sw[(r * 8 + slot) * k as usize + 127] = -1;
@@ -4399,7 +4563,7 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
     part_u.write(0, &vec![0f32; n * 8 * nch_cap * 392]);
     let att_b = arena.alloc(g, n * 3072 * 4)?;
     let att_u = arena.alloc(g, n * 3072 * 4)?;
-    let spec = [f.kf, f.vf, f.kbf, f.vbf, kmax as u32, 4, QW, crate::engine::qsa_load_opt()];
+    let spec = [f.kf, f.vf, f.kbf, f.vbf, kmax as u32, 4, QW, 0, 128, 0, 0, crate::engine::qsa_load_opt()];
     let scale = 0.1f32;
     let qsa_push = |kstride: u32, nsel: u32, nch: u32, uhead: u64| {
         let push = Push::new()
@@ -4436,7 +4600,7 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
     let run_union = || -> Result<()> {
         let mut rec = Rec::new(g, false)?;
         rec.begin(g, false)?;
-        let pu = g.pipe("qsa_union", &[])?;
+        let pu = g.pipe(if wide { "qsa_union8" } else { "qsa_union" }, &[])?;
         let push = Push::new().p(sel.addr).p(uhead.addr).p(qargs.addr).p(tick.addr)
             .u(nblk).u(k).u(k).u(slot as u32).u(n as u32);
         assert_eq!(push.0.len(), 52, "qsa_union push layout");
@@ -4576,9 +4740,9 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
         bad += 1;
         eprintln!("  qsa_union parity: repeated run not byte-identical");
     }
-    eprintln!("{:9} fmt {}/{} pool {} D-UNION U {} nu {} nc {} mismatches {} {}", "qsa_union", f.kf, f.vf,
-              if pool_s.ptr.is_null() { "vram" } else { "host" }, uh[0], uh[1], nc, bad,
-              if bad == 0 { "ok" } else { "FAIL" });
+    eprintln!("{:9} fmt {}/{} pool {} rows {} {} U {} nu {} nc {} mismatches {} {}", "qsa_union", f.kf, f.vf,
+              if pool_s.ptr.is_null() { "vram" } else { "host" }, n, if wide { "union8" } else { "union4" },
+              uh[0], uh[1], nc, bad, if bad == 0 { "ok" } else { "FAIL" });
     Ok(bad)
 }
 
@@ -5322,7 +5486,94 @@ fn qsa_k_case(g: &Gpu, arena: &mut Arena) -> Result<usize> {
             }
         }
     }
-    let ok = bad == 0 && guard_bad == 0;
+
+    // Step D (ROI #15): tight replay-safe grids and the QKB=4 KT fold must be byte-identical to the
+    // shipped KBs/KBf + standalone KT shape. For each (nseq, pos0 % 4) we run three arms over the
+    // SAME x / kps / initial kt: legacy grid, tight grid, and tight grid with the fold. Cases with
+    // zero completed blocks are included (KT-only); a two-run tick checks that wy>0 WGs never
+    // write another run's tail.
+    const KT_INIT: f32 = -12345.0;
+    let kt_init = vec![KT_INIT; NRES * NLAYER * 16 * NE];
+    let kt_a = arena.alloc(g, NRES * NLAYER * KTSLOT)?;
+    let kt_b = arena.alloc(g, NRES * NLAYER * KTSLOT)?;
+    let kt_c = arena.alloc(g, NRES * NLAYER * KTSLOT)?;
+    let kc_a = arena.alloc(g, kc_bytes)?;
+    let kc_b = arena.alloc(g, kc_bytes)?;
+    let kc_c = arena.alloc(g, kc_bytes)?;
+    let take = |rec: &mut Rec, mode: u32, gy: u32, gz: u32, x: u64, tick: u64, kc: u64, kt_addr: u64| -> Result<()> {
+        let p = g.pipe("qsa_k", &[QLAYER, mode])?;
+        let push = Push::new().p(x).p(kt_addr).p(kc).p(ws.addr).p(tick).u(NBLK).p(kps.addr);
+        assert_eq!(push.0.len(), 56, "qsa_k push layout");
+        rec.dispatch(g, &p, &push, (8, gy, gz));
+        Ok(())
+    };
+    let kt_words = |buf: &crate::gpu::Slice| -> Vec<u32> {
+        let mut v = Vec::with_capacity(2 * 16 * NE);
+        for res in 0..2usize {
+            // read::<u32> takes an element offset (each f32/u32 element is 4 B), matching line 5555.
+            let off = (res * NLAYER + QLAYER as usize) * 16 * NE;
+            v.extend_from_slice(&buf.read::<u32>(off, 16 * NE));
+        }
+        v
+    };
+    let mut grid_bad = 0usize;
+    let mut fold_bad = 0usize;
+    let mut check_case = |x: Vec<f32>, tw: Vec<u32>, label: String, grid_bad: &mut usize, fold_bad: &mut usize| -> Result<()> {
+        let n = tw[0] as usize;
+        let nbnew = n.div_ceil(4) as u32;
+        let legacy_ny = (n / 4 + 3) as u32;
+        let xs = arena.alloc(g, x.len() * 4)?;
+        xs.write(0, &x);
+        let tick = arena.alloc(g, tw.len() * 4)?;
+        tick.write(0, &tw);
+        kc_a.write(0, &poison);
+        kc_b.write(0, &poison);
+        kc_c.write(0, &poison);
+        kt_a.write(0, &kt_init);
+        kt_b.write(0, &kt_init);
+        kt_c.write(0, &kt_init);
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        take(&mut rec, 2, legacy_ny * 2, 8, xs.addr, tick.addr, kc_a.addr, kt_a.addr)?;
+        take(&mut rec, 3, legacy_ny, 1, xs.addr, tick.addr, kc_a.addr, kt_a.addr)?;
+        take(&mut rec, 0, 1, 1, xs.addr, tick.addr, kc_a.addr, kt_a.addr)?;
+        take(&mut rec, 2, nbnew, 8, xs.addr, tick.addr, kc_b.addr, kt_b.addr)?;
+        take(&mut rec, 3, nbnew, 1, xs.addr, tick.addr, kc_b.addr, kt_b.addr)?;
+        take(&mut rec, 0, 1, 1, xs.addr, tick.addr, kc_b.addr, kt_b.addr)?;
+        take(&mut rec, 2, nbnew, 8, xs.addr, tick.addr, kc_c.addr, kt_c.addr)?;
+        take(&mut rec, 4, nbnew, 1, xs.addr, tick.addr, kc_c.addr, kt_c.addr)?;
+        rec.end(g)?;
+        submit(rec, g)?;
+        let (pa, pb, pc) = (kc_a.read::<u32>(0, kc_bytes / 4), kc_b.read::<u32>(0, kc_bytes / 4), kc_c.read::<u32>(0, kc_bytes / 4));
+        let (ta, tb, tc) = (kt_words(&kt_a), kt_words(&kt_b), kt_words(&kt_c));
+        if pa != pb || ta != tb {
+            *grid_bad += 1;
+            eprintln!("  qsa_k {label}: tight grid differs (kc {}, kt {})", pa != pb, ta != tb);
+        }
+        if pb != pc || tb != tc {
+            *fold_bad += 1;
+            eprintln!("  qsa_k {label}: QKB=4 fold differs (kc {}, kt {})", pb != pc, tb != tc);
+        }
+        let absent = kt_c.read::<f32>((2 * NLAYER + QLAYER as usize) * 16 * NE, 16 * NE);
+        if absent.iter().any(|&v| v.to_bits() != KT_INIT.to_bits()) {
+            *fold_bad += 1;
+            eprintln!("  qsa_k {label}: fold wrote an absent run's tail");
+        }
+        Ok(())
+    };
+    for nseq in 1usize..=8 {
+        for m in 0u32..4 {
+            let x = mk_x(nseq, 90210 + seed.wrapping_mul(nseq as u64 + 1));
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            check_case(x, tick_for(&[(0, 8 + m, nseq)]), format!("nseq{nseq}/m{m}"), &mut grid_bad, &mut fold_bad)?;
+        }
+    }
+    // Two runs plus absent run 2: only wy==0 of each active run may copy its tail.
+    check_case(mk_x(7, 4242), tick_for(&[(0, 9, 4), (1, 13, 3)]), "multi-run".to_string(), &mut grid_bad, &mut fold_bad)?;
+    bad += grid_bad + fold_bad;
+    eprintln!("{:9} tight-grid {} fold {} {}", "qsa_k_15", grid_bad, fold_bad,
+              if grid_bad == 0 && fold_bad == 0 { "ok" } else { "FAIL" });
+    let ok = bad == 0 && guard_bad == 0 && grid_bad == 0 && fold_bad == 0;
     eprintln!("{:9} nblk guard words {} {}", "qsa_k_guard", guard_bad, if guard_bad == 0 { "ok" } else { "FAIL" });
     Ok((!ok) as usize)
 }
@@ -5455,6 +5706,10 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         let bad = qsa_union_scan_case(g, arena)?;
         fails += bad;
     }
+    {
+        let bad = qsa_union8_scan_case(g, arena)?;
+        fails += bad;
+    }
 
     // 3a1) L-020a4: the QSA gather kernel over a fixture that crosses every source: sel blocks below
     // kme (KVarN tiles + bf16 tail rows), the exact window [kme, pos] (tail rows + bf16 batch cells),
@@ -5473,10 +5728,24 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         fails += (bad > 0) as usize;
         eprintln!("{:9} fmt {kf}/{vf} pool {} mismatches {} {}", "attn_qsa", if host { "host" } else { "vram" }, bad, if bad == 0 { "ok" } else { "FAIL" });
 
-        let bad = qsa_union_case(g, arena, &f, &pool_s, &tail_s, &bkv_s)?;
+        let bad = qsa_union_case(g, arena, &f, &pool_s, &tail_s, &bkv_s, 4, false)?;
         fails += bad;
 
 
+    }
+    // ROI #14: exact wide parity for n = 2..8 on one KV recipe (the scan case pins 8-bit masks,
+    // guards and tail clear for every row count). Same baseline-vs-union CPU oracle as above.
+    for n in 2..=8usize {
+        let f = mk_fix_at(2u32, 2u32, 2u32, 2u32, 1, seed, 1200, 1150, 2048);
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let pool_s = arena.alloc(g, f.pool.len())?;
+        pool_s.write(0, &f.pool);
+        let tail_s = arena.alloc(g, f.tail.len() * 2)?;
+        tail_s.write(0, &f.tail);
+        let bkv_s = arena.alloc(g, f.bkv.len())?;
+        bkv_s.write(0, &f.bkv);
+        let bad = qsa_union_case(g, arena, &f, &pool_s, &tail_s, &bkv_s, n, true)?;
+        fails += bad;
     }
 
     // 3a1b) L-041: the GPU-resident QSA block VRAM cache (docs/plans Rev 2): miss-mode parity +

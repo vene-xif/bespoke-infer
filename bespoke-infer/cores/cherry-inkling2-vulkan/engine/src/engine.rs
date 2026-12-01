@@ -61,6 +61,56 @@ pub fn qsa_kmax() -> u32 {
     *KMAX
 }
 
+/// ROI #14: eight-row D-UNION (`qsa_union8.comp` + `attn_qsa_u.comp` 8-bit row masks). Boot-time
+/// strict 0/1, default 0: recorded CBs freeze pushes, so the wide path needs a paired W=5,7 A/B
+/// before it may become the default. `CHERRY_QSA_UNION=0` still disables union entirely.
+pub(crate) fn qsa_union8_opt() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_QSA_UNION8") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_QSA_UNION8 must be 0 or 1 (got {v})"),
+            },
+            Err(_) => false,
+        }
+    });
+    *ON
+}
+
+/// ROI #15: replay-safe tight `qsa_k` grids `(8, ceil(recorded_nb/4), ...)`. Boot-time strict 0/1,
+/// default 0 until the KBs/KBf dispatch-count A/B decides. `k.n` is the RECORDED batch size; never
+/// derive this grid from `tick_n` at replay time.
+fn qsa_k_grid_tight() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_QSA_KB_GRID") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_QSA_KB_GRID must be 0 or 1 (got {v})"),
+            },
+            Err(_) => false,
+        }
+    });
+    *ON
+}
+
+/// ROI #15: fold the standalone QKB=0 KT dispatch into QKB=4 (KBf + KT, one writer per run).
+/// Boot-time strict 0/1, default 0. The non-sliced prefill path keeps its separate KT dispatch.
+fn qsa_k_fold() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_QSA_KB_FOLD") {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => panic!("CHERRY_QSA_KB_FOLD must be 0 or 1 (got {v})"),
+            },
+            Err(_) => false,
+        }
+    });
+    *ON
+}
+
 /// ROI #10-B: collapse the prefill-only `pfz` key bits on decode/verify segments. Strict 0/1, default 0:
 /// a recorded CB must never silently change its replay identity without a paired A/B.
 fn cb_pfz_stable() -> bool {
@@ -568,7 +618,9 @@ pub const PAGE: usize = 256;
 /// page-table capacity per resident slot (L-017 Phase B: 2048 x 256 = 512k tokens addressable;
 /// the VRAM pool and the QSA caches stay sized independently, pages past them live in host RAM)
 pub const MAXPAGES: usize = 2048;
-/// QSA indexer ceiling in tokens (qsa_union LDS bitmap 4x2048 words = 65536 blocks x 4 tokens).
+/// QSA indexer pool ceiling in tokens. The legacy 4-row union bitmap covers 4x2048 = 65536 blocks;
+/// the ROI #14 8-row bitmap covers 32768 blocks (131072 tokens) and is gated on the ACTIVE depth
+/// even when this pool capacity is larger.
 pub const QSA_MAX_CTX: usize = 262144;
 /// one microbatch in flight: a single GPU has no second device to ping-pong against
 pub const NMB: usize = 1;
@@ -581,13 +633,14 @@ pub const NMB: usize = 1;
 const PART_BYTES: usize = 256 << 20;
 /// L-024c: union entries per attn_qsa_u workgroup and the fixed partial stride.
 const QSA_UNION_UC: usize = 32;
-/// (tokens): ceil((4k+64)/UC) union-gather chunks plus the WCH = ceil((QW+31)/KMAX) window chunks
+/// (tokens): ceil((8k+64)/UC) union-gather chunks plus the WCH = ceil((QW+31)/KMAX) window chunks
 /// dispatched by attn_qsa (kstride = 0) and folded by attn_qsa_merge (`wch` push word - the same
-/// term, never a literal 3; both sites move together with qw). KMAX is ROI #9's `qsa_kmax()`:
-/// one source of truth for the spec word, the window grid and this cap. Sizing gates call this with
-/// the max-layer K (cfg.kblk) and the PART_BYTES guard, never with a per-layer value.
+/// term, never a literal 3; both sites move together with qw). KMAX is ROI #9's `qsa_kmax()`,
+/// one source of truth for the spec word, the window grid and this cap. The 8-row budget (ROI #14)
+/// sizes `uhead` and the union PART arena for both pipelines; the legacy 4-row kernel emits fewer
+/// entries into the same buffer. Sizing gates call this with the max-layer K (cfg.kblk).
 fn qsa_union_cap(kblk: u32, qw: u32) -> usize {
-    (4 * kblk as usize + 64).div_ceil(QSA_UNION_UC) + (qw as usize + 31).div_ceil(qsa_kmax() as usize)
+    (8 * kblk as usize + 64).div_ceil(QSA_UNION_UC) + (qw as usize + 31).div_ceil(qsa_kmax() as usize)
 }
 /// L-022: below the threshold the unsplit block-format scan is safe; past it the 10 s compute-ring
 /// timeout starts, so the full-attention key range switches to the (ck, nch) grid.z split. The
@@ -1226,9 +1279,10 @@ pub struct Card {
     pub nres: usize,
     pub recs: Vec<std::cell::RefCell<Rec>>,
     /// replayed command buffers by (microbatch slot, row bucket, output bucket, multi-row sequence, candidate path,
-    /// speculation mode, shallow context, sparse attention, tap-dump capture) + (pfz, union, dev, arms, runs1,
-    /// ROI #10-C armed-rewind bit). The last bit distinguishes CBs with the head rewind dispatch.
-    pub cache: std::cell::RefCell<std::collections::HashMap<((usize, usize, usize, bool, bool, u8, bool, bool, bool, bool, bool), (usize, bool, bool, u8, bool, bool)), Rec>>,
+    /// speculation mode, shallow context, sparse attention, tap-dump capture) + (pfz, union, union8,
+    /// dev, arms, runs1, ROI #10-C armed-rewind bit). The union8 bit keeps a wide recorded CB from
+    /// replaying past 131072 active tokens.
+    pub cache: std::cell::RefCell<std::collections::HashMap<((usize, usize, usize, bool, bool, u8, bool, bool, bool, bool, bool), (usize, bool, bool, bool, u8, bool, bool)), Rec>>,
     /// speculative drafter (LOG L-006) and its replayed draft command buffers, keyed by draft width W
     pub draft: Option<crate::dspark::Draft>,
     /// `prefill_dump_taps` staging: [4][NMAX][D] f32 on device + host readback, allocated on first use
@@ -1282,6 +1336,9 @@ struct RoundPlan {
     qsa: bool,
     qsa_chain: bool,
     qsa_union: bool,
+    /// ROI #14: the union selected the 8-row pipeline. Part of the CB replay key: a recorded
+    /// wide CB must not be replayed after the active depth crosses 131072 tokens.
+    qsa_union8: bool,
     runs1: bool,
 }
 
@@ -1866,6 +1923,8 @@ pub struct K<'a> {
     pub qsa_chain: bool,
     /// L-024c batch-shape gate for exact D-UNION; the per-visit `!pf` / gatherability gates still apply.
     pub qsa_union: bool,
+    /// ROI #14: the eight-row pipeline was selected (also part of the CB replay key).
+    pub qsa_union8: bool,
     /// L-027 Card B arm bits, computed once per recording from the effective tune choices: bit0 fused
     /// router (VR=0), bit1 packed ctrl_down, bit2 packed ctrl_post, bit3 conv mode-2 reduced grid.
     pub arms: u8,
@@ -3357,16 +3416,26 @@ impl Engine {
             // 64-entry block window (blk & 63), so it needs <= 32 new blocks per run: n/4 + 3 <= 32,
             // n <= 116 (decode rows and small tail chunks; bigger visits keep the prefill shape).
             // CHERRY_QSA_KB=0 pins the old shape everywhere.
+            // ROI #15: the tight grid uses ceil(recorded nb / 4) instead of the old (n/4+3)*2
+            // slack; a completed-block count can never exceed ceil(n/4), and `nb` is the recorded
+            // bucket, so replay keeps the baked grid valid. SLICES stays the shader's plain const 8
+            // (qsa_k.comp hardcodes 288 dims/slice and qsa.rs sizes kps for 8): no slices knob.
             let sliced = k.n <= 116 && std::env::var("CHERRY_QSA_KB").map_or(true, |v| v != "0");
+            let nbnew = k.n.div_ceil(4).max(1) as u32;
+            let tight = qsa_k_grid_tight();
+            let fold = sliced && qsa_k_fold();
+            if sliced { debug_assert!(nbnew <= 32, "sliced kps window holds 64 blocks / 2 per WG"); }
             let push = Push::new().p(nrm[1]).p(qs.kt.addr).p(qs.kc.addr).p(qs.w.addr).p(k.tick).u(qs.nblk).p(qs.kps.addr);
             // epoch A tail: the KBs partials (sliced decode shape) or the prefill-shape KB; plus
             // qsa_q (reads nrm[0], writes qi: independent of qkvr and the append chain)
             if sliced {
                 let pk = g.pipe("qsa_k", &[i as u32, 2])?;
-                rec.dispatch(g, &pk, &push, (8, (k.n / 4 + 3) as u32 * 2, 8));
+                let gy = if tight { nbnew } else { (k.n / 4 + 3) as u32 * 2 };
+                rec.dispatch(g, &pk, &push, (8, gy, 8));
             } else {
                 let pk = g.pipe("qsa_k", &[i as u32, 1])?;
-                rec.dispatch(g, &pk, &push, (8, (k.n / 4 + 3) as u32, 1));
+                let ny = if tight { nbnew } else { (k.n / 4 + 3) as u32 };
+                rec.dispatch(g, &pk, &push, (8, ny, 1));
             }
             if qchain {
                 // qsa_q: raw GEMV, grid (16, 2, 1) = 32 workgroups x 16 slots/WG = 512 slots (RMS folded into qsa_score)
@@ -3375,17 +3444,22 @@ impl Engine {
                 rec.dispatch(g, &pq, &pushq, (16, 2, 1));
             }
             if attn_ep {
-                // epoch B head: KBf + KT (independent of each other and of reltab/kvq/kv_tail;
-                // KT follows KBs across the epoch-A barrier: ring-slot aliasing)
+                // epoch B head: KBf (+ KT when folded) and, in the legacy arms, standalone KT.
+                // KBs ran behind the epoch-A barrier: its kps writes are visible and the old tail
+                // is no longer aliased when the append happens.
                 rec.group_end(g);
                 rec.group_begin_t("L1117b");
             }
             if sliced {
-                let pk = g.pipe("qsa_k", &[i as u32, 3])?;
-                rec.dispatch(g, &pk, &push, (8, (k.n / 4 + 3) as u32, 1));
+                let mode = if fold { 4u32 } else { 3u32 };
+                let pk = g.pipe("qsa_k", &[i as u32, mode])?;
+                let gy = if tight { nbnew } else { (k.n / 4 + 3) as u32 };
+                rec.dispatch(g, &pk, &push, (8, gy, 1));
             }
-            let pk = g.pipe("qsa_k", &[i as u32, 0])?;
-            rec.dispatch(g, &pk, &push, (8, 1, 1));
+            if !fold {
+                let pk = g.pipe("qsa_k", &[i as u32, 0])?;
+                rec.dispatch(g, &pk, &push, (8, 1, 1));
+            }
         } else if attn_ep {
             rec.group_end(g);
             rec.group_begin_t("L1117b");
@@ -3597,13 +3671,18 @@ impl Engine {
                 qcap = (qs.nblk, ki);
                 qunion = k.qsa_union && !pf;
                 if qunion {
+                    debug_assert!(k.n <= 8, "union path is sized for <= 8 rows");
+                    let wide = k.qsa_union8;
+                    let eff_nblk = if wide { qs.nblk.min(32768) } else { qs.nblk };
                     let nch_cap = qsa_union_cap(ki, qw) as u32;
                     // sel -> ascending union blocks with row masks -> indirect args. This runs
                     // before L1152 grouping; the explicit barrier protects INDIRECT_COMMAND_READ.
-                    let pu = g.pipe("qsa_union", &[])?;
+                    // The 8-row shader scans at most 32768 blocks; the host gate uses the ACTIVE
+                    // depth and the key carries `qsa_union8`, so a deeper replay re-records.
+                    let pu = g.pipe(if wide { "qsa_union8" } else { "qsa_union" }, &[])?;
                     let pushu = Push::new()
                         .p(qs.sel.addr).p(qs.uhead.addr).p(qs.qargs.addr).p(k.tick)
-                        .u(qs.nblk).u(qs.cfg.kblk).u(ki).u(i as u32).u(k.n as u32);
+                        .u(eff_nblk).u(qs.cfg.kblk).u(ki).u(i as u32).u(k.n as u32);
                     assert_eq!(pushu.0.len(), 52, "qsa_union push layout");
                     rec.dispatch(g, &pu, &pushu, (1, 1, 1));
                     rec.barrier(g);
@@ -3613,7 +3692,7 @@ impl Engine {
                         .p(k.tick).p(c.tail.addr).p(c.page_bytes as u64).p(so)
                         .p(c.sealed.addr).p(qsel).p(qs.uhead.addr)
                         .p(qcm).p(qcd)
-                        .u(NMAX as u32).u(slot).u(40).u(RING as u32).u(qs.nblk).u(0).u(nch_cap)
+                        .u(NMAX as u32).u(slot).u(40).u(RING as u32).u(eff_nblk).u(0).u(nch_cap)
                         .u(hp.extent as u32).u(c.tail_cap as u32)
                         .u(if ts == usize::MAX { 0 } else { ts as u32 })
                         .u((c.kvf.ntslots() * 2 * c.tail_cap * 2048) as u32)
@@ -4472,7 +4551,7 @@ impl Engine {
         if k.spec == 2 && k.runs1 { a |= 8; }
         Ok(a)
     }
-    fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool, qsa_chain: bool, qsa_union: bool, runs1: bool, dev: bool, has_img: bool) -> Result<vk::CommandBuffer> {
+    fn segment_cb(&self, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), qsa: bool, qsa_chain: bool, qsa_union: bool, qsa_union8: bool, runs1: bool, dev: bool, has_img: bool) -> Result<vk::CommandBuffer> {
         let c = &self.card;
         let dump = c.tap_dump_on.get();
         // L-007: the attn3 arrays are sized per command buffer by the deepest row of the batch, so the replay
@@ -4486,7 +4565,7 @@ impl Engine {
         let oracle_live = c.sparse.as_ref().is_some_and(|s| c.sparse_on.get() && s.method == 4);
         // L-027: arm bits are a property of the recorded dispatches; computing them here (before the
         // cache lookup) makes a re-tune or env flip land under a fresh key, never silently on an old CB.
-        let kp = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms: 0, runs1 };
+        let kp = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms: 0, runs1 };
         let arms = self.arms_for(&kp)?;
         // L-017 Phase B: a host-resident pool answers only QSA-armed passes; dense passes on an
         // unarmed stream would read O(depth^2/chunk) bytes over PCIe. An armed short pass is the
@@ -4497,7 +4576,7 @@ impl Engine {
         }
         if has_img || self.prof || self.emu || oracle_live || c.recs[m].borrow().step.is_some() || std::env::var("AUX_NO_REPLAY").is_ok() {
             let mut rec = c.recs[m].borrow_mut();
-            self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1, dev, has_img)?;
+            self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1, dev, has_img)?;
             return Ok(rec.cb);
         }
         let nb = if spec == 2 { n.min(NMAX) } else { n.next_power_of_two().min(NMAX) };
@@ -4518,7 +4597,7 @@ impl Engine {
         // the CB head), so it must be part of the replay identity. Off => always false.
         let rewind_armed = spec_rewind_merge() && self.rewind_armed;
         let key = ((m, nb, ob, multi, cands, spec, shallow, sparse, qsa, qsa_chain, dump),
-                   (pfz, qsa_union, dev, arms, runs1, rewind_armed));
+                   (pfz, qsa_union, qsa_union8, dev, arms, runs1, rewind_armed));
         if std::env::var("CHERRY_CB_TRACE").is_ok_and(|v| v != "0") {
             eprintln!("record new CB: key={key:?} pos={} cached={}", maxkeys.0, c.cache.borrow().len());
         }
@@ -4526,17 +4605,17 @@ impl Engine {
             return Ok(r.cb);
         }
         let mut rec = Rec::new(&c.g, false)?;
-        self.record_into(&mut rec, m, nb, ob, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1, dev, false)?;
+        self.record_into(&mut rec, m, nb, ob, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1, dev, false)?;
         let cb = rec.cb;
         c.cache.borrow_mut().insert(key, rec);
         Ok(cb)
     }
 
-    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool, qsa_chain: bool, qsa_union: bool, arms: u8, runs1: bool, dev: bool, has_img: bool) -> Result<()> {
+    fn record_into(&self, rec: &mut Rec, m: usize, n: usize, nout: usize, multi: bool, cands: bool, spec: u8, maxkeys: (u32, u32), sparse: bool, qsa: bool, qsa_chain: bool, qsa_union: bool, qsa_union8: bool, arms: u8, runs1: bool, dev: bool, has_img: bool) -> Result<()> {
         let c = &self.card;
         let g = &c.g;
         let dump = c.tap_dump_on.get();
-        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, arms, runs1 };
+        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1 };
         rec.begin(g, self.prof)?;
         // ROI #10-C: a plain (spec=0) segment carries the guarded conv rewind at its head. The shader
         // reads ctl[3] at replay time, so the flag set by `spec_flush_rewind` survives until this CB
@@ -5045,15 +5124,32 @@ impl Engine {
             });
         let qsa_chain = qsa && !short_dense;
         let mut qsa_union = false;
+        let mut qsa_union8 = false;
         if let Some(qs) = self.card.qsa.as_ref() {
             let same_seq = batch.rows.windows(2).all(|w| w[0].0 == w[1].0);
-            let cap = qsa_union_cap(qs.cfg.kblk, qs.cfg.qw); // max-layer K: the PART_BYTES guard, never a per-layer value
-            if qsa_chain && (2..=4).contains(&n) && same_seq && qs.cfg.kblk <= 2048
+            let cap = qsa_union_cap(qs.cfg.kblk, qs.cfg.qw); // max-layer K: the PART_BYTES guard
+            // ROI #2: the cache request ring holds SPARSE_ROWS rows x kblk entries. An 8-row union
+            // must never outgrow it; sel[] is already allocated for 8 rows x 8 slots.
+            debug_assert!(n <= 8 || !qsa_chain, "union rows exceed the 8-row sel / req rings");
+            if let Some(qc) = qs.qcache.as_ref() {
+                debug_assert!(n > 8 || !qsa_chain || qc.req.bytes >= n * qs.cfg.kblk as usize * 12, "qsa req ring too small for {n} rows");
+            }
+            if qsa_chain && (2..=8).contains(&n) && same_seq && qs.cfg.kblk <= 2048
                 && cap * 392 * 4 * 8 * n <= PART_BYTES
-                && std::env::var("CHERRY_QSA_UNION").map_or(true, |v| v != "0") { qsa_union = true; }
+                && std::env::var("CHERRY_QSA_UNION").map_or(true, |v| v != "0") {
+                // legacy 4-row bitmap covers all 65536 blocks (262144 tokens); the 8-row bitmap
+                // covers 32768 blocks, so gate it on the ACTIVE depth, not the pool capacity.
+                // maxkeys.0 = max(pos+1), hence <= 131072 means every selected block < 32768.
+                let legacy = n <= 4;
+                let wide = qsa_union8_opt() && maxkeys.0 <= 131072 && qs.nblk <= 65536;
+                if legacy || wide {
+                    qsa_union = true;
+                    qsa_union8 = wide;
+                }
+            }
         }
         let runs1 = batch.rows.windows(2).all(|w| w[0].0 == w[1].0);
-        Ok(RoundPlan { multi, maxkeys, qsa, qsa_chain, qsa_union, runs1 })
+        Ok(RoundPlan { multi, maxkeys, qsa, qsa_chain, qsa_union, qsa_union8, runs1 })
     }
 
     /// Shared part of `run` / `run_cands`: write the tick, record-or-replay, submit, wait.
@@ -5061,8 +5157,8 @@ impl Engine {
         self.drain_seal("tick")?;
         let (n, nout) = (batch.rows.len(), batch.outs.len());
         let pl = self.plan_batch(batch, spec, false)?;
-        let RoundPlan { multi, maxkeys, qsa, qsa_chain, qsa_union, runs1 } = pl;
-        let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys, qsa, qsa_chain, qsa_union, runs1, false, !batch.img_rows.is_empty())?;
+        let RoundPlan { multi, maxkeys, qsa, qsa_chain, qsa_union, qsa_union8, runs1 } = pl;
+        let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys, qsa, qsa_chain, qsa_union, qsa_union8, runs1, false, !batch.img_rows.is_empty())?;
         gpu::submit(&self.card.g, self.card.g.cq, cb, self.card.fences[0])?;
         // spin a while before blocking: decode-step latency is the point
         gpu::wait(&self.card.g, self.card.fences[0], 500_000)?;
@@ -6305,7 +6401,7 @@ impl Engine {
             cb
         };
         let verify_cb = self.segment_cb(0, w + 1, w + 1, pl.multi, true, 2, pl.maxkeys,
-            pl.qsa, pl.qsa_chain, pl.qsa_union, pl.runs1, true, false)?;
+            pl.qsa, pl.qsa_chain, pl.qsa_union, pl.qsa_union8, pl.runs1, true, false)?;
         let c = &self.card;
         let mut cbs = Vec::with_capacity(3);
         // R1: peek, never take, across the fallible submit.

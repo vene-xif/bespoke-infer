@@ -1,0 +1,107 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t sel;
+    uint64_t uhead;
+    uint64_t qargs;
+    uint64_t tick;
+    uint nblk;
+    uint kstride;  // sel row stride = max-layer budget Kmax (cfg.kblk)
+    uint nsel;     // this layer's gather budget, <= kstride
+    uint slot;
+    uint nrow;
+} p;
+#define UC 32u
+// ROI #14: eight-row D-UNION metadata. bm is a set (all eight rows are OR'd on every read), so
+// all eight rows must be cleared. The bitmap covers 8 x 1024 words = 32768 blocks (131072 tokens):
+// the host gates wide union on maxkeys <= 131072 and pushes min(qs.nblk, 32768) as nblk. The 4-row
+// pipeline (qsa_union.comp) keeps the 65536-block shape for deep W=1..3 batches. Contiguous
+// 8-word thread chunks and word-major / bit-ascending emission preserve the D-DET selection order.
+shared uint bm[8][1024];   // 32768 B
+shared uint cs2[16];       // 64 B; covers wave64 (4) and wave32 (8) subgroup counts
+shared uint wmax, sU, snu; // 12 B
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint max_entries = 8u * p.kstride + 64u;
+    if (p.nrow < 2u || p.nrow > 8u || p.nblk == 0u || p.nblk > 32768u ||
+        p.kstride == 0u || p.kstride > 65536u || p.nsel == 0u || p.nsel > p.kstride ||
+        p.slot >= 8u) {
+        if (tid == 0u) {
+            U32(p.uhead).v[0] = 0u; U32(p.uhead).v[1] = 0u;
+            U32(p.qargs).v[0] = 0u; U32(p.qargs).v[1] = 8u; U32(p.qargs).v[2] = 1u;
+        }
+        return;
+    }
+    if (tid == 0u) wmax = 0u;
+    for (uint i = tid; i < 8u * 1024u; i += 256u)
+        bm[i >> 10u][i & 1023u] = 0u;
+    barrier();
+
+    // Every thread gathers its share of sel[]; wmax bounds the word scan. Stale pad entries and
+    // block ids >= nblk (the 32768 effective cap) are dropped before atomics.
+    const uint total = p.nrow * p.nsel;
+    for (uint i = tid; i < total; i += 256u) {
+        const uint r = i / p.nsel, j = i - r * p.nsel;
+        const int b = GI32(p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(p.kstride) * 4ul).v[j];
+        if (b < 0 || uint(b) >= p.nblk) continue;
+        atomicOr(bm[r][uint(b) >> 5u], 1u << (uint(b) & 31u));
+        atomicMax(wmax, uint(b));
+    }
+    barrier();
+
+    const uint words = (p.nblk + 31u) >> 5u;
+    const uint awords = min((wmax >> 5u) + 1u, words);   // <= 1024 by the nblk guard
+    uint run = 0u;
+    for (uint w = tid * 8u; w < min(tid * 8u + 8u, awords); ++w)
+        run += bitCount(bm[0][w] | bm[1][w] | bm[2][w] | bm[3][w] |
+                        bm[4][w] | bm[5][w] | bm[6][w] | bm[7][w]);
+    const uint incl = subgroupInclusiveAdd(run);
+    const uint subtotal = subgroupAdd(run);   // subgroup op must be uniform: all lanes participate
+    if (subgroupElect()) cs2[gl_SubgroupID] = subtotal;
+    barrier();
+    if (tid == 0u) {
+        uint b = 0u;
+        for (uint q = 0u; q < gl_NumSubgroups; ++q) {
+            const uint e2 = cs2[q];
+            cs2[q] = b;
+            b += e2;
+        }
+        sU = min(b, max_entries);
+        snu = (sU + UC - 1u) / UC;
+    }
+    barrier();
+
+    uint pos = cs2[gl_SubgroupID] + incl - run;
+    for (uint w = tid * 8u; w < min(tid * 8u + 8u, awords); ++w) {
+        uint all = bm[0][w] | bm[1][w] | bm[2][w] | bm[3][w] |
+                   bm[4][w] | bm[5][w] | bm[6][w] | bm[7][w];
+        while (all != 0u) {
+            const uint bit = findLSB(all);
+            all &= all - 1u;
+            if (pos < sU) {
+                uint rowmask = 0u;
+                for (uint r = 0u; r < 8u; ++r)
+                    rowmask |= ((bm[r][w] >> bit) & 1u) << r;
+                const uint block = w * 32u + bit;
+                U32(p.uhead).v[8u + pos] = (rowmask << 16u) | block;
+            }
+            if (pos < max_entries) ++pos;   // saturation: no wraparound, no write past the cap
+        }
+    }
+    barrier();
+
+    // attn_qsa_u reads all UC entries of the last chunk: clear the WHOLE UC-aligned tail, even
+    // when sU saturated at a max_entries that is not a multiple of UC. The uhead is allocated
+    // with 4x entry slack, so these writes stay in bounds.
+    const uint tail_end = 8u + UC * snu;
+    for (uint i = 8u + sU + tid; i < tail_end; i += 256u)
+        U32(p.uhead).v[i] = 0u;
+    barrier();
+    if (tid == 0u) {
+        U32(p.uhead).v[0] = sU;
+        U32(p.uhead).v[1] = snu;
+        U32(p.qargs).v[0] = snu; U32(p.qargs).v[1] = 8u; U32(p.qargs).v[2] = 1u;
+    }
+}

@@ -1,21 +1,22 @@
 #version 460
-// QSA indexer block-key append (plan L-017, roofline rework L-017b), two/three dispatches per
-// full-attention slot visit (spec QKB):
+// QSA indexer block-key append (plan L-017, roofline rework L-017b, ROI #15), two/three dispatches
+// per full-attention slot visit (spec QKB):
 //   QKB=1 KB   (prefill, grid (runs, ceil(new_blocks/2), 1)): every completed 4-token block of every
 //     run, two blocks per workgroup (threads 0..127 = dims of block A, 128..255 = block B) - the
 //     block-parallel shape L-017 shipped; plenty of workgroups at 512-row chunks.
-//   QKB=2 KBs  (decode, grid (runs, 2 x ceil(new_blocks), 8)): ONE block per workgroup, the 2304-dim
-//     weight dot sliced EIGHT ways over grid.z (the L-017 decode shape ran ONE 1152-iteration dword
-//     stream per dim-lane in ~8 workgroups - latency-bound, 34 GB/s). Each slice writes its partial
-//     acc[128] to the scratch kps[res][slot][blk & 63][z][128]; a follow-up KBs of the SAME workgroup
-//     reduces its two 128-thread halves first (sub-half of the dim lanes share the slice).
-//     NOTE: threads here cover dims x2 halves - see QKB=2 body: lanes t<128 do block (wy), dims t;
-//     the E slice is gl_WorkGroupID.z, 288 dims per slice, 144 dword-pair iterations.
-//   QKB=3 KBf  (decode finalize, grid (runs, ceil(new_blocks/2), 1)): one (or two via t>>7) block per
-//     workgroup: sum the 8 partials per dim, RMS-norm (eps 1e-6, k_norm_w f32), pack f16 -> kc.
-//   QKB=0 KT   (grid (1,1,1)), dispatched after the KB* pair: append this batch's rows to the raw tail
-//     kt so a later straddling block can read them. The KB dispatches read only the OLD tail, so the
-//     ordering keeps them race-free within a segment (dispatch order + the pipeline barrier between).
+//   QKB=2 KBs  (decode, grid (runs, ceil(new_blocks/4), 8)): ONE block per workgroup, the 2304-dim
+//     weight dot sliced EIGHT ways over grid.z (SLICES stays a compile-time constant: 288 dims per
+//     slice are hardcoded here and qsa.rs sizes kps for 8). Each slice writes its partial acc[128]
+//     to kps[res][slot][blk & 63][z][128]; the grid bound is derived from the RECORDED batch size
+//     (nb), never tick_n at replay time, because grids are baked into recorded CBs.
+//   QKB=3 KBf  (decode finalize, grid (runs, ceil(new_blocks/4), 1)): one (or two via t>>7) block
+//     per workgroup: sum the 8 partials per dim, RMS-norm (eps 1e-6, k_norm_w f32), pack f16 -> kc.
+//   QKB=4 KBf+KT (ROI #15, same grid as KBf): KBf epilogue PLUS the old QKB=0 tail copy, done by
+//     workgroup y==0 only (one writer per run). kt and kc/kps are disjoint; no barrier is needed
+//     inside the dispatch and the group-end barrier orders the next visit's KB reads.
+//   QKB=0 KT   (non-sliced path, grid (8,1,1)): append this batch's rows to the raw tail kt so a
+//     later straddling block can read them. The KB dispatches read only the OLD tail, so the
+//     ordering keeps them race-free within a segment (dispatch order + pipeline barrier between).
 // Block math (identical to the distillation teacher): mean4 in hidden space, k[d] = dot(wk[d], mean),
 // RMS-norm over 128 dims (eps 1e-6, k_norm_w f32), NoPE (theta = 0 in QSAW v3), stored f16.
 // Weight layout (QSAT v2, uploaded verbatim): layer stride 2950160 B; wk f16[2304][128] IN-DIM-MAJOR at
@@ -125,7 +126,18 @@ void main() {
         return;
     }
 
-    if (QKB == 3u) {
+    if (QKB == 3u || QKB == 4u) {
+        // ROI #15: mode 4 folds the standalone KT dispatch into the finalize. Only wy==0 writes
+        // the tail; all 256 threads take part, then continue into the SAME kc finalize below.
+        if (QKB == 4u && gl_WorkGroupID.y == 0u) {
+            const uint r0 = nseq > 16u ? (i0 + nseq - 16u) : i0;
+            for (uint r = r0; r < i0 + nseq; ++r) {
+                const uint pos = row_pos(p.tick, r);
+                const uint64_t tw = kt + uint64_t(pos & 15u) * (NE * 4ul);
+                const uint64_t xr = p.x + uint64_t(r) * (NE * 4ul);
+                for (uint e = t; e < NE; e += 256u) F32(tw).v[e] = F32(xr).v[e];
+            }
+        }
         // decode finalize: dims d of block b (two blocks per workgroup via t >> 7)
         float acc = 0.0;
         if (act) {
