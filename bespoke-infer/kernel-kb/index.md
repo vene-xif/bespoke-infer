@@ -123,3 +123,4 @@ records/2026-12-01_roi15-qsak-tight-grid-fold_attempt01.md | gfx1030 | refine | 
 records/2026-12-01_router-gemv1_attempt02.md | gfx1030 | refine | ROI #16: n=1 bit-exact fused F32 router GEMV + max8, replay-safe arm bit 4; compile/build/tests green, GPU A/B pending
 records/2026-12-01_attn-merge-unroll_attempt01.md | gfx1030 | refine | ROI #17a: 4x ordered load unroll in both merge shaders with pre-change ref fixtures; compile/build/tests green, GPU parity pending
 records/2026-12-01_attn-merge-q4o_attempt01.md | gfx1030 | refine | ROI #17b: 128-channel WG Q8_1 epilogue with 8-lane parts/race-free stores behind CHERRY_MERGE_XQ_O; compile/build/tests green, GPU byte-compare pending
+records/2026-12-01_roi12-rmsnorm-xq_attempt01.md | gfx1030 | refine | ROI #12: optional 128-B-push Q8_1 epilogue in rmsnorm.comp with exact x_quant math + 12 KiB LDS, wired only to visit's attention-input norms behind CHERRY_XQ_FUSE; static gates green, GPU byte/A-B pending

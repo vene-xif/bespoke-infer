@@ -1251,6 +1251,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter.is_empty() || filter == "attn_merge" {
         fails += attn_merge_check(&g, &mut arena)?;
     }
+    // ROI #12: fused rmsnorm Q8_1 epilogue vs rmsnorm(xq=0) + x_quant.comp, with replay (filter: rmsnorm_xq).
+    if filter.is_empty() || filter == "rmsnorm_xq" {
+        fails += rmsnorm_xq_check(&g, &mut arena)?;
+    }
     // P1 wave-rich controls: ctrl_down_ks8 + ctrl_post_w4 vs the mmv + ctrl_post triple (filter: ctrl_ks8)
     if filter.is_empty() || filter == "ctrl_ks8" {
         fails += ctrl_ks8_check(model, &g, &mut arena)?;
@@ -6223,6 +6227,145 @@ fn attn_merge_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         }
     }
     eprintln!("attn_merge/qsa_merge: {cases} bit-exact cases, {q8_cases} Q8_1 byte-compare cases: {}", if fails == 0 { "ok" } else { "FAIL" });
+    Ok(fails)
+}
+
+/// ROI #12: byte-exact fused Q8_1 epilogue in `rmsnorm.comp` vs the separate pair
+/// `rmsnorm(xq=0)` + `x_quant.comp`. Covers n=1/4, D=2304/3072, count=1/3, shared
+/// ([xq0,0,0]) and distinct triples, zero/negative/tie/large rows, and a second
+/// submission of the SAME recorded candidate CB after poisoning its outputs.
+fn rmsnorm_xq_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    let bits = |a: &[f32], b: &[f32]| -> usize {
+        a.len().min(b.len()) - a.iter().zip(b).filter(|(x, y)| x.to_bits() == y.to_bits()).count() + a.len().abs_diff(b.len())
+    };
+    let byte_diff = |a: &[u8], b: &[u8]| -> usize { a.iter().zip(b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len()) };
+    let eps = 1.0e-5f32;
+    let mut seed = 0x1212_5EEDu64;
+    let rmp = g.pipe("rmsnorm", &[])?;
+    let xp = g.pipe("x_quant", &[])?;
+    let push_norm = |rows: &[(u64, u64, u64)], d: usize, count: usize, tick: u64, xq: [u64; 3]| -> Push {
+        let g3 = |i: usize| rows.get(i).copied().unwrap_or(rows[0]);
+        let (x0, y0, w0) = g3(0);
+        let (x1, y1, w1) = g3(1);
+        let (x2, y2, w2) = g3(2);
+        let push = Push::new().p(x0).p(y0).p(w0).p(tick).p(x1).p(y1).p(w1).p(x2).p(y2).p(w2)
+            .u(0).u(d as u32).u(d as u32).u(d as u32).u(count as u32).f(eps).p(xq[0]).p(xq[1]).p(xq[2]);
+        assert_eq!(push.0.len(), 128, "rmsnorm push layout");
+        push
+    };
+    let mut fails = 0usize;
+    let mut cases = 0usize;
+    for &n in &[1usize, 4usize] {
+        for &d in &[2304usize, 3072usize] {
+            for &count in &[1usize, 3usize] {
+                for &shared in &[true, false] {
+                    ensure!(d % 32 == 0 && d <= 3072, "rmsnorm_xq: unsupported D {d}");
+                    let eff = if count == 1 { 1 } else { count };
+                    let nreg = if shared { 1 } else { eff };
+                    let stride = n * (d / 32) * 40;
+                    let xq_bytes = nreg * stride + 64;
+                    let tick = arena.alloc(g, 256)?;
+                    tick.write(0, &[n as u32, 1, n as u32, 0]);
+                    let mut xs = Vec::new();
+                    let mut ws = Vec::new();
+                    let mut ys_ref = Vec::new();
+                    let mut ys_cand = Vec::new();
+                    for s in 0..count {
+                        let mut x = vec![0f32; n * d];
+                        for r in 0..n {
+                            for i in 0..d {
+                                x[r * d + i] = match (r + s) % 5 {
+                                    0 => 0.0,                                             // dx = 0, inv = 0
+                                    1 => if i % 2 == 0 { 127.0 } else { -127.0 },          // saturation / negative
+                                    2 => ((i % 5) as f32 - 2.0) * 0.5,                    // round ties
+                                    3 => lcg(&mut seed) * if i % 16 == 0 { 1.0e4 } else { 1.0e-3 },
+                                    _ => lcg(&mut seed),
+                                };
+                            }
+                        }
+                        let w: Vec<f32> = (0..d).map(|i| if shared || count == 1 { 1.0 } else { 1.0 + ((i + s) % 7) as f32 * 0.125 }).collect();
+                        let xb = arena.alloc(g, x.len() * 4)?;
+                        xb.write(0, &x);
+                        let wb = arena.alloc(g, w.len() * 4)?;
+                        wb.write(0, &w);
+                        let yr = arena.alloc(g, n * d * 4)?;
+                        let yc = arena.alloc(g, n * d * 4)?;
+                        xs.push(xb);
+                        ws.push(wb);
+                        ys_ref.push(yr);
+                        ys_cand.push(yc);
+                    }
+                    let xq_ref = arena.alloc(g, xq_bytes)?;
+                    let xq_cand = arena.alloc(g, xq_bytes)?;
+                    // Oracle: rmsnorm with all three xq addresses zero, then x_quant on its f32 output.
+                    let rows_ref: Vec<(u64, u64, u64)> = (0..eff).map(|s| {
+                        if shared { (xs[0].addr, ys_ref[0].addr, ws[0].addr) } else { (xs[s].addr, ys_ref[s].addr, ws[s].addr) }
+                    }).collect();
+                    let mut rrec = Rec::new(g, false)?;
+                    rrec.begin(g, false)?;
+                    rrec.dispatch(g, &rmp, &push_norm(&rows_ref, d, eff, tick.addr, [0; 3]), (n as u32, eff as u32, 1));
+                    for s in 0..nreg {
+                        let src = if shared { ys_ref[0].addr } else { ys_ref[s].addr };
+                        let push = Push::new().p(src).p(xq_ref.addr + (s * stride) as u64).p(tick.addr)
+                            .u(d as u32).u(d as u32).u(n as u32).u(1);
+                        assert_eq!(push.0.len(), 40, "x_quant push layout");
+                        rrec.dispatch(g, &xp, &push, ((d / 32).div_ceil(64) as u32, n as u32, 1));
+                    }
+                    rrec.end(g)?;
+                    submit_recorded(g, rrec.cb)?;
+                    free_cb(g, rrec.cb);
+
+                    // Candidate: one rmsnorm dispatch with the fused epilogue, recorded once.
+                    let rows_cand: Vec<(u64, u64, u64)> = (0..eff).map(|s| {
+                        if shared { (xs[0].addr, ys_cand[0].addr, ws[0].addr) } else { (xs[s].addr, ys_cand[s].addr, ws[s].addr) }
+                    }).collect();
+                    let mut xqa = [0u64; 3];
+                    xqa[0] = xq_cand.addr;
+                    if !shared && eff > 1 {
+                        xqa[1] = xq_cand.addr + stride as u64;
+                        xqa[2] = xq_cand.addr + 2 * stride as u64;
+                    }
+                    xq_cand.write(0, &vec![0x5Au8; xq_bytes]);
+                    for s in 0..eff { ys_cand[s].write(0, &vec![f32::NAN; n * d]); }
+                    let mut crec = Rec::new(g, false)?;
+                    crec.begin(g, false)?;
+                    crec.dispatch(g, &rmp, &push_norm(&rows_cand, d, eff, tick.addr, xqa), (n as u32, eff as u32, 1));
+                    crec.end(g)?;
+                    let check = || -> (usize, usize, usize) {
+                        let (mut ybad, mut nonfinite) = (0usize, 0usize);
+                        for s in 0..nreg {
+                            let si = if shared { 0 } else { s };
+                            let want = ys_ref[si].read::<f32>(0, n * d);
+                            let got = ys_cand[si].read::<f32>(0, n * d);
+                            ybad += bits(&want, &got);
+                            nonfinite += got.iter().filter(|v| !v.is_finite()).count();
+                        }
+                        let want_q = xq_ref.read::<u8>(0, nreg * stride);
+                        let got_q = xq_cand.read::<u8>(0, nreg * stride);
+                        (ybad, byte_diff(&want_q, &got_q), nonfinite)
+                    };
+                    submit_recorded(g, crec.cb)?;
+                    let first = check();
+                    // Same recorded command buffer, poisoned scratch: replay must rewrite every byte.
+                    xq_cand.write(0, &vec![0xA5u8; xq_bytes]);
+                    for s in 0..eff { ys_cand[s].write(0, &vec![f32::NAN; n * d]); }
+                    submit_recorded(g, crec.cb)?;
+                    let replay = check();
+                    free_cb(g, crec.cb);
+                    let ybad = first.0 + replay.0;
+                    let qbad = first.1 + replay.1;
+                    let nonfinite = first.2 + replay.2;
+                    if ybad != 0 || qbad != 0 || nonfinite != 0 {
+                        eprintln!("rmsnorm_xq n={n} D={d} count={count} shared={shared}: {ybad} bit diffs, {qbad} byte diffs, {nonfinite} nonfinite");
+                    }
+                    cases += 1;
+                    fails += (ybad != 0 || qbad != 0 || nonfinite != 0) as usize;
+                }
+            }
+        }
+    }
+    ensure!(cases == 16, "rmsnorm_xq ran only {cases} cases");
+    eprintln!("rmsnorm_xq: {cases} fused-vs-separate cases (f32 + 40-B Q8_1 + replay): {}", if fails == 0 { "ok" } else { "FAIL" });
     Ok(fails)
 }
 

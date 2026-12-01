@@ -4,19 +4,28 @@
 // L-005: up to 3 independent (x, y, w) triples share one dispatch (grid.y = count): gl_WorkGroupID.y selects the
 // triple (the loop-control input norms and the post-ctrl_post norms are three rows-shaped norms side by side).
 // Toggle CHERRY_NO_BATCH_NORM=1 restores one dispatch per triple.
+// ROI #12: optional Q8_1 epilogue behind CHERRY_XQ_FUSE - computes the same bytes as x_quant.comp on the
+// normalized row, with no extra barrier / LDS write when xq0/xq1/xq2 are all zero (the default path).
+#extension GL_EXT_control_flow_attributes : enable
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t x, y, w, tick, x1, y1, w1, x2, y2, w2;
     uint n, D, ldx, ldy, count;
     float eps;
+    uint64_t xq0, xq1, xq2; // 0 = this triple does not emit Q8_1; scalar push 104 + 24 = 128 B
 } p;
+shared float Y[3072]; // ROI #12: normalized row staging for the fused Q8_1 epilogue (12 KiB LDS)
+uint pack4(int a, int b, int c, int d) {
+    return (uint(a) & 255u) | ((uint(b) & 255u) << 8u) | ((uint(c) & 255u) << 16u) | ((uint(d) & 255u) << 24u);
+}
 void main() {
     uint r = gl_WorkGroupID.x;
     uint n = p.n;
     if (n == 0u) n = tick_n(p.tick);
     if (r >= n) return;
     uint s = gl_WorkGroupID.y;
+    uint64_t xqa = s == 0u ? p.xq0 : s == 1u ? p.xq1 : p.xq2;
     uint64_t xa = p.x, ya = p.y, wa = p.w;
     if (s == 1u) {
         xa = p.x1;
@@ -42,6 +51,43 @@ void main() {
     F32 wv = F32(wa);
     for (uint j = 0u; j < 12u; ++j) {
         uint i = t + 256u * j;
-        if (i < p.D) y.v[i] = (v[j] * sc) * wv.v[i];
+        if (i < p.D) {
+            float yn = (v[j] * sc) * wv.v[i];
+            y.v[i] = yn;
+            if (xqa != 0u) Y[i] = yn;
+        }
+    }
+    if (xqa != 0u) {
+        // WG-uniform: all threads have written their Y[i] (i < p.D), so one barrier publishes the row.
+        barrier();
+        // The same 4-lanes-per-block ownership as x_quant.comp: lane part owns 8*part..8*part+7,
+        // blk is uniform over the four lanes, so xor-1/xor-2 stay inside the 4-lane group.
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint blk = (t >> 2u) + pass * 64u;
+            uint part = t & 3u;
+            if (blk < (p.D >> 5u)) {
+                float vv[8];
+                for (uint j = 0u; j < 8u; ++j) vv[j] = Y[blk * 32u + part * 8u + j];
+                float mx = 0.0, sum = 0.0;
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                    mx = max(mx, abs(vv[j]));
+                    sum += vv[j];
+                }
+                mx = max(mx, subgroupShuffleXor(mx, 1u));
+                mx = max(mx, subgroupShuffleXor(mx, 2u));
+                sum += subgroupShuffleXor(sum, 1u);
+                sum += subgroupShuffleXor(sum, 2u);
+                float dx = mx / 127.0, inv = dx > 0.0 ? 1.0 / dx : 0.0;
+                int q[8];
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) q[j] = clamp(int(round(vv[j] * inv)), -127, 127);
+                uint64_t dst = xqa + (uint64_t(r) * uint64_t(p.D >> 5u) + uint64_t(blk)) * 40ul;
+                U32(dst + uint64_t(2u * part) * 4ul).v[0] = pack4(q[0], q[1], q[2], q[3]);
+                U32(dst + uint64_t(2u * part + 1u) * 4ul).v[0] = pack4(q[4], q[5], q[6], q[7]);
+                if (part == 0u) {
+                    F32(dst + 32ul).v[0] = dx;
+                    F32(dst + 36ul).v[0] = sum;
+                }
+            }
+        }
     }
 }

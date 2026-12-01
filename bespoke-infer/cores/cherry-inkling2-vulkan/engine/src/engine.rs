@@ -499,6 +499,12 @@ fn merge_xq_o_on() -> bool {
     std::env::var("CHERRY_MERGE_XQ_O").is_ok_and(|v| v == "1")
 }
 
+/// ROI #12: fused Q8_1 epilogue in rmsnorm.comp. Strict opt-in until the paired GPU A/B lands;
+/// `CHERRY_XQ_FUSE=0` (or unset) keeps x_quant.comp and the 128-byte push with three zero addresses.
+fn xq_fuse_on() -> bool {
+    std::env::var("CHERRY_XQ_FUSE").is_ok_and(|v| v == "1")
+}
+
 /// ROI #17b: max extent of the two `x_quant_pf` / `q4_pf` regions at the widest decode bucket
 /// (3 distinct norms x n=8 x D/32 blocks x 40 B). attn_merge's o-Q8_1 region starts here.
 const Q4_PF_MAX: usize = 3 * 8 * (D / 32) * 40;
@@ -2193,6 +2199,41 @@ impl K<'_> {
         Ok(())
     }
 
+    /// ROI #12: region plan for the fused Q8_1 epilogue, mirroring `x_quant_pf` / `q4_pf`'s
+    /// `base + i*stride` layout. All-zero = no fusion (keep the x_quant dispatches). Bounds are
+    /// checked as OFFSETS into b.xq, never as GPU virtual addresses; a shared norm emits region 0
+    /// only and the caller returns that address for all three readers. No extra barrier is needed:
+    /// this dispatch is outside the L1071 group, so `Rec::dispatch`'s implicit post barrier is the
+    /// single RAW epoch before the reader group's first dispatch.
+    fn fused_xq_regions(&self, shared: bool) -> Option<[u64; 3]> {
+        if !xq_fuse_on() || self.emu || skip("proj") || D % 32 != 0 || D > 3072 {
+            return None;
+        }
+        // Only the two hoist paths consume these regions; identical gates to x_quant_pf / q4_pf.
+        let pf_hoist = (self.pf() || self.n >= 2 && pf_fam("dense")) && mmq_active() && mmq_xq();
+        let d4_hoist = (mmv7_q8_dot4() || mmv7_q56_dot4()) && !self.pf() && !pf_fam("dense")
+            && (1..=8).contains(&self.n);
+        if !pf_hoist && !d4_hoist {
+            return None;
+        }
+        let stride = self.n.checked_mul(D / 32)?.checked_mul(40)?;
+        let need = if shared { stride } else { stride.checked_mul(3)? };
+        let b = &self.c.bufs;
+        if need > b.xq.bytes {
+            return None;
+        }
+        // Decode must not reach ROI #17b's o region, which starts at offset Q4_PF_MAX.
+        if !self.pf() && need > Q4_PF_MAX {
+            return None;
+        }
+        let base = b.xq.addr;
+        Some(if shared {
+            [base, 0, 0]
+        } else {
+            [base, base + stride as u64, base + 2 * stride as u64]
+        })
+    }
+
     /// gemm_mmq v4 (L1071 hoist): quantize the projection input norms into disjoint xq regions BEFORE
     /// the group opens. x_quant barriers on both sides of its dispatch, so per-GEMM calls inside the
     /// group serialize the whole fan-out (1,392 barriers for a 4096-token batch). Returns the region
@@ -2200,9 +2241,13 @@ impl K<'_> {
     /// quantization, split-K fallback shapes) and the GEMMs keep quantizing per dispatch. All layers
     /// share one norm input (!full) -> one region. Falls back to no-hoist if the regions do not fit
     /// the xq scratch. Gating mirrors mmv_l's forwarding condition (t.k() = D is always % 64).
-    pub fn x_quant_pf(&self, rec: &mut Rec, nrm: [u64; 3], _full: bool) -> Result<[u64; 3]> {
+    pub fn x_quant_pf(&self, rec: &mut Rec, nrm: [u64; 3], _full: bool, fused: Option<[u64; 3]>) -> Result<[u64; 3]> {
         if !(self.pf() || self.n >= 2 && pf_fam("dense")) || self.emu || !mmq_active() || !mmq_xq() {
             return Ok([0u64; 3]);
+        }
+        if let Some(regions) = fused {
+            // rmsnorm emitted these bytes; expand shared [base, 0, 0] to [base; 3] for all three readers.
+            return Ok(if regions[1] == 0 { [regions[0]; 3] } else { regions });
         }
         let shared = nrm[1] == nrm[0] && nrm[2] == nrm[0];
         let stride = self.n * (D / 32) * 40; // one region: n rows x K/32 blocks x 40 bytes
@@ -2232,11 +2277,15 @@ impl K<'_> {
     /// region. Returns the region per norm input; all-zero = not hoisted (toggle off, wrong batch,
     /// regions would exceed the xq scratch) and eligible GEMVs stay on the tuned path. Mutually
     /// exclusive with x_quant_pf (prefill forwards to gemm before any dot4 gate).
-    pub fn q4_pf(&self, rec: &mut Rec, nrm: [u64; 3]) -> Result<[u64; 3]> {
+    pub fn q4_pf(&self, rec: &mut Rec, nrm: [u64; 3], fused: Option<[u64; 3]>) -> Result<[u64; 3]> {
         if !((mmv7_q8_dot4() || mmv7_q56_dot4()) && !self.pf() && !self.emu && !pf_fam("dense")
             && (1..=8).contains(&self.n))
         {
             return Ok([0u64; 3]);
+        }
+        if let Some(regions) = fused {
+            // rmsnorm emitted these bytes; expand shared [base, 0, 0] to [base; 3] for all three readers.
+            return Ok(if regions[1] == 0 { [regions[0]; 3] } else { regions });
         }
         let shared = nrm[1] == nrm[0] && nrm[2] == nrm[0];
         let stride = self.n * (D / 32) * 40; // one region: n rows x K/32 blocks x 40 bytes
@@ -2694,18 +2743,21 @@ impl K<'_> {
     }
 
     pub fn rmsnorm(&self, rec: &mut Rec, x: u64, y: u64, w: Option<&Tensor>, d: usize) -> Result<()> {
-        self.rmsnorm_n(rec, &[(x, y, w.map_or(self.c.bufs.ones.addr, |t| t.addr))], d)
+        self.rmsnorm_n(rec, &[(x, y, w.map_or(self.c.bufs.ones.addr, |t| t.addr))], d, None)
     }
 
     /// Up to 3 independent (x, y, w) row-norms in one dispatch (L-005, `rmsnorm.comp` grid.y = triples).
-    pub fn rmsnorm_n(&self, rec: &mut Rec, rows: &[(u64, u64, u64)], d: usize) -> Result<()> {
+    /// ROI #12: `xq` adds the optional Q8_1 epilogue addresses per triple; zeros keep the old path bit-for-bit.
+    pub fn rmsnorm_n(&self, rec: &mut Rec, rows: &[(u64, u64, u64)], d: usize, xq: Option<[u64; 3]>) -> Result<()> {
         ensure!(!rows.is_empty() && rows.len() <= 3, "rmsnorm_n: 1..=3 rows");
         let p = self.g().pipe("rmsnorm", &[])?;
         let g3 = |i: usize| rows.get(i).copied().unwrap_or(rows[0]);
         let (x0, y0, w0) = g3(0);
         let (x1, y1, w1) = g3(1);
         let (x2, y2, w2) = g3(2);
-        let push = Push::new().p(x0).p(y0).p(w0).p(self.tick).p(x1).p(y1).p(w1).p(x2).p(y2).p(w2).u(0).u(d as u32).u(d as u32).u(d as u32).u(rows.len() as u32).f(self.hp.eps);
+        let xq = xq.unwrap_or([0u64; 3]);
+        let push = Push::new().p(x0).p(y0).p(w0).p(self.tick).p(x1).p(y1).p(w1).p(x2).p(y2).p(w2).u(0).u(d as u32).u(d as u32).u(d as u32).u(rows.len() as u32).f(self.hp.eps).p(xq[0]).p(xq[1]).p(xq[2]);
+        assert_eq!(push.0.len(), 128, "rmsnorm push layout");
         rec.dispatch(self.g(), &p, &push, (self.n as u32, rows.len() as u32, 1));
         Ok(())
     }
@@ -3306,6 +3358,10 @@ impl Engine {
                 src[j] = b.inp[if full { j } else { 0 }].addr;
             }
         }
+        // ROI #12: the rmsnorm branch (attention inputs) is the only rmsnorm producer whose output is
+        // consumed by q4_pf / x_quant_pf. The rq path normalizes inside mix_b (out of scope for #12),
+        // the messages path normalizes in ctrl.comp, and CHERRY_NO_BATCH_NORM=1 has no batched norm.
+        let xq_fused = if batch_norm() && !messages && rq.is_none() && !self.prof { k.fused_xq_regions(!full) } else { None };
         let nrm = if messages {
             // each control reads its input and writes the gated, normed result (inputs are not modified)
             let cs: Vec<_> = (0..3).map(|j| (j, src[j], msg(j), Some((b.nrm[j].addr, gains[j])))).collect();
@@ -3318,7 +3374,7 @@ impl Engine {
             if batch_norm() {
                 // the nq input norms are independent rows-shaped norms: one dispatch (L-005)
                 let rows: Vec<(u64, u64, u64)> = (0..nq).map(|j| (src[j], b.nrm[j].addr, lw.get(names[j]).addr)).collect();
-                k.rmsnorm_n(rec, &rows, D)?;
+                k.rmsnorm_n(rec, &rows, D, xq_fused)?;
             } else {
                 for j in 0..nq {
                     k.rmsnorm(rec, src[j], b.nrm[j].addr, Some(lw.get(names[j])), D)?;
@@ -3334,11 +3390,13 @@ impl Engine {
         // disjoint xq regions for nrm[0..3]; !full layers share one norm -> one region); inside the
         // group the mmq GEMMs only read their region - readers only, no writers, zero in-group
         // barriers (split-K ksum barriers unchanged).
-        let xqr = k.x_quant_pf(rec, nrm, full)?;
+        let xqr = k.x_quant_pf(rec, nrm, full, xq_fused)?;
         // L-037: the same hoist for the decode/verify batch (n in 1..=8): one x_quant per DISTINCT norm
         // input before the group, consumed by the mmv7_q8_dot4 GEMVs (readers only in-group).
         // x_quant_pf (prefill) and q4_pf (decode) are mutually exclusive by their pf() gates.
-        let xq4 = k.q4_pf(rec, nrm)?;
+        // With ROI #12 both return the regions already emitted by rmsnorm: no duplicate writer,
+        // and the dispatch's existing post barrier is the only RAW epoch before L1071.
+        let xq4 = k.q4_pf(rec, nrm, xq_fused)?;
         let proj = |k: &K, rec: &mut Rec, t: &Tensor, x: u64, xq: u64, x4: u64, y: u64, label: &'static str| -> Result<()> {
             if xq != 0 { k.gemm_prexq(rec, t, x, xq, y, label) } else { k.mmv_l_q4(rec, t, x, y, false, label, x4) }
         };
@@ -4364,7 +4422,7 @@ impl Engine {
             if !norms.is_empty() {
                 // L-005: the three post-gate norms are independent: one batched rmsnorm dispatch (batch3 => batch_norm)
                 rec.group_begin_t("ctrl_norm");
-                k.rmsnorm_n(rec, &norms, D)?;
+                k.rmsnorm_n(rec, &norms, D, None)?;
                 rec.group_end(g);
             }
             return Ok(());
@@ -4437,10 +4495,10 @@ impl Engine {
                 // L-005: the three post-gate norms are independent: one batched rmsnorm dispatch
                 rec.group_begin_t("ctrl_norm");
                 if batch_norm() {
-                    k.rmsnorm_n(rec, &norms, D)?;
+                    k.rmsnorm_n(rec, &norms, D, None)?;
                 } else {
                     for nrow in &norms {
-                        k.rmsnorm_n(rec, std::slice::from_ref(nrow), D)?;
+                        k.rmsnorm_n(rec, std::slice::from_ref(nrow), D, None)?;
                     }
                 }
                 rec.group_end(g);
