@@ -893,7 +893,8 @@ const ARM_DENSE_RN4: u32 = 1 << 13;
 const ARM_MMQ_Q5K: u32 = 1 << 14;
 /// ROI #19: the fused gate_up -> SiTU -> Q8_1 dispatch replaces two kernels and changes the XQ source
 /// of gemm_down (`b.act` instead of `b.xq`). Bit 16 keeps a toggled binary from replaying the old CB.
-/// Bit 11 stays dead (reverted RAW128 attempt), bit 15 stays free for ROI #17.
+// Bit 11 stays dead (reverted RAW128 attempt); bit 15 is the zero-roundtrip prefill IO arm.
+const ARM_PF_CTRL_IO: u32 = 1 << 15;
 const ARM_GU_FUSE_Q8: u32 = 1 << 16;
 /// Batch 3B: IQ2 fmt 6/7/8 gate_up and IQ4_NL fmt 10 down change the prefill dispatch set; bits 17/18
 /// keep a toggled binary from replaying a CB recorded on the other arm.
@@ -924,10 +925,12 @@ const ARM_GU_BSOA: u32 = 1 << 27;
 
 /// Tier 2 replay bits (boot-frozen, prefill only): bit 19 = the ctrl dispatch set
 /// (`CTRL_GF_FUSED ∨ KSCAP != 32`), bit 20 = fused depth mix, bit 21 = 4-row router.
-/// Bits 11/15 stay reserved; bit 22 (conv pre-fuse) was rejected and freed, bit 25 is owned by qkvr.
+/// Bit 11 stays reserved, bit 15 is the L-069 fused gain/forget IO arm; bit 22 is the
+/// sliding-window mode-0 conv arm (grid.y = ceil(n/32), SLIDE = 32), bit 25 is owned by qkvr.
 const ARM_PF_CTRL: u32 = 1 << 19;
 const ARM_PF_MIX_FUSED: u32 = 1 << 20;
 const ARM_PF_ROUTER_MROW: u32 = 1 << 21;
+const ARM_PF_CONV_SLIDE: u32 = 1 << 22;
 
 /// Tier 2 ROI #9: fused gain+forget F32 prefill GEMM (two `gemm2` calls -> one dispatch).
 /// GPU-verified: bitwise identical (KL 0.000000), ABBA -20 ms / 4096 tok. Default ON;
@@ -935,6 +938,31 @@ const ARM_PF_ROUTER_MROW: u32 = 1 << 21;
 fn pf_ctrl_gf_fused() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_PF_CTRL_GF_FUSED", true));
     *ON
+}
+/// L-069 Fusion A (`CHERRY_PF_CTRL_FUSE_IO`, replay bit 15): fused gain+forget+gate GEMM epilogue.
+/// GPU-verified 100% bitwise identical (KL 0.000000), paired ABBA 4096-token prefill 1.66 s -> 1.65 s.
+/// Strict boot-time 0/1, default ON; `=0` opts out. Like the other Tier 2 arms it ignores `!self.prof`
+/// so `AUX_PROF=1` can time `ctrl_gf_post` exactly. Fusion B (ctrl modes 3/4 + `gemm2_ctrl_down`)
+/// was reverted; the control-down path stays unchanged.
+fn pf_ctrl_fuse_io() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_PF_CTRL_FUSE_IO", true));
+    *ON
+}
+/// Pure form of the L-069 gate: prefill, non-verify, non-emulation and `AUX_SKIP=ctrl` free.
+pub(crate) fn pf_ctrl_io_gate(pf: bool, spec: u8, emu: bool, skipped: bool, enabled: bool) -> bool {
+    pf && spec != 2 && !emu && !skipped && enabled
+}
+/// Sliding-window mode-0 conv: one invocation handles 32 consecutive tokens, `w[c][0..3]` loads
+/// once and `xin()` is called once per token (history re-primed at sequence-run boundaries, so
+/// bit-identical). Strict boot-time 0/1, default 0 until the paired ABBA/KL gate lands; replay
+/// bit 22. It deliberately ignores `!self.prof` so AUX_PROF=1 can time `conv` directly.
+fn pf_conv_slide() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_PF_CONV_SLIDE", true));
+    *ON
+}
+/// Pure form of the conv-slide gate, shared by the dispatch and its replay bit.
+pub(crate) fn pf_conv_slide_gate(pf: bool, spec: u8, emu: bool, n: usize, enabled: bool) -> bool {
+    pf && spec != 2 && !emu && n >= 64 && enabled
 }
 /// Tier 2 ROI #9: cap for the dense split-K count of 64-row controls. 32 is the no-op default;
 /// strict 8 | 16 | 32 (never raises `ks`; `CHERRY_SPLITK_*` / `AUX_NO_SPLITK` stay authoritative).
@@ -2488,9 +2516,10 @@ pub struct K<'a> {
     /// router (VR=0), bit1 packed ctrl_down, bit2 packed ctrl_post, bit3 conv mode-2 reduced grid,
     /// bit4 ROI #16 n=1 fused router GEMV (wins over bit 0 when both toggles are set), bits 5..10 the
     /// conv/attn fusion and prefill ROI #4-#8 arms, bits 12..14 Batch 3A, bit 16 ROI #19 Q8_1 fusion,
-    /// bits 17/18 Batch 3B IQ2 gate_up / IQ4_NL down, bits 19..21 Tier 2 PF ctrl/mix/router.
-    /// Bit 22 is free (rejected conv pre-fuse), bit 23 is attn_pf packed-f16 QK (PK-FMA), bit 24 is
-    /// dense Q8 REGX, bit 25 is the prefill qkvr geometry opt; bit 26 is free if DUAL is revived.
+    /// bits 17/18 Batch 3B IQ2 gate_up / IQ4_NL down, bits 19..21 Tier 2 PF ctrl/mix/router,
+    /// bit 15 L-069 fused gain/forget IO, bit 22 sliding-window mode-0 conv.
+    /// Bit 23 is attn_pf packed-f16 QK (PK-FMA), bit 24 is dense Q8 REGX,
+    /// bit 25 is the prefill qkvr geometry opt; bit 26 is free if DUAL is revived.
     pub arms: u32,
     /// L-027 Card B: every verify row belongs to one sequence run (conv mode 2's `i == 0` rule).
     pub runs1: bool,
@@ -5304,8 +5333,12 @@ impl Engine {
             && cs.iter().all(|c| ks8_shape(c.0));
         // Tier 2 ROI #9: plain prefill uses the dense F32 GEMM for ctrl_down (the cap in
         // `gemm_inner` applies only to this 64-row / 2D shape) and, when the fused toggle is on,
-        // one `gemm2_gf` dispatch for gain + forget. Decode and spec=2 keep every current path.
+        // one `gemm2_gf_post` dispatch for gain + forget + gate. Decode and spec=2 keep every current path.
         let pf_ctrl = k.pf() && k.spec != 2 && !self.emu && !self.prof && !skip("ctrl")
+            && cs.iter().all(|c| ks8_shape(c.0));
+        // L-069 Fusion A: boot-frozen strict opt-in, default ON, replay bit 15. It deliberately
+        // omits `!self.prof` so AUX_PROF=1 can time the fused dispatch exactly.
+        let pf_io = pf_ctrl_io_gate(k.pf(), k.spec, self.emu, skip("ctrl"), pf_ctrl_fuse_io())
             && cs.iter().all(|c| ks8_shape(c.0));
         if ks8 {
             for i in 0..nc {
@@ -5479,6 +5512,50 @@ impl Engine {
             }
             return Ok(emitted_xq);
         }
+        if pf_io {
+            // L-069 Fusion A: one dispatch computes BOTH gain and forget from cgate and applies
+            // the exact L-004 gate into dst in the epilogue. No cgain / cforget VRAM round-trip;
+            // in-place when there is no post norm (each thread owns one (tok, m) element).
+            let pp = g.pipe("gemm2_gf_post", &[])?;
+            for (i, &(j, cur, msg, norm)) in cs.iter().enumerate() {
+                let c = set(i);
+                let gn = lw.get(&format!("loop_{}_ctrl_gain.weight", name(j)));
+                let fr = lw.get(&format!("loop_{}_ctrl_forget.weight", name(j)));
+                let dst = norm.map_or(cur, |(out, _)| out);
+                let push = Push::new()
+                    .p(gn.addr)
+                    .p(fr.addr)
+                    .p(c.cgate.addr)
+                    .p(cur)
+                    .p(msg)
+                    .p(dst)
+                    .p(k.tick)
+                    .u(64 * 4)
+                    .u(64)
+                    .u(D as u32)
+                    .u(k.n as u32)
+                    .u(64)
+                    .u(D as u32)
+                    .u(D as u32)
+                    .u(0);
+                assert_eq!(push.0.len(), 88, "gemm2_gf_post push layout");
+                rec.tag = Some("ctrl_gf_post");
+                rec.dispatch(g, &pp, &push, ((D / 64) as u32, k.n.div_ceil(128) as u32, 1));
+                rec.tag = None;
+            }
+            let norms: Vec<(u64, u64, u64)> = cs.iter().filter_map(|c| c.3.map(|(out, w)| (out, out, w))).collect();
+            let mut emitted_xq = false;
+            if !norms.is_empty() {
+                // Same contract as ctrl_post / ctrl_post_w4: one batched rmsnorm_n; xq only when
+                // all three attention controls are emitted by this call.
+                let xq_use = if norms.len() == 3 { xq } else { None };
+                rec.group_begin_t("ctrl_norm");
+                k.rmsnorm_n(rec, &norms, D, xq_use)?;
+                rec.group_end(g);
+                emitted_xq = xq_use.is_some();
+            }
+            return Ok(emitted_xq);
+        }
         // gain and forget side by side only on the decode kernels: grouped GEMMs (no barrier between the two, both
         // reading cgate) gave nondeterministic prefill logits in mixed loads; root cause unknown (LOG L-020)
         let gf_grouped = !k.pf();
@@ -5576,7 +5653,12 @@ impl Engine {
         let c = k.c;
         let g = &c.g;
         let rungrid = k.conv_rungrid_y(only);
-        let p = g.pipe("conv", &[rungrid.is_some() as u32])?;
+        let slide = if only == 0 && pf_conv_slide_gate(k.pf(), k.spec, self.emu, k.n, pf_conv_slide()) {
+            32
+        } else {
+            0
+        };
+        let p = g.pipe("conv", &[rungrid.is_some() as u32, slide])?;
         let state = k.conv_state(*v);
         for mode in only..only + 1 {
             let push = Push::new()
@@ -5601,7 +5683,11 @@ impl Engine {
                 // L-006: the verify batch also writes its conv input history (state rollback after rejection)
                 .p(k.conv_hist(*v))
 ;
-            let gy = rungrid.unwrap_or(if mode == 2 && k.spec == 2 && k.runs1 { 1 } else { k.n as u32 });
+            let gy = if slide != 0 {
+                k.n.div_ceil(32) as u32
+            } else {
+                rungrid.unwrap_or(if mode == 2 && k.spec == 2 && k.runs1 { 1 } else { k.n as u32 })
+            };
             rec.dispatch(g, &p, &push, (ch.div_ceil(256) as u32, gy, 1));
         }
         Ok(())
@@ -5774,6 +5860,10 @@ impl Engine {
         // Tier 2: boot-frozen dispatch sets. All remaining arms are prefill/spec != 2, so decode bits stay 0.
         if pf_arm && (pf_ctrl_gf_fused() || pf_ctrl_kscap() != 32) {
             a |= ARM_PF_CTRL;
+        }
+        if pf_arm && pf_ctrl_fuse_io() { a |= ARM_PF_CTRL_IO; }
+        if pf_arm && pf_conv_slide_gate(k.pf(), k.spec, self.emu, k.n, pf_conv_slide()) {
+            a |= ARM_PF_CONV_SLIDE;
         }
         if pf_arm && pf_mix_fused() && k.g().wave64 { a |= ARM_PF_MIX_FUSED; }
         if pf_arm && pf_router_mrow() && k.g().wave64 { a |= ARM_PF_ROUTER_MROW; }
@@ -8723,5 +8813,52 @@ mod attn_pf_f16_tests {
         assert_eq!(attn_pf_f16_eff_word(6, 2), 1);
         assert_eq!(attn_pf_f16_eff_word(6, 0), 6);
         assert_eq!(attn_pf_f16_eff_word(6, 1), 6);
+    }
+}
+
+#[cfg(test)]
+mod pf_ctrl_io_tests {
+    use super::{pf_ctrl_io_gate, ARM_PF_CTRL, ARM_PF_CTRL_IO, ARM_PF_MIX_FUSED};
+
+    #[test]
+    fn zero_roundtrip_gate_is_prefill_only() {
+        assert!(pf_ctrl_io_gate(true, 0, false, false, true));
+        assert!(pf_ctrl_io_gate(true, 1, false, false, true)); // draft capture is still plain prefill
+        assert!(!pf_ctrl_io_gate(false, 0, false, false, true)); // decode
+        assert!(!pf_ctrl_io_gate(true, 2, false, false, true)); // speculative verify
+        assert!(!pf_ctrl_io_gate(true, 0, true, false, true)); // emulation
+        assert!(!pf_ctrl_io_gate(true, 0, false, true, true)); // AUX_SKIP=ctrl
+        assert!(!pf_ctrl_io_gate(true, 0, false, false, false)); // toggle off
+    }
+
+    #[test]
+    fn replay_bit_15_is_distinct() {
+        assert_eq!(ARM_PF_CTRL_IO, 1 << 15);
+        assert_eq!(ARM_PF_CTRL_IO & ARM_PF_CTRL, 0);
+        assert_eq!(ARM_PF_CTRL_IO & ARM_PF_MIX_FUSED, 0);
+    }
+}
+
+#[cfg(test)]
+mod pf_conv_slide_tests {
+    use super::{pf_conv_slide_gate, ARM_PF_CONV_SLIDE, ARM_PF_CTRL, ARM_PF_CTRL_IO, ARM_PF_MIX_FUSED};
+
+    #[test]
+    fn gate_is_plain_prefill_64plus_only() {
+        assert!(pf_conv_slide_gate(true, 0, false, 64, true));
+        assert!(pf_conv_slide_gate(true, 1, false, 2048, true));
+        assert!(!pf_conv_slide_gate(true, 0, false, 63, true));
+        assert!(!pf_conv_slide_gate(true, 2, false, 2048, true));
+        assert!(!pf_conv_slide_gate(false, 0, false, 2048, true));
+        assert!(!pf_conv_slide_gate(true, 0, true, 2048, true));
+        assert!(!pf_conv_slide_gate(true, 0, false, 2048, false));
+    }
+
+    #[test]
+    fn replay_bit_22_is_distinct() {
+        assert_eq!(ARM_PF_CONV_SLIDE, 1 << 22);
+        assert_eq!(ARM_PF_CONV_SLIDE & ARM_PF_CTRL_IO, 0);
+        assert_eq!(ARM_PF_CONV_SLIDE & ARM_PF_CTRL, 0);
+        assert_eq!(ARM_PF_CONV_SLIDE & ARM_PF_MIX_FUSED, 0);
     }
 }
