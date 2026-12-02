@@ -1,0 +1,20 @@
+#version 460
+// DFly2-KV sheared relative logits (spec §5.2): rel_all[h,s,d] = sum_e r[h,s,e] * rel_proj[e,d].
+// rel_proj is F32 source [16,1024] (d fastest); r is [8,24,16] f32 from dfly2kv_qk.
+// Grid (4,24,8): 256 d per workgroup, one (head,row) pair per (y,z).
+#include "dfly2kv.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t r, relproj, relall;
+} p;
+
+void main() {
+    uint d = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.y, s = gl_WorkGroupID.z;
+    uint64_t rr = p.r + (uint64_t(s) * DF_QH + h) * DF_DR * 4ul;
+    precise float acc = 0.0;
+    [[unroll]] for (uint e = 0u; e < DF_DR; ++e)
+        acc += ldf(rr, e) * F32(p.relproj + (uint64_t(e) * DF_RE + d) * 4ul).v[0];
+    stf(p.relall, (uint64_t(h) * DF_BS + s) * DF_RE + d, acc);
+}

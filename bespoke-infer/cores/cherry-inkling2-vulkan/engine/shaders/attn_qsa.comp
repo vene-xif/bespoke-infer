@@ -55,7 +55,9 @@ layout(constant_id = 10) const uint QCS_HI = 0u;
 // unroll-16 cached-K dequant, bit 8 = phase-3 V lookahead. 0 (default until paired A/B) keeps the
 // shipped paths; QCACHE == 0 dead-strips every new cache branch independently of these bits.
 layout(constant_id = 11) const uint QLOAD = 0u;
-
+// Phase 3: byte size of ONE per-run uhead region. Row r's run starts at tick row_r0(r), so the
+// window-chunk base varies across runs; region 0 keeps the legacy n<=8 path bit-identical.
+layout(constant_id = 12) const uint UHEAD_RUN = 66592u;
 shared vec4 QS[3][32];
 shared float S[3][KMAX];
 shared float red[3][4];
@@ -158,7 +160,8 @@ void main() {
     uint s0 = c * KMAX;
     // L-024c window-only mode: kstride == 0 and uhead != 0 means partial chunks nu .. nu+WCH-1
     // (WCH = ceil((QW + 31) / 512), engine's qsa_union_cap window term and the merge fold count).
-    uint wbase = (p.kstride == 0u && p.uhead != 0u) ? GU32(p.uhead).v[1] : 0u;
+    uint64_t uh = p.uhead + uint64_t(row_r0(p.tick, r)) * uint64_t(UHEAD_RUN);
+    uint wbase = (p.kstride == 0u && p.uhead != 0u) ? GU32(uh).v[1] : 0u;
     if (c + wbase >= p.nch) {
         // past-end chunk: the zero-partial slot is c + wbase, exactly as in dst below - the
         // un-offset index c used to clobber the partial of the previous union chunk

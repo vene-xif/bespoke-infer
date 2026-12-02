@@ -1,0 +1,51 @@
+#version 460
+// DFly2-KV stage A (spec §5.2), two modes in one boot-stable CB:
+//   MODE 0 (1 WG): d.inp[0..4608] = [enorm(cur[0]), hnorm(tap3[frow])].
+//   MODE 1 (1 WG): cur[0] += xn * mtp.gate, where xn = mtp.eh_proj(d.inp), computed by ko.mmv
+//                  between the two dispatches (the engine's multi-CU GEMV, not a one-WG dot).
+#include "dfly2kv.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 6) const uint MODE = 0u;
+layout(push_constant, scalar) uniform P {
+    uint64_t cur;    // [8][2304] f32 in/out
+    uint64_t taps;   // [4][2048][2304] f32, plane 3 = final-normed hidden
+    uint64_t enorm, hnorm, gate, ctl;
+    uint64_t inp, xn;
+    float eps;
+    uint pad0, pad1; // keep the push block 8-B aligned
+} p;
+
+shared float ES[DF_D];
+shared float HS[DF_D];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (MODE == 0u) {
+        uint frow = GU32(p.ctl).v[DF_CTL_FROW];
+        uint64_t tap = p.taps + (uint64_t(3u * DF_NMAX + frow) * DF_D) * 4ul;
+        float se = 0.0, sh = 0.0;
+        [[unroll]] for (uint j = 0u; j < 9u; ++j) {
+            uint i = t + 256u * j;
+            float e = F32(p.cur + uint64_t(i) * 4ul).v[0];
+            float h = F32(tap + uint64_t(i) * 4ul).v[0];
+            ES[i] = e; HS[i] = h;
+            se += e * e; sh += h * h;
+        }
+        float se_tot = wg_sum(se);
+        float sh_tot = wg_sum(sh);
+        float inv_e = 1.0 / sqrt(se_tot / float(DF_D) + p.eps);
+        float inv_h = 1.0 / sqrt(sh_tot / float(DF_D) + p.eps);
+        [[unroll]] for (uint j = 0u; j < 9u; ++j) {
+            uint i = t + 256u * j;
+            stf(p.inp, i, (ES[i] * inv_e) * F32(p.enorm + uint64_t(i) * 4ul).v[0]);
+            stf(p.inp, DF_D + i, (HS[i] * inv_h) * F32(p.hnorm + uint64_t(i) * 4ul).v[0]);
+        }
+    } else {
+        [[unroll]] for (uint j = 0u; j < 9u; ++j) {
+            uint o = t + 256u * j;
+            uint64_t a = uint64_t(o) * 4ul;
+            stf(p.cur, o, ldf(p.cur, o) + F32(p.xn + a).v[0] * F32(p.gate + a).v[0]);
+        }
+    }
+}

@@ -5,10 +5,11 @@
 //! are parked in host memory when resident slots or pool pages run out.
 
 use anyhow::Result;
-use bespoke_cherry_inkling2::engine::{Batch, Engine, PendingSnap, NMAX, NOUT};
+use bespoke_cherry_inkling2::engine::{Batch, Engine, PendingSnap, Spec, NMAX, NOUT};
+use bespoke_cherry_inkling2::dspark::DBLOCK;
+use bespoke_cherry_inkling2::dspark::{adaptive_mode, adaptive_w_select, AdaptiveMode};
 use bespoke_cherry_inkling2::gpu;
 use bespoke_cherry_inkling2::kv::Kv;
-use bespoke_cherry_inkling2::dspark::{adaptive_mode, adaptive_w_select, AdaptiveMode};
 use bespoke_cherry_inkling2::vision::IMG_TOK;
 use bespoke_serve::server::{Job, JobStats};
 use std::collections::VecDeque;
@@ -28,8 +29,12 @@ struct Active {
     t0: Instant,
     t1: Option<Instant>,
     done: bool,
-    /// L-006: this job runs with speculative decoding attached (solo, candidate path, spec'ed resident slot)
+    /// L-006: this job runs with speculative decoding attached (candidate path, spec'ed resident slot)
     spec: bool,
+    /// Phase 3: per-slot spec state when CHERRY_SPEC_B4=1 + DFly2-KV (the Engine keeps only slot 0).
+    spec_state: Option<Spec>,
+    /// Phase 3: this slot was attached under the batched opt-in (never hand off, never wipe siblings).
+    spec_batched: bool,
     draft_n: usize,
     draft_acc: usize,
     /// L-010: image embedding spans within `job.prompt` (start, length, index into `embs`); positions are absolute
@@ -44,9 +49,11 @@ struct Active {
 /// run_many submission never exceeds 4096 rows below 24k or 1024 rows above 24k, staying well
 /// under the 10 s amdgpu ring TDR all the way through 131k+ context).
 const DEEP_PF_FROM: usize = 24576;
-const DEEP_PF_CHUNK: usize = 512;
 /// chunks of one prompt per run_many call when nobody is decoding (2 x 2048 = 4096 rows max/submit)
 const PF_CHUNKS: usize = 2;
+const DEEP_PF_CHUNK: usize = 512;
+/// Phase 3: B<=4 DFly2-KV verify (n = sum(1 + W_i) <= 32).
+const SPEC_B4_MAX: usize = 4;
 
 /// L-025 F-C: the debug flags are read once at boot, not scanned on every token / round. `std::env::var` on the
 /// hot path takes a lock and walks the environment; these four are the only ones on the worker loop.
@@ -264,6 +271,16 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
         e.reset_res(i)?; // fresh slot: zero state (attach no longer resets)
         kv.reserve(e, s, NMAX + 32)?;
     }
+    // 4-slot plain decode: distinct sequences => multi=false, runs1=false, nrun=n, a different
+    // replay key from the same-sequence buckets above. Attach one seq per resident slot up to 4.
+    let mut warm_seqs = seqs.clone();
+    for r in warm_seqs.len()..kv.nres.min(4) {
+        let s = kv.new_seq();
+        kv.attach(e, s, r)?;
+        e.reset_res(r)?;
+        kv.reserve(e, s, NMAX + 32)?;
+        warm_seqs.push(s);
+    }
     let mk = |res: usize, p0: usize, n: usize, outs: usize| Batch {
         rows: (0..n).map(|i| (res, (p0 + i) as u32, 1000 + i as u32)).collect(),
         outs: (n - outs..n).collect(),
@@ -330,6 +347,25 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
             e.run(&mk(0, 0, n, n))?;
         }
     }
+    // Singleton decode buckets: rows n = 2/3/4 round to nb = 2/4/4. `nrun` also rides the replay
+    // key, so n = 3 needs its own recording even though it shares the nb = 4 grid bucket.
+    for &n in &[2usize, 3, 4] {
+        if n > warm_seqs.len() {
+            continue; // fewer resident slots than rows: a distinct-seq batch cannot be formed
+        }
+        let rows: Vec<(usize, u32, u32)> = (0..n)
+            .map(|i| (kv.seq(warm_seqs[i]).res.unwrap(), 0, 1000 + i as u32))
+            .collect();
+        for &(res, _, _) in &rows {
+            rearm(e, res)?;
+        }
+        let batch = Batch { rows, outs: (0..n).collect(), img_rows: vec![] };
+        if e.topk {
+            e.run_cands(&batch)?;
+        } else {
+            e.run(&batch)?;
+        }
+    }
     // L-011: the grouped-expert decode path (mmv7 MOE, default ON) must be compiled + tuned at boot, not on the
     // first multi-agent batch; spec verification takes it too (n = width+1 rows), so it warms with and without
     // the drafter. `CHERRY_MOE7=0` opts out
@@ -362,7 +398,7 @@ pub fn warmup(e: &mut Engine, kv: &mut Kv, spec_w: usize) -> Result<()> {
         e.run_cands(&mk(res, 1, 1, 1))?;
         e.spec_off()?;
     }
-    for s in seqs {
+    for s in warm_seqs {
         kv.drop_seq(s);
     }
     eprintln!("[serve] warmup {:.1}s", t0.elapsed().as_secs_f64());
@@ -376,6 +412,7 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
     // for serve-latency debugging (L-012: separates microbatch GPU cost from host/scheduler time)
     let timing = std::env::var("CHERRY_SERVE_TIME").is_ok();
     let mut tw = (0u32, 0usize, 0f64, 0f64, 0usize); // (ticks, rows, gpu_ms, wall_ms, decode ticks)
+    let mut b4 = (0u32, 0usize); // Phase 3: batched spec rounds, verify rows
     let mut t_tick = Instant::now();
     // L-025 F-B: at most one in-flight end-of-turn drafter snapshot, owned by this worker.
     let mut pending_dsnap: Option<(usize, u64, PendingSnap)> = None;
@@ -436,13 +473,38 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
             continue;
         }
 
-        // L-006: speculation bookkeeping (solo attached job only; the drafter context tracks the sequence position by position)
+/// Phase 3: detach one batched DFly2-KV slot without touching any sibling. The only persistent
+/// per-slot state is a pending target-conv rewind, flushed here before the slot can be reused.
+fn detach_batched(e: &mut Engine, active: &mut Vec<Active>, i: usize) {
+    if let Some(sp) = active[i].spec_state.take() {
+        if sp.rewind {
+            if let Err(err) = e.spec_flush_rewind_for(sp.res, sp.keep) {
+                eprintln!("[serve] batched spec rewind flush failed: {err:#}");
+            }
+        }
+    }
+    active[i].spec = false;
+    active[i].spec_batched = false;
+}
+
+        // L-006: speculation bookkeeping. Solo keeps the original global teardown; Phase 3
+        // detaches only the stale slot so a finishing job cannot wipe its siblings' ctl state.
         if e.borrow().spec.is_some() {
-            let keep_on = active.len() == 1 && active[0].spec && cands_ok(&active[0]);
-            if !keep_on {
-                e.borrow_mut().spec_off()?;
-                for a in active.iter_mut() {
-                    a.spec = false;
+            if e.borrow().spec_batch() < 2 {
+                let keep_on = active.len() == 1 && active[0].spec && cands_ok(&active[0]);
+                if !keep_on {
+                    e.borrow_mut().spec_off()?;
+                    for a in active.iter_mut() {
+                        a.spec = false;
+                    }
+                }
+            } else {
+                let bad: Vec<usize> = active.iter().enumerate()
+                    .filter(|(_, a)| a.spec_batched && (!cands_ok(a) || kv.seq(a.seq).res.is_none()))
+                    .map(|(i, _)| i).collect();
+                for i in bad { detach_batched(&mut e.borrow_mut(), &mut active, i); }
+                if !active.iter().any(|a| a.spec && a.spec_batched) {
+                    e.borrow_mut().spec_off()?;
                 }
             }
         }
@@ -499,12 +561,126 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
                 }
             }
         }
+        // Phase 3: attach up to SPEC_B4_MAX slots when the opt-in is on and the drafter is DFly2-KV.
+        // Zero draft KV / conv state means four attached slots cost no extra VRAM; ctl is rewritten
+        // per slot before each draft, so one drafter instance serves all of them sequentially.
+        if e.borrow().spec_batch() >= 2 && e.borrow().has_draft() && o.spec_w > 0 && e.borrow().topk && active.len() >= 2 {
+            let mut attached = active.iter().filter(|a| a.spec_batched).count();
+            for i in 0..active.len() {
+                if attached >= SPEC_B4_MAX { break; }
+                let eligible = {
+                    let a = &active[i];
+                    !a.spec && a.fed == a.reused && cands_ok(a)
+                        && a.reused < e.borrow().draft_ctx() && kv.seq(a.seq).res.is_some()
+                };
+                if !eligible { continue; }
+                finish_dsnap(&e.borrow(), &mut kv, &mut pending_dsnap)?;
+                let (seq, sgen, reused, res) = {
+                    let a = &active[i];
+                    (a.seq, kv.seq(a.seq).gen, a.reused, kv.seq(a.seq).res.unwrap())
+                };
+                let fresh = reused == 0 && kv.seq(seq).tokens.is_empty();
+                let hot = !fresh && e.borrow().drafter_state() == Some((sgen, reused));
+                let snap = kv.dsnap_at(seq, reused);
+                let ok = hot || snap.is_some() || fresh;
+                if !ok { continue; }
+                let restore = if !hot {
+                    snap.as_ref().map_or(true, |snap| e.borrow().drafter_restore(snap).is_ok())
+                } else { true };
+                if !restore { continue; }
+                match e.borrow_mut().spec_attach(res, reused, o.spec_w, 0, Some(sgen)) {
+                    Ok(()) => {
+                        active[i].spec = true;
+                        active[i].spec_batched = true;
+                        active[i].spec_state = Some(Spec {
+                            res, dlen: reused, w: o.spec_w.min(DBLOCK - 1), frow: 0, rewind: false, keep: 0,
+                        });
+                        attached += 1;
+                        eprintln!("[serve] batched speculation attached slot {res} (sequence {seq}, reused {reused})");
+                    }
+                    Err(err) => eprintln!("[serve] batched speculation attach disabled: {err:#}"),
+                }
+            }
+        }
+        // Phase 3: one combined verify for up to four attached DFly2-KV slots. Each slot keeps its
+        // own 64-token floor, budget, seal-tile cap and admission-ordered width; rows are grouped
+        // by slot (the write_tick run contract) and n = sum(1 + W_i) <= 32.
+        if e.borrow().spec_batch() >= 2 && e.borrow().spec.is_some() {
+            let kv_cap = (kv.npages * 256).min(bespoke_cherry_inkling2::engine::MAXPAGES * 256).min(o.n_ctx);
+            let mut rds: Vec<BRd> = Vec::new();
+            for (i, a) in active.iter().enumerate() {
+                if !a.spec_batched || !a.spec || a.fed < a.job.prompt.len() { continue; }
+                let Some(anchor) = a.pending else { continue };
+                let pos0 = kv.seq(a.seq).tokens.len();
+                if pos0 < 64 { continue; }
+                let Some(sp) = a.spec_state else { continue };
+                let room = a.job.max_tokens.saturating_sub(a.generated.len());
+                let w = sp.w.min(room.saturating_sub(1))
+                    .min(e.borrow().spec_rows_cap(pos0) - 1)
+                    .min(kv_cap.saturating_sub(pos0 + 2));
+                if w >= 1 && kv.seq(a.seq).res == Some(sp.res) {
+                    rds.push(BRd { act: i, res: sp.res, anchor, pos0, w, sp });
+                }
+            }
+            if !rds.is_empty() {
+                rds.truncate(SPEC_B4_MAX);
+                let mut ready = Vec::with_capacity(rds.len());
+                for r in rds {
+                    let seq = active[r.act].seq;
+                    if let Err(err) = reserve_or_park(&e.borrow(), &mut kv, seq, r.pos0 + r.w + 2) {
+                        eprintln!("[serve] batched spec reserve failed: {err:#}");
+                        detach_batched(&mut e.borrow_mut(), &mut active, r.act);
+                    } else {
+                        ready.push(r);
+                    }
+                }
+                if !ready.is_empty() {
+                    let rows: usize = ready.iter().map(|r| r.w + 1).sum();
+                    let slots = ready.len();
+                    assert!(rows <= 32 && slots <= SPEC_B4_MAX);
+                    let t_sp = timing.then(Instant::now);
+                    let sp_r = batched_round(&mut e.borrow_mut(), &mut kv, &mut active, &ready);
+                    if timing {
+                        b4.0 += slots as u32;
+                        b4.1 += rows;
+                        tw.2 += t_sp.unwrap().elapsed().as_secs_f64() * 1e3;
+                        tw.3 += t_tick.elapsed().as_secs_f64() * 1e3;
+                        if b4.0 >= 50 {
+                            eprintln!("[serve] time: {} spec rounds, {} rows, {} slots/round, fwd {:.1} ms/round",
+                                b4.0, b4.1, (b4.1 / b4.0 as usize).max(1), tw.2 / b4.0 as f64);
+                            b4 = (0, 0);
+                            tw.2 = 0.0; tw.3 = 0.0;
+                        }
+                        t_tick = Instant::now();
+                    }
+                    match sp_r {
+                        Ok(()) => {
+                            finish_done(&mut e.borrow_mut(), &mut kv, &mut active, &mut pending_dsnap);
+                            continue;
+                        }
+                        Err(err) => {
+                            eprintln!("[serve] batched spec round failed: {err:#}");
+                            // Keep the jobs alive: detach only this round's slots and fall through
+                            // to a plain tick, as a KVarN straddle / pool refusal recurs until reattach.
+                            for r in &ready {
+                                let _ = active[r.act].job.out.send(Err(format!("engine error: {err:#}")));
+                                detach_batched(&mut e.borrow_mut(), &mut active, r.act);
+                            }
+                            finish_done(&mut e.borrow_mut(), &mut kv, &mut active, &mut pending_dsnap);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         // one speculative round while the attached job decodes: draft w, verify 1+w rows, emit the accepted
         // prefix + the replacement / bonus token. Falls through to the normal tick when the draft context or
         // the remaining token budget is too small (the committed passes keep running spec=1 meanwhile).
         // the drafter needs real context: at sub-64-token depths the chain head's per-step vocab head mat-vec
         // never pays for itself (measured: a 5-token prompt drafts at ~10 % acceptance, net 2.5x slower).
         if e.borrow().spec.is_some()
+            && (e.borrow().spec_batch() < 2 || !active.iter().any(|a| a.spec_batched))
+            && !active.is_empty()
             && active[0].spec
             && active[0].fed >= active[0].job.prompt.len()
             && kv.seq(active[0].seq).tokens.len() >= 64
@@ -777,6 +953,16 @@ pub fn worker(e: std::rc::Rc<std::cell::RefCell<Engine>>, mut kv: Kv, jobs: Rece
             let nrows: usize = batches.iter().map(|b| b.rows.len()).sum();
             let last_rows = batches.last().map_or(nrows, |b| b.rows.len());
             e.borrow_mut().spec_note_pass_batch(nrows, last_rows);
+            // Phase 3: the Engine mirrors only its primary slot; keep each batched slot's own
+            // f_rnn row / dlen aligned with the committed rows of this tick.
+            if e.borrow().spec_batch() >= 2 {
+                for a in active.iter_mut().filter(|a| a.spec_batched) {
+                    if let Some(sp) = a.spec_state.as_mut() {
+                        sp.frow = last_rows.saturating_sub(1);
+                        sp.dlen += nrows;
+                    }
+                }
+            }
         }
         // checkpoints at turn starts and at the end of the prompt (hybrid-cache overhaul): always the cheap
         // `Short` (conv + sealed + QSA hidden tail: 3.66-4.8 MiB, sub-ms, instant same-slot rewind), plus a
@@ -921,6 +1107,167 @@ fn sample_next(a: &mut Active, logits: &mut [f32]) -> Result<Option<u32>> {
     Ok(Some(tok))
 }
 
+/// Phase 3: one ready slot of a batched DFly2-KV round. `sp` is a snapshot of the slot's state
+/// before the round; the Engine keeps only its primary slot's Spec.
+#[derive(Clone, Copy)]
+struct BRd { act: usize, res: usize, anchor: u32, pos0: usize, w: usize, sp: Spec }
+
+/// Host accept loop, shared by solo and batched rounds. `qs` is the selector's up-to-32 proposal
+/// distribution (DFly2-KV / DFlash-2); read it right after that slot's draft, before the next slot
+/// overwrites the BAR output buffers.
+fn accept_cands(a: &Active, cands: &[Vec<(u32, f32)>], w: usize, drafts: &[u32], greedy: bool,
+                qs: Option<&Vec<Vec<(u32, f64)>>>) -> (usize, u32) {
+    let mut accepted = 0usize;
+    let mut final_tok = 0u32;
+    if greedy {
+        while accepted < w {
+            let pick = cands[accepted][0].0;
+            if pick == drafts[accepted] { accepted += 1; } else { final_tok = pick; break; }
+        }
+        if accepted == w { final_tok = cands[w][0].0; }
+    } else {
+        while accepted < w {
+            let gp = (a.job.prompt.len() + a.generated.len() + accepted) as u64;
+            let p = bespoke_serve::sampler::dist_cands(&cands[accepted], &a.job.params);
+            let u = bespoke_serve::sampler::uniform(a.job.params.seed, gp);
+            let ur = bespoke_serve::sampler::uniform(a.job.params.seed, gp + (1u64 << 32));
+            let point = [(drafts[accepted], 1.0f64)];
+            let q: &[(u32, f64)] = qs.and_then(|v| v.get(accepted).map(|x| x.as_slice())).unwrap_or(&point);
+            match bespoke_serve::sampler::spec_accept(&p, q, drafts[accepted], u, ur) {
+                None => accepted += 1,
+                Some(t) => { final_tok = t; break; }
+            }
+        }
+        if accepted == w {
+            let gp = (a.job.prompt.len() + a.generated.len() + accepted) as u64;
+            let p = bespoke_serve::sampler::dist_cands(&cands[w], &a.job.params);
+            final_tok = bespoke_serve::sampler::draw(&p, bespoke_serve::sampler::uniform(a.job.params.seed, gp));
+        }
+    }
+    (accepted, final_tok)
+}
+
+/// Emit / commit tail of a speculative round, shared by the solo and batched paths.
+fn spec_round_commit(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u32, pos0: usize,
+                     row0: usize, w: usize, drafts: &[u32], accepted: usize, final_tok: u32,
+                     cands: Option<&[Vec<(u32, f32)>]>, batched: bool) -> Result<()> {
+    if a.t1.is_none() { a.t1 = Some(Instant::now()); }
+    if let Some(cands) = cands {
+        if dbg_top2() {
+            for j in 0..=accepted {
+                let g = if cands[j].len() > 1 { cands[j][0].1 - cands[j][1].1 } else { f32::NAN };
+                eprintln!("top2: pos {} tok {} gap {g:.6} cand2 {}", pos0 + 1 + j, cands[j][0].0, cands.get(j).and_then(|c| c.get(1)).map_or(0, |c| c.0));
+            }
+        }
+    }
+    // emit the accepted drafts, then the replacement / bonus (same stop / disconnect / max_tokens
+    // semantics as `sample_next_cands`); `k` counts the accepted drafts actually emitted.
+    let mut k = 0usize;
+    let mut cont = true;
+    for j in 0..accepted {
+        let t = drafts[j];
+        if a.job.stop_ids.contains(&t) { cont = false; break; }
+        a.generated.push(t);
+        k += 1;
+        if a.job.out.send(Ok(t)).is_err() || a.generated.len() >= a.job.max_tokens { cont = false; break; }
+    }
+    if cont {
+        if a.job.stop_ids.contains(&final_tok) {
+            cont = false;
+        } else {
+            a.generated.push(final_tok);
+            if a.job.out.send(Ok(final_tok)).is_err() || a.generated.len() >= a.job.max_tokens { cont = false; }
+        }
+    }
+    {
+        let s = kv.seq_mut(a.seq);
+        debug_assert_eq!(s.tokens.len(), pos0);
+        s.tokens.push(anchor);
+        s.tokens.extend_from_slice(&drafts[..k]);
+    }
+    if batched {
+        // Zero-state DFly2-KV: keep the worker's per-slot state and the Engine's primary mirror in
+        // step, but settle seal / QSA frontier from the explicit positions (no global spec_off).
+        if let Some(sp) = a.spec_state.as_mut() {
+            sp.frow = row0 + accepted;
+            sp.dlen = pos0 + accepted + 1;
+            sp.rewind = accepted + 1 < w + 1;
+            sp.keep = row0 + accepted + 1;
+        }
+        if let Some(sp) = e.spec.as_mut() {
+            if sp.res == res {
+                sp.frow = row0 + accepted;
+                sp.dlen = pos0 + accepted + 1;
+                sp.rewind = false; // each batched slot carries its own rewind in ctl[3]/[7]
+            }
+        }
+        e.spec_after_round_at(res, pos0, w + 1, accepted)?;
+    } else {
+        e.spec_after_round(w + 1, k)?;
+    }
+    a.draft_n += w;
+    a.draft_acc += accepted;
+    if cont {
+        a.pending = Some(final_tok);
+    } else if !batched {
+        // ROI #7a: release the deferred-seal flag; keep the partial round's conv rewind so
+        // spec_off can flush it before the end-of-turn drafter snapshot.
+        e.spec_handoff_stop();
+        a.done = true;
+    } else {
+        a.done = true;
+    }
+    Ok(())
+}
+
+/// Phase 3: B<=4 DFly2-KV rounds. One draft CB per slot (cached, BAR ctl written per slot), then
+/// ONE combined verify CB with rows grouped by slot and ascending in position, then per-slot host
+/// accept / emit / settle. Never uses the device handoff (one 16-word hand block is solo-only).
+fn batched_round(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>, rds: &[BRd]) -> Result<()> {
+    assert!((2..=SPEC_B4_MAX).contains(&rds.len()) || rds.len() == 1);
+    let mut rows = Vec::with_capacity(32);
+    let mut slots: Vec<(usize, Vec<u32>, Option<Vec<Vec<(u32, f64)>>>, bool)> = Vec::with_capacity(rds.len());
+    let mut offs = Vec::with_capacity(rds.len());
+    for r in rds {
+        let a = &active[r.act];
+        let greedy = a.job.params.temperature <= 0.0;
+        // §5.7: selector temperature + 7 uniforms and the anchor id are BAR words read by the
+        // recorded draft CB; write them for THIS slot before its draft and read sampled_q back
+        // before the next slot overwrites the output buffers.
+        let gp = (a.job.prompt.len() + a.generated.len()) as u64;
+        let mut draws = [0f32; 7];
+        for (i, u) in draws.iter_mut().enumerate() {
+            *u = bespoke_serve::sampler::uniform(a.job.params.seed, gp + i as u64) as f32;
+        }
+        e.set_draft_sampling(a.job.params.temperature, greedy, draws);
+        let mut w = r.w;
+        let mut drafts = e.spec_draft_for(r.res, r.anchor, r.pos0, r.sp.frow, r.sp.keep, r.sp.rewind, w)?;
+        let mode = adaptive_mode();
+        if w > 1 && mode != AdaptiveMode::Off {
+            if let Some(confs) = e.dflash2_slot_confs(w) {
+                w = adaptive_w_select(&confs, w, &mode).min(w);
+                drafts.truncate(w);
+            }
+        }
+        let qs = e.draft_sampled_q(w);
+        offs.push(rows.len());
+        rows.push((r.res, r.pos0 as u32, r.anchor));
+        rows.extend((0..w).map(|j| (r.res, (r.pos0 + 1 + j) as u32, drafts[j])));
+        slots.push((w, drafts, qs, greedy));
+    }
+    assert!(rows.len() <= 32 && rows.len() <= 8 * rds.len(), "batched verify rows must be <= 4x8");
+    let outs: Vec<usize> = (0..rows.len()).collect();
+    let cands = e.run_cands_spec(&Batch { rows, outs, img_rows: vec![] }, 2)?;
+    for (j, r) in rds.iter().enumerate() {
+        let (w, drafts, qs, greedy) = &slots[j];
+        let sc = &cands[offs[j]..offs[j] + w + 1];
+        let (accepted, final_tok) = accept_cands(&active[r.act], sc, *w, drafts, *greedy, qs.as_ref());
+        spec_round_commit(e, kv, &mut active[r.act], r.res, r.anchor, r.pos0, offs[j], *w, drafts,
+                          accepted, final_tok, Some(sc), true)?;
+    }
+    Ok(())
+}
+
 /// L-006: one speculative round of the attached job: draft `w` tokens from the pending `anchor` at position
 /// `pos0`, verify them (plus the anchor row) in one target pass, then emit the accepted prefix and the
 /// replacement / bonus token. Greedy (temperature 0) accepts on `cands[j][0] == draft_j`; sampled rounds use
@@ -929,8 +1276,9 @@ fn sample_next(a: &mut Active, logits: &mut [f32]) -> Result<Option<u32>> {
 fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u32, pos0: usize, w: usize) -> Result<()> {
     let mut w = w;
     let greedy = a.job.params.temperature <= 0.0;
-    let dflash2 = e.draft_kind() == Some(bespoke_cherry_inkling2::dspark::DraftKind::Dflash2);
-    if dflash2 {
+    let sampled_draft = matches!(e.draft_kind(), Some(
+        bespoke_cherry_inkling2::dspark::DraftKind::Dflash2 | bespoke_cherry_inkling2::dspark::DraftKind::Dfly2Kv));
+    if sampled_draft {
         // §5.7: the selector's sampled walk reads temperature + 7 uniforms from sel_ctl; the recorded CB
         // replays the BAR words written here. Greedy rounds still fill them (uniforms unused).
         let gp = (a.job.prompt.len() + a.generated.len()) as u64;
@@ -966,8 +1314,8 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
             }
             if accepted == w { final_tok = cands[w][0].0; }
         } else {
-            // DFlash-2: q is the selector's up-to-32-candidate distribution; DSpark keeps its point-mass proposal.
-            let qs = if dflash2 { e.draft_sampled_q(w) } else { None };
+            // DFlash-2 / DFly2-KV: q is the selector's up-to-32-candidate distribution; DSpark keeps its point-mass proposal.
+            let qs = if sampled_draft { e.draft_sampled_q(w) } else { None };
             while accepted < w {
                 let gp = (a.job.prompt.len() + a.generated.len() + accepted) as u64;
                 let p = bespoke_serve::sampler::dist_cands(&cands[accepted], &a.job.params);
@@ -988,61 +1336,7 @@ fn spec_round(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, anchor: u
         }
         (drafts, accepted, final_tok, Some(cands))
     };
-    if a.t1.is_none() { a.t1 = Some(Instant::now()); }
-    if let Some(cands) = cands {
-        if dbg_top2() {
-            for j in 0..=accepted {
-                let g = if cands[j].len() > 1 { cands[j][0].1 - cands[j][1].1 } else { f32::NAN };
-                eprintln!("top2: pos {} tok {} gap {g:.6} cand2 {}", pos0 + 1 + j, cands[j][0].0, cands.get(j).and_then(|c| c.get(1)).map_or(0, |c| c.0));
-            }
-        }
-    }
-    // emit the accepted drafts, then the replacement / bonus (same stop / disconnect / max_tokens semantics
-    // as `sample_next_cands`); `k` counts the accepted drafts actually emitted (feeds into the sequence tokens)
-    let mut k = 0usize;
-    let mut cont = true;
-    for j in 0..accepted {
-        let t = drafts[j];
-        if a.job.stop_ids.contains(&t) {
-            cont = false;
-            break;
-        }
-        a.generated.push(t);
-        k += 1;
-        if a.job.out.send(Ok(t)).is_err() || a.generated.len() >= a.job.max_tokens {
-            cont = false;
-            break;
-        }
-    }
-    if cont {
-        if a.job.stop_ids.contains(&final_tok) {
-            cont = false;
-        } else {
-            a.generated.push(final_tok);
-            if a.job.out.send(Ok(final_tok)).is_err() || a.generated.len() >= a.job.max_tokens {
-                cont = false;
-            }
-        }
-    }
-    {
-        let s = kv.seq_mut(a.seq);
-        debug_assert_eq!(s.tokens.len(), pos0);
-        s.tokens.push(anchor);
-        s.tokens.extend_from_slice(&drafts[..k]);
-    }
-    e.spec_after_round(w + 1, k)?;
-    a.draft_n += w;
-    a.draft_acc += accepted;
-    if cont {
-        a.pending = Some(final_tok);
-    } else {
-        // ROI #7a: stop token / disconnect / max_tokens cut. The next action is finish_done's spec_off:
-        // release the deferred-seal flag now, but keep the partial round's conv rewind so spec_off can
-        // flush it before the end-of-turn drafter snapshot.
-        e.spec_handoff_stop();
-        a.done = true;
-    }
-    Ok(())
+    spec_round_commit(e, kv, a, res, anchor, pos0, 0, w, &drafts, accepted, final_tok, cands.as_deref(), false)
 }
 
 fn finish_done(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>, pending: &mut Option<(usize, u64, PendingSnap)>) {
@@ -1057,7 +1351,17 @@ fn finish_done(e: &mut Engine, kv: &mut Kv, active: &mut Vec<Active>, pending: &
         // rewind must land while the sequence still owns its resident slot: a job admitted between the two
         // points can otherwise evict the slot (detach copies the half-committed conv state from the verify
         // batch, then the late rewind kernel restores it into the new owner's state region).
-        if e.spec.is_some() {
+        if a.spec_batched {
+            // Zero-state DFly2-KV: detach only this slot; clearing Engine.spec would wipe the
+            // siblings' ctl and drop their pending conv rewind. Flush ours while we own the slot.
+            if let Some(sp) = a.spec_state.as_ref() {
+                if sp.rewind {
+                    if let Err(err) = e.spec_flush_rewind_for(sp.res, sp.keep) {
+                        eprintln!("[serve] spec detach at job end (rewind) failed: {err:#}");
+                    }
+                }
+            }
+        } else if e.spec.is_some() {
             if let Err(err) = e.spec_off() {
                 eprintln!("[serve] spec detach at job end failed: {err:#}");
             }
@@ -1209,7 +1513,7 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::res
                 }
                 eprintln!("[serve] forked {pos} tokens from sequence {src}");
                 let spans: Vec<(u32, u32, usize)> = imgs.spans.iter().enumerate().map(|(si, &(st, n, _))| (st, n, si)).collect();
-                return Ok(Active { job, seq, fed: pos, reused: pos, generated: vec![], pending: None, t0, t1: None, done: false, spec: false, draft_n: 0, draft_acc: 0, spans, embs: imgs.embs });
+                return Ok(Active { job, seq, fed: pos, reused: pos, generated: vec![], pending: None, t0, t1: None, done: false, spec: false, spec_state: None, spec_batched: false, draft_n: 0, draft_acc: 0, spans, embs: imgs.embs });
             }
             Err(err) => eprintln!("[serve] fork failed ({err:#}), falling back"),
         }
@@ -1293,7 +1597,7 @@ fn admit(e: &mut Engine, kv: &mut Kv, o: &Opts, job: Job, imgs: Img) -> std::res
             kv.seq_mut(seq).spans = imgs.spans.clone();
             // spans and embeddings are 1:1 in image order; Active spans reference the embedding by index
             let spans: Vec<(u32, u32, usize)> = imgs.spans.iter().enumerate().map(|(si, &(st, n, _))| (st, n, si)).collect();
-            Ok(Active { job, seq, fed, reused: fed, generated: vec![], pending: None, t0, t1: None, done: false, spec: false, draft_n: 0, draft_acc: 0, spans, embs: imgs.embs })
+            Ok(Active { job, seq, fed, reused: fed, generated: vec![], pending: None, t0, t1: None, done: false, spec: false, spec_state: None, spec_batched: false, draft_n: 0, draft_acc: 0, spans, embs: imgs.embs })
         }
         Err(err) => {
             kv.seq_mut(seq).busy = false;

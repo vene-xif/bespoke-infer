@@ -2030,10 +2030,39 @@ fn iq2_iq4nl_dot4_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &M
     Ok(fails)
 }
 
+/// CPU-only `selftest --filter dfly2kv` gate. The drafter GGUF is next to the target model by default
+/// (`CHERRY_DFLY2KV_GGUF` overrides); this filter deliberately returns before any Vulkan instance is
+/// created, so running it never touches the GPU or the serving process. Device shader byte fixtures are
+/// the owner-gated phase (spec §6.2); this skeleton pins the loader / zero-state side of that gate.
+fn dfly2kv_cpu_check(model_path: &std::path::Path) -> Result<()> {
+    use bespoke_sdk_weights::gguf::Gguf;
+    let path = std::env::var_os("CHERRY_DFLY2KV_GGUF").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| model_path.with_file_name("dfly2kv-Inkling-2-Mini-IQ4_NL.gguf"));
+    if !path.exists() {
+        eprintln!("dfly2kv: no drafter GGUF at {} (set CHERRY_DFLY2KV_GGUF); CPU checks skipped", path.display());
+        return Ok(());
+    }
+    let gguf = Gguf::open_path(&path)?;
+    let variant = gguf.meta.get("dflash.variant").and_then(|m| m.as_str()).unwrap_or("");
+    anyhow::ensure!(crate::dspark::draft_kind_from_variant(variant)? == crate::dspark::DraftKind::Dfly2Kv,
+        "dfly2kv: unexpected variant {variant:?}");
+    let hp = crate::dspark::dfly2kv_hp_from_gguf(&gguf)?;
+    crate::dspark::dfly2kv_validate_tensors(&gguf)?;
+    let (kv, conv, snap, scratch) = crate::dspark::dfly2kv_zero_state();
+    anyhow::ensure!((kv, conv, snap, scratch) == (0, 0, 0, crate::dspark::DFLY2KV_SCRATCH)
+        && crate::dspark::dfly2kv_dctx() == usize::MAX, "dfly2kv: zero-state invariant broken");
+    eprintln!("dfly2kv: CPU fixture OK: {} tensors, {:?} layers, target {:?}, {} KiB scratch, 0 B state",
+        gguf.tensors.len(), hp.n_layer, hp.target_layers, scratch >> 10);
+    Ok(())
+}
+
 pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Option<&std::path::Path>, filter: &str) -> Result<()> {
     if filter == "ckpt" {
         // engine-level checkpoint parity (hybrid-cache overhaul): own engine boot, no kernel cases
         return crate::park::check_ckpt(model_path, device);
+    }
+    if filter == "dfly2kv" {
+        return dfly2kv_cpu_check(model_path);
     }
     let inst = Instance::new()?;
     let g = Gpu::open(&inst, device, 0)?;
@@ -3136,6 +3165,8 @@ fn mix_a_conv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         fails += !ok as usize;
         eprintln!("mix_a_conv n {n} flags {flags} coff {coff} nq {nq} ({}): {}", if comb { "routed combine" } else { "conv input" }, if ok { "ok" } else { "FAIL" });
     }
+    // 4-slot plain decode: n distinct singleton runs (spec=0, nrun == n), chist on/off.
+    fails += mix_a_conv_singleton_arm(g, arena, false)?;
     Ok(fails)
 }
 
@@ -3282,6 +3313,160 @@ fn mix_a_conv_32_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
                 fails += !ok as usize;
                 eprintln!("mix_a_conv_32 n {n} flags {flags} chist {chist} ({}): {}", if comb { "routed combine" } else { "conv input" }, if ok { "ok" } else { "FAIL" });
             }
+        }
+    }
+    // 4-slot plain decode under CHERRY_MIX32=1: same singleton fixture on the wave32 twin.
+    fails += mix_a_conv_singleton_arm(g, arena, true)?;
+    Ok(fails)
+}
+
+/// Phase 1 (4-slot plain decode): `conv` mode 2 + `mix_a(_32)` + `mix_b(_32)` vs the fused
+/// `mix_a_conv(_32)` + `mix_b(_32)` at n = 4 with four DISTINCT singleton runs (tick row b:
+/// seq = r0 = b, nseq = 1; spec=0, nrun == n). Bitwise on y / conv_state / chist / all partials /
+/// dst, for both post-attn (flags 1) and post-FFN combine (flags 3), history on and off. Row 0 of
+/// y / dst must also match the n = 1 fixture for the same prefix (row-count invariance).
+fn mix_a_conv_singleton_arm(g: &Gpu, arena: &mut Arena, w32: bool) -> Result<usize> {
+    use crate::engine::{D, CONV_C};
+    const TOTC: usize = CONV_C;
+    const NS: usize = 5;
+    const KE: usize = 8;
+    const NMAX: usize = 4;
+    if w32 && !g.supports_w32() {
+        eprintln!("mix_a_conv_singleton: {} cannot run wave32, skipped", g.name);
+        return Ok(0);
+    }
+    let conv_slices = D.div_ceil(256); // conv mode 2 grid.x (9)
+    let mix_slices = if w32 { D / 32 } else { conv_slices }; // 72 or 9
+    let ostride = NMAX * D; // fixed dst stride: row 0 sits at the same offset for every n
+    let mut fails = 0usize;
+    for &(flags, comb, nq, coff) in &[(1u32, false, 1usize, 2048usize), (3, true, 3, 2048 + D)] {
+        for chist in [true, false] {
+            let mut seed = 0x4a1b_9c1du64 ^ ((flags as u64) << 32) ^ (chist as u64);
+            let xs: Vec<f32> = (0..NMAX * D).map(|_| lcg(&mut seed) * 2.0).collect();
+            let y0: Vec<f32> = (0..NMAX * D).map(|_| lcg(&mut seed)).collect();
+            let ws: Vec<f32> = (0..D * 4).map(|_| lcg(&mut seed)).collect();
+            let blocks: Vec<Vec<f32>> = (0..NS - 1).map(|_| (0..NMAX * D).map(|_| lcg(&mut seed)).collect()).collect();
+            let qs: Vec<f32> = (0..nq * D).map(|_| lcg(&mut seed)).collect();
+            let dns: Vec<f32> = (0..NMAX * KE * D).map(|_| lcg(&mut seed) * 2.0).collect();
+            let rws: Vec<f32> = (0..NMAX * KE).map(|_| lcg(&mut seed)).collect();
+            let state0: Vec<f32> = (0..NMAX * 3 * TOTC).map(|_| lcg(&mut seed)).collect();
+            let mut up = |v: &[f32]| -> Result<gpu::Slice> {
+                let s = arena.alloc(g, v.len() * 4)?;
+                s.write(0, v);
+                Ok(s)
+            };
+            let x = up(&xs)?;
+            let w = up(&ws)?;
+            let blk: Vec<gpu::Slice> = blocks.iter().map(|b| up(b)).collect::<Result<Vec<_>>>()?;
+            let q = up(&qs)?;
+            let dn = up(&dns)?;
+            let rw = up(&rws)?;
+            let (cx, cdn, crw, kk) = if comb { (dn.addr, dn.addr, rw.addr, KE as u32) } else { (x.addr, x.addr, x.addr, 0u32) };
+            let norm = 1.0f32 / 5f32.sqrt();
+            let mut run = |n: usize, singleton: bool, fused: bool, hi_on: bool| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+                let nseqs = if singleton { n } else { 1 };
+                let ys = arena.alloc(g, n * D * 4)?;
+                let stt = arena.alloc(g, nseqs * 3 * TOTC * 4)?;
+                let hi = arena.alloc(g, nseqs * 11 * TOTC * 4)?;
+                let pt = arena.alloc(g, n * mix_slices * 60 * 4)?;
+                let dt = arena.alloc(g, nq * NMAX * D * 4)?;
+                ys.write(0, &y0[..n * D]);
+                stt.write(0, &state0[..nseqs * 3 * TOTC]);
+                hi.write(0, &vec![0f32; nseqs * 11 * TOTC]);
+                pt.write(0, &vec![0f32; n * mix_slices * 60]);
+                dt.write(0, &vec![0f32; nq * NMAX * D]);
+                let mut tickw = vec![0u32; 16 + 12 * n];
+                tickw[0] = n as u32;
+                tickw[1] = nseqs as u32;
+                for r in 0..n {
+                    let o = 16 + r * 12;
+                    tickw[o] = if singleton { r as u32 } else { 0 }; // row_seq
+                    tickw[o + 1] = if singleton { 0 } else { r as u32 }; // pos
+                    tickw[o + 2] = 0; // pos0
+                    tickw[o + 3] = if singleton { r as u32 } else { 0 }; // row_r0
+                    tickw[o + 4] = if singleton { 1 } else { n as u32 }; // row_nseq
+                }
+                let tick = arena.alloc(g, tickw.len() * 4)?;
+                tick.write(0, &tickw);
+                let hist = if hi_on { hi.addr } else { 0 };
+                let st: Vec<u64> = blk.iter().map(|s| s.addr).chain([ys.addr]).collect();
+                let mut rec = Rec::new(g, false)?;
+                rec.begin(g, false)?;
+                if fused {
+                    let mut push = Push::new();
+                    for a in st.iter().chain(st.iter().take(1)) {
+                        push = push.p(*a); // pad to 6 as K::mixes does
+                    }
+                    let push = push.p(q.addr).p(pt.addr).p(tick.addr).u(NS as u32).u(nq as u32).u(D as u32)
+                        .p(cx).p(ys.addr).p(w.addr).p(stt.addr).p(cdn).p(crw)
+                        .u(D as u32).u(coff as u32).u((3 * TOTC) as u32).u(D as u32)
+                        .f(norm).u(flags).u(kk).p(hist);
+                    assert_eq!(push.0.len(), 176, "mix_a_conv(_32) push layout");
+                    let p = if w32 { g.pipe_w32("mix_a_conv_32", &[NS as u32, nq as u32])? } else { g.pipe("mix_a_conv", &[NS as u32, nq as u32])? };
+                    let grid = if w32 { (mix_slices as u32, n as u32, 1) } else { (n as u32, mix_slices as u32, 1) };
+                    rec.dispatch(g, &p, &push, grid);
+                } else {
+                    let pc = g.pipe("conv", &[0])?;
+                    let push = Push::new()
+                        .p(cx).p(ys.addr).p(w.addr).p(cx).p(stt.addr).p(tick.addr)
+                        .u(D as u32).u(coff as u32).u((3 * TOTC) as u32).u(D as u32).u(32).u(0).u(2).f(norm)
+                        .p(cdn).p(crw).u(flags).u(kk).p(hist);
+                    assert_eq!(push.0.len(), 112, "conv mode 2 push layout");
+                    // Mode 2 walks a whole run in one WG: one row for singletons, one WG for the
+                    // single-run fixture.
+                    rec.dispatch(g, &pc, &push, (conv_slices as u32, (if singleton { n } else { 1 }) as u32, 1));
+                    let mut pusha = Push::new();
+                    for a in st.iter().chain(st.iter().take(1)) {
+                        pusha = pusha.p(*a);
+                    }
+                    let pusha = pusha.p(q.addr).p(pt.addr).p(tick.addr).u(NS as u32).u(nq as u32).u(D as u32);
+                    let pa = if w32 { g.pipe_w32("mix_a_32", &[])? } else { g.pipe("mix_a", &[])? };
+                    rec.dispatch(g, &pa, &pusha, if w32 { (mix_slices as u32, n as u32, 1) } else { (n as u32, mix_slices as u32, 1) });
+                }
+                let mut pushb = Push::new();
+                for a in st.iter().chain(st.iter().take(1)) {
+                    pushb = pushb.p(*a);
+                }
+                let pushb = pushb.p(q.addr).p(dt.addr).p(tick.addr).p(pt.addr)
+                    .p(q.addr).p(q.addr).p(q.addr)
+                    .u(NS as u32).u(nq as u32).u(D as u32).u(ostride as u32).f(0.0);
+                let pushb = if fused {
+                    pushb.p(cx).p(cdn).p(crw).p(stt.addr).u(coff as u32).u((3 * TOTC) as u32).u(D as u32).u(flags).u(kk)
+                } else {
+                    pushb.p(0).p(0).p(0).p(0).u(0).u(0).u(0).u(0).u(0)
+                };
+                assert_eq!(pushb.0.len(), 180, "mix_b(_32) push layout");
+                let pb = if w32 { g.pipe_w32("mix_b_32", &[])? } else { g.pipe("mix_b", &[])? };
+                rec.dispatch(g, &pb, &pushb, if w32 { (mix_slices as u32, n as u32, 1) } else { (n as u32, mix_slices as u32, 1) });
+                rec.end(g)?;
+                let f = g.fence()?;
+                gpu::submit(g, g.cq, rec.cb, f)?;
+                gpu::wait(g, f, 0)?;
+                unsafe { g.device.destroy_fence(f, None) };
+                Ok((ys.read(0, n * D), stt.read(0, nseqs * 3 * TOTC), hi.read(0, nseqs * 11 * TOTC), pt.read(0, n * mix_slices * 60), dt.read(0, nq * NMAX * D)))
+            };
+            let tag = if w32 { "mix_a_conv_32" } else { "mix_a_conv" };
+            let (ya, sa, ha, pta, da) = run(NMAX, true, false, chist)?;
+            let (yb, sb, hb, ptb, db) = run(NMAX, true, true, chist)?;
+            let mut bad = 0usize;
+            for (name, a, b) in [("y", &ya, &yb), ("state", &sa, &sb), ("hist", &ha, &hb), ("part", &pta, &ptb), ("dst", &da, &db)] {
+                let d = a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                bad += d;
+                eprintln!("{tag} singleton n 4 flags {flags} chist {chist} {name}: {d} bit diffs");
+            }
+            // Row 0 of each arm must equal the n = 1 single-row fixture: the fused path reads
+            // each row's own tick descriptor, which for row 0 is the same as a decode batch of 1.
+            let (y1a, _, _, _, d1a) = run(1, false, false, chist)?;
+            let (y1b, _, _, _, d1b) = run(1, false, true, chist)?;
+            let row0 = |v: &[f32]| -> Vec<f32> { (0..nq).flat_map(|qi| v[qi * ostride..qi * ostride + D].to_vec()).collect() };
+            for (name, a, b) in [("y row0 ref", &ya, &y1a), ("y row0 fused", &yb, &y1b), ("dst row0 ref", &da, &d1a), ("dst row0 fused", &db, &d1b)] {
+                let (a, b) = if name.starts_with("y") { (a[..D].to_vec(), b[..D].to_vec()) } else { (row0(a), row0(b)) };
+                let d = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                bad += d;
+                eprintln!("{tag} singleton {name} vs n=1 flags {flags} chist {chist}: {d} bit diffs");
+            }
+            fails += (bad != 0) as usize;
+            eprintln!("{tag} singleton n 4 flags {flags} chist {chist} ({}): {}", if comb { "routed combine" } else { "conv input" }, if bad == 0 { "ok" } else { "FAIL" });
         }
     }
     Ok(fails)

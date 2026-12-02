@@ -2,7 +2,9 @@
 // mix_a_conv.comp with compact active products: 21 Gram + NS*NQ query dots instead of 60.
 // Specialize NS/NQ (constant IDs 0/1). Active partial values keep the exact wave64 reduction tree.
 // Verify row-parallel (design #1): for n = 2..8 the grid is (n, D / 256) and workgroup (b, sl) owns
-// batch row r0 + b alone - no row loop, no per-row barriers, 9 -> 9*n workgroups. The workgroup READS
+// batch row b alone - no row loop, no per-row barriers, 9 -> 9*n workgroups. Two gated shapes:
+// a single run covering every row (spec=2 verify: row 0's seq/r0/nseq, token i = b) and n
+// singleton runs (plain decode: each row's own seq/r0/nseq, token i = 0). The workgroup READS
 // conv_state (conv taps, hist capture) but never WRITES it: the post-batch state commit runs in the
 // phase-2 mix_b (the next barriered group), where no phase-1 tap read can still be in flight. For
 // n == 1 the unchanged single-workgroup path runs (capture, conv, inline commit, mix in one WG).
@@ -82,9 +84,11 @@ void main() {
     bool in_ = i < p.D; uint nrows = tick_n(p.tick);
     uint b = gl_WorkGroupID.x;
     if (b >= nrows || nrows == 0u) return;
-    // The caller gates the fusion on a single run covering every row (n == 1, or spec-2 verify with
-    // runs1), so row 0's (seq, r0, nseq) describes the whole batch: nseq == nrows, r0 == 0.
-    uint seq = row_seq(p.tick, 0u), r0 = row_r0(p.tick, 0u), nseq = row_nseq(p.tick, 0u);
+    // The caller gates the fusion on one run covering every row (n == 1 or spec-2 verify with
+    // runs1) or on all-singleton rows (spec=0, nrun == n). Every row's tick descriptor is the
+    // authority: for the single-run shape all rows carry row 0's (seq, r0, nseq), so the old
+    // conv_row(r0 + b, ..., b) math is unchanged; singletons use i = 0 within their own run.
+    uint seq = row_seq(p.tick, b), r0 = row_r0(p.tick, b), nseq = row_nseq(p.tick, b);
     if (nrows == 1u) {
         // decode row: unchanged single-workgroup path - capture, conv, inline commit (the only state
         // reader of this dispatch is this workgroup), mix; grid (1, D / 256).
@@ -96,11 +100,15 @@ void main() {
         mix_row(0u, i, in_, xout, fused);
         return;
     }
-    // Row-parallel verify (n = 2..8): WG (b, sl) owns row r0 + b. conv_state is read-only here
-    // (taps b..2 for rows < 3, the hist snapshot on WG 0); the state commit is mix_b's job in the
-    // phase-2 group. mix_row keeps the per-workgroup shared-memory barrier only.
-    if (b == 0u && in_ && p.chist != 0u && nseq <= 8u) capture(seq, r0, nseq, i);
+    // Row-parallel path (n = 2..8): WG (b, sl) owns row b. conv_state is read-only here (taps
+    // b..2 for rows < 3 of a multi-row run; the singleton's own taps; each row's own hist slot);
+    // the state commit is mix_b's job in the phase-2 group. mix_row keeps the per-workgroup
+    // shared-memory barrier only.
+    if (in_ && p.chist != 0u && nseq <= 8u && (nseq == 1u || b == 0u)) capture(seq, r0, nseq, i);
     float xout = 0.0; bool fused = false;
-    if (in_) { xout = conv_row(r0 + b, r0, seq, int(b), i); fused = true; }
-    mix_row(r0 + b, i, in_, xout, fused);
+    if (in_) {
+        xout = nseq == 1u ? conv_row(b, r0, seq, 0, i) : conv_row(r0 + b, r0, seq, int(b), i);
+        fused = true;
+    }
+    mix_row(b, i, in_, xout, fused);
 }

@@ -5,12 +5,12 @@
 // times — same values, 4x the wavefronts and 4x the coefficient recompute).
 // Partial reduction and coefficient order are unchanged.
 // Decode P0 addendum: when the mix carries a deferred convolution (cstate != 0) and the batch has
-// n >= 2 rows, the post-batch conv-state commit runs HERE (grid.x row 0; with the exact tiling every
-// r == 0 tile commits its own 256 channels, so the 9 tiles cover [0, D) exactly once).
+// n >= 2 rows, the post-batch conv-state commit runs HERE. Singleton rows (nseq == 1, plain decode)
+// commit per row, so each sequence gets its own taps over [0, D); a multi-row run keeps its original
+// single owner (row 0) so spec-2 verify stays bit-identical. n == 1 commits inline in mix_a_conv.
 // The row-parallel phase-1 workgroups of mix_a_conv read conv_state but never write it; this
 // dispatch follows the phase-1 barrier, so the old taps can no longer be read while they are
-// rewritten. Bit-identical to conv.comp mode 2 / the mode-1 commit (same commit() math). For n == 1
-// the commit stays inline in mix_a_conv (cstate is passed but the n >= 2 gate skips it here).
+// rewritten. Bit-identical to conv.comp mode 2 / the mode-1 commit (same commit() math).
 #include "common.glsl"
 layout(local_size_x = 64) in;
 layout(push_constant, scalar) uniform P {
@@ -75,13 +75,13 @@ void main() {
     }
     barrier();
     uint i = sl * 256u + t * 4u;
-    // Deferred-conv state commit (see the header): row 0's workgroups, every tile of the exact
-    // 9 x 256 partition; every channel of [0, D) exactly once. The loads (old taps when nseq < 3)
-    // all precede the stores within a thread.
-    if (p.cstate != 0u && r == 0u) {
-        uint nseq = row_nseq(p.tick, 0u);
-        if (nseq >= 2u) {
-            uint r0 = row_r0(p.tick, 0u), seq = row_seq(p.tick, 0u);
+    // Deferred-conv commit: every singleton row's 9 tiles cover its 256 channels exactly once;
+    // a multi-row run keeps the single row-0 owner (9 x 256 = D). All taps are loaded before any
+    // store within a thread. tick_n == 1 skips the commit already done inline in mix_a_conv.
+    if (p.cstate != 0u && tick_n(p.tick) > 1u) {
+        uint nseq = row_nseq(p.tick, r);
+        if (nseq == 1u || (r == 0u && nseq >= 2u)) {
+            uint r0 = row_r0(p.tick, r), seq = row_seq(p.tick, r);
             for (uint u = 0u; u < 4u; ++u) commit(r0, seq, nseq, i + u);
         }
     }

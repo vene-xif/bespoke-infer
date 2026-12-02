@@ -13,6 +13,8 @@
 float ldg(uint64_t base, uint64_t i) { return GF32(base + i * 4u).v[0]; }
 layout(local_size_x = 128) in;
 layout(push_constant, scalar) uniform P { uint64_t part, dst, tick, gate, uhead; uint nch, which, rot, wch; } p;
+// Phase 3: byte size of one per-run uhead region (same value as attn_qsa.comp's UHEAD_RUN).
+layout(constant_id = 0) const uint UHEAD_RUN = 66592u;
 shared float H[128];
 shared float cm[1024];   // split maxes
 shared float ce[1024];   // exp(cm[c] - M)
@@ -23,7 +25,8 @@ void main() {
     uint64_t b = (uint64_t(r) * 8u + g) * p.nch;
     uint nc = p.nch;
     if (p.uhead != 0u) {
-        nc = GU32(p.uhead).v[1] + p.wch;
+        uint64_t uh = p.uhead + uint64_t(row_r0(p.tick, r)) * uint64_t(UHEAD_RUN);
+        nc = GU32(uh).v[1] + p.wch;
         if (nc > p.nch) nc = p.nch;
     }
     float M = 0.0, L, A = 0.0;   // M starts at the sink logit 0

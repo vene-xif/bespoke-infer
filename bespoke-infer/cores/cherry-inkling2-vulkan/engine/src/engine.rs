@@ -7,6 +7,7 @@ use crate::gpu::{self, Arena, Gpu, Instance, Place, Push, Rec, Slice};
 use crate::model::{CardWeights, Hp, Model, Tensor, SOA_BLOCK};
 use anyhow::{ensure, Result};
 use ash::vk;
+use crate::qsa::{QSA_ROWS, QSA_RUNS};
 use std::sync::Arc;
 
 pub const D: usize = 2304;
@@ -444,11 +445,11 @@ fn conv_kv_fuse_arm(k: &K) -> bool {
 }
 
 /// Decode P0 (plan rank 1): fold the two post convolutions into the depth mix that consumes them
-/// (`mix_a_conv.comp`, bit-identical to the conv.comp + mix_a.comp pair it replaces: 0 bit-diffs on
-/// `b.x`, the conv state, the L-006 history and all partials on the RX 6900 XT at n = 1, 4).
-/// (row-par redesign 2026-11-30: n = 2..8 grid (n, 9), state commit in mix_b; mix_a_conv_check
-/// re-validated bitwise).
-/// Default ON; `CHERRY_NO_MIX_CONV=1` opts out so the same binary A/Bs the split dispatches.
+/// (`mix_a_conv.comp`, bitwise vs the conv.comp mode 2 + mix_a.comp pair it replaces). Validated
+/// shapes: n = 1 and single-run n = 2..8 (spec-2 verify, `runs1`), plus n = 2..8 all-singleton
+/// plain-decode rows (each row reads its own tick descriptor, `nrun == n`). The n >= 2 conv-state
+/// commit runs in the phase-2 mix_b so no phase-1 tap read is still in flight. Default ON;
+/// `CHERRY_NO_MIX_CONV=1` opts out so the same binary A/Bs the split dispatches.
 fn mix_conv_fuse() -> bool {
     std::env::var("CHERRY_NO_MIX_CONV").is_err()
 }
@@ -674,6 +675,18 @@ fn cfg01_default(name: &str, default: bool) -> bool {
 fn cfg01(name: &str) -> bool {
     cfg01_default(name, false)
 }
+/// Phase 3 opt-in: batched DFly2-KV verify (B<=4) and its prefill-family arms. Default 0;
+/// CHERRY_SPEC_B4=1 changes the verify numerics (different reduction order at n>=16), so a
+/// bundle never picks it up silently. LazyLock keeps dispatch and replay keys in agreement.
+pub(crate) fn spec_b4() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_SPEC_B4", false));
+    *ON
+}
+/// One predicate for every gate that used to read `spec != 2`: with the opt-in off the shipped
+/// bit-lossless 8-row verify path is byte-identical.
+pub(crate) fn spec_prefill(spec: u8) -> bool {
+    spec != 2 || spec_b4()
+}
 /// Batch 3B: IQ2_XXS / IQ2_XS / IQ2_S (fmt 6/7/8) gate_up on gemm_mmq's v_dot4 tile. Default on;
 /// `CHERRY_MMQ_IQ2=0` opts out to the gemm2 contract path (boot-time replay bit 17).
 fn mmq_iq2() -> bool {
@@ -709,7 +722,7 @@ fn pf_ctrl_norm_prologue() -> bool {
 }
 /// Pure form of the NORM_PROLOGUE gate, shared by the dispatch and its replay bit.
 pub(crate) fn pf_ctrl_norm_gate(pf: bool, spec: u8, emu: bool, skipped: bool, enabled: bool) -> bool {
-    pf && spec != 2 && !emu && !skipped && enabled
+    pf && spec_prefill(spec) && !emu && !skipped && enabled
 }
 /// Wave D: dense Q8_0 prefill XQ2 (register-resident X) behind replay bit 24. Strict 0/1,
 /// default 0 until the paired GPU A/B and shaderstats gate pass. Only `pf && spec != 2` arms
@@ -963,7 +976,7 @@ fn pf_ctrl_fuse_io() -> bool {
 }
 /// Pure form of the L-069 gate: prefill, non-verify, non-emulation and `AUX_SKIP=ctrl` free.
 pub(crate) fn pf_ctrl_io_gate(pf: bool, spec: u8, emu: bool, skipped: bool, enabled: bool) -> bool {
-    pf && spec != 2 && !emu && !skipped && enabled
+    pf && spec_prefill(spec) && !emu && !skipped && enabled
 }
 /// Sliding-window mode-0 conv: one invocation handles 32 consecutive tokens, `w[c][0..3]` loads
 /// once and `xin()` is called once per token (history re-primed at sequence-run boundaries, so
@@ -1031,7 +1044,7 @@ fn ctrl_packed_on() -> bool {
 /// ctrl_post_w4 (partials summed in the LDS cgate stage, 4 lanes per channel): 32 VGPRs, 0 spills,
 /// 1.38x on n = 1 / 1.54x on n = 4 vs the mmv + ctrl_post pair; the fixed ascending slice order keeps the
 /// summed cgate independent of the batch row count (bit-identical n = 1 vs n = 4). Default ON for the
-/// grouped 3-control stage with 1 <= n <= 16; CHERRY_NO_CTRL_KS8=1 keeps the original path for a clean A/B.
+/// grouped 3-control stage with 1 <= n <= 15; CHERRY_NO_CTRL_KS8=1 keeps the original path for a clean A/B.
 fn ctrl_ks8_on() -> bool {
     std::env::var("CHERRY_NO_CTRL_KS8").is_err()
 }
@@ -1547,7 +1560,7 @@ impl Default for KvCfg {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Full(usize),
     Swa(usize),
@@ -1839,7 +1852,7 @@ pub struct Card {
     /// speculation mode, shallow context, sparse attention, tap-dump capture) + (pfz, union, union8,
     /// dev, arms, runs1, ROI #10-C armed-rewind bit, ROI #4 nrun). The union8 bit keeps a wide recorded
     /// CB from replaying past 131072 active tokens.
-    pub cache: std::cell::RefCell<std::collections::HashMap<((usize, usize, usize, bool, bool, u8, bool, bool, bool, bool, bool), (usize, bool, bool, bool, u32, bool, bool, u16), (u32, u32)), Rec>>,
+    pub cache: std::cell::RefCell<std::collections::HashMap<((usize, usize, usize, bool, bool, u8, bool, bool, bool, bool, bool), (usize, bool, bool, bool, u32, bool, bool, u16, u32), (u32, u32)), Rec>>,
     /// speculative drafter (LOG L-006) and its replayed draft command buffers, keyed by draft width W
     pub draft: Option<crate::dspark::Draft>,
     /// `prefill_dump_taps` staging: [4][NMAX][D] f32 on device + host readback, allocated on first use
@@ -2402,15 +2415,15 @@ impl Card {
                 eprintln!("{}: qsa: K={k} blocks (8K tokens) - union gather is ~4x the K=512 cost", g.name, k = qcfg.kblk);
             }
             // ROI #9: worst-case NON-union split budget must fit PART_BYTES at the smaller KMAX.
-            // QSA visits are decode batches (n <= SPARSE_ROWS); the union path has its own guard in
-            // plan_batch, but a kblk change must fail loudly here rather than silently overrun the
-            // shared partial arena. The merge's cm/ce[1024] also bound the fold count.
+            // Phase 3: QSA visits cover QSA_ROWS rows, so the bound scales with the widened rings;
+            // the union path has its own per-run guard in plan_batch. A kblk change must fail loudly
+            // here rather than silently overrun the shared partial arena.
             let kmax = qsa_kmax() as usize;
             let nch_worst = (4 * qcfg.kblk as usize + qcfg.qw as usize + 31 + kmax - 1) / kmax;
             ensure!(nch_worst <= 1024, "qsa KMAX={kmax}: worst non-union split count {nch_worst} exceeds 1024");
-            ensure!(nch_worst * 8 * 392 * 4 * SPARSE_ROWS <= PART_BYTES,
+            ensure!(nch_worst * 8 * 392 * 4 * QSA_ROWS <= PART_BYTES,
                     "qsa KMAX={kmax}: worst non-union partials {} B exceed PART_BYTES {}",
-                    nch_worst * 8 * 392 * 4 * SPARSE_ROWS, PART_BYTES);
+                    nch_worst * 8 * 392 * 4 * QSA_ROWS, PART_BYTES);
             qsa = Some(q);
         }
         let ours = w.arena.allocated + scratch.allocated + bar.allocated + draft.as_ref().map_or(0, |d| d.warena.allocated) + qsa.as_ref().map_or(0, |q| q.warena.allocated);
@@ -2486,7 +2499,7 @@ impl Card {
 
     /// the pool base every attention/commit/seal visit pushes: the VRAM pool, or once
     /// `qsa_ram_evict` moved it, the tagged host chunk table (kv.glsl pool_page)
-    fn pool_base(&self) -> u64 {
+    pub(crate) fn pool_base(&self) -> u64 {
         let r = self.ram.get();
         if r != 0 {
             r
@@ -2577,7 +2590,7 @@ impl K<'_> {
     /// Wave D arm, mirrored byte-for-byte in gemm_inner's v5 predicate: bit 24 is only set on
     /// prefill / spec != 2, and REGX=1 is only ever pushed through the wave32 pipeline.
     fn regx_on(&self) -> bool {
-        self.arms & ARM_DENSE_Q8_REGX != 0 && dense_q8_regx() && self.spec != 2
+        self.arms & ARM_DENSE_Q8_REGX != 0 && dense_q8_regx() && spec_prefill(self.spec)
             && mmq_active() && mmq_v5() && mmq_xq() && mmq_w32() && self.g().supports_w32()
     }
 
@@ -3327,7 +3340,7 @@ impl K<'_> {
         // and only when the whole K span is 64-aligned. Every other shape keeps TK = 32.
         let kspan_dn = t.k();   // every v5 spec below pushes KS = 1
         let dn_tk64 = xdiv == 1 && (t.fmt == 10 || t.fmt == 11) && v5
-            && spec != 2 && arms & ARM_PF_MOE_DOWN_OPT != 0
+            && spec_prefill(spec) && arms & ARM_PF_MOE_DOWN_OPT != 0
             && t.k() % 64 == 0 && kspan_dn % 64 == 0;
         let tk_dn = if dn_tk64 { 64 } else { 32 };
         let mmq_raw = ((t.fmt == 9 || matches!(t.fmt, 6 | 7 | 8))
@@ -3639,10 +3652,10 @@ impl K<'_> {
     /// Decode P0: dispatch `mix_a_conv.comp` - mix_a phase 1 with the preceding short convolution folded in
     /// (bit-identical to conv.comp mode 2 + mix_a). `push_a` is the item's mix_a phase-1 push (identical
     /// prefix, offsets 0..84); the conv block is appended at 88 on (exact 176-byte scalar layout, see the
-    /// shader). Grid (n, D / 256, 1): workgroup (b, sl) owns batch row b of the single gated run
-    /// (n == 1, or the spec-2 verify batch with all rows in one run - the caller gates on it). For n == 1
-    /// the workgroup captures/commits the state inline; for n = 2..8 phase 1 is conv_state READ-ONLY and
-    /// the post-batch commit runs in the phase-2 `mix_b` of this item (see `mixes`).
+    /// shader). Grid (n, D / 256, 1): workgroup (b, sl) owns batch row b, reading that row's tick
+    /// descriptor (single-run: i = b; singleton: i = 0). For n == 1 the workgroup captures/commits
+    /// the state inline; for n = 2..8 phase 1 is conv_state READ-ONLY and the post-batch commit runs
+    /// in the phase-2 `mix_b` of this item (see `mixes`).
     fn mix_a_conv(&self, rec: &mut Rec, push_a: &Push, pc: &PendingConv, ns: usize, nq: usize) -> Result<()> {
         let (dn, rw, kk) = pc.ci.comb.unwrap_or((pc.x, pc.x, 0));
         let push = push_a
@@ -3671,7 +3684,8 @@ impl K<'_> {
 
     /// ROI #19: wave32 twin of `mix_a_conv` - the same 176-B push and conv helpers, dispatched on
     /// grid (D / 32, n, 1) with NS / NQ specialization. Phase 1 writes mix_a_32's [rows][72][60]
-    /// partials; the n >= 2 state commit still runs in phase 2 (`mix_b_32`).
+    /// partials; each row reads its own tick descriptor (single-run i = b, singleton i = 0), and
+    /// the n >= 2 state commit still runs in phase 2 (`mix_b_32`).
     fn mix_a_conv_32(&self, rec: &mut Rec, push_a: &Push, pc: &PendingConv, ns: usize, nq: usize) -> Result<()> {
         let (dn, rw, kk) = pc.ci.comb.unwrap_or((pc.x, pc.x, 0));
         let push = push_a
@@ -3700,10 +3714,11 @@ impl K<'_> {
     /// Decode batches (n <= 16) run the wave32 pair (mix_a_32 / mix_b_32): grid.x = D / 32 slices,
     /// so the partial layout is [rows][D / 32][60] = n * 72 * 60 floats <= 16 * 72 * 60 = 69_120 <
     /// the mixp slot size (NMAX * 9 * 60 = 552_960 floats) and mixp is reused as-is. Prefill keeps
-    /// the wave64 pair. A mix carrying a deferred conv (decode P0, see `PendingConv`) uses the wave32
-    /// phase-1 twin `mix_a_conv_32` when `w32`, so both mixes of the call share the same partial
-    /// layout; phase 2 reads/writes it via the paired shader. The item with `Some(conv)` carries the
-    /// conv commit block in its phase-2 push (mix_b / mix_b_32 commits the conv_state for n >= 2).
+    /// the wave64 pair. A deferred conv (decode P0, `PendingConv`) uses the wave32 twin `mix_a_conv_32`
+    /// when `w32`, so both mixes of the call share the same partial layout;
+    /// and the item with `Some(conv)` carries the conv commit block in its phase-2 push
+    /// (mix_b / mix_b_32 commits the conv_state per row for singleton batches, once for a multi-row
+    /// run, and never at n == 1).
     pub fn mixes(&self, rec: &mut Rec, ms: &[Mix]) -> Result<()> {
         if skip("mix") {
             return Ok(());
@@ -4063,6 +4078,23 @@ impl Engine {
         Ok(())
     }
 
+    /// Phase 3: the tick's maximal same-sequence runs as (first row, row count). One source of
+    /// truth for the host's per-run QSA dispatch and the replay key; read from the BAR tick block
+    /// that `write_tick` just filled, exactly the `row_r0` / `row_nseq` the shaders see.
+    fn qsa_run_spans(&self, m: usize, n: usize) -> Vec<(u32, u32)> {
+        let t = &self.card.mb[m].tick;
+        let mut out = Vec::with_capacity(QSA_RUNS);
+        let mut i = 0usize;
+        while i < n {
+            let o = TICK_ROWS + i * ROWD;
+            let rows = t.read::<u32>(o + 4, 1)[0] as usize;
+            if rows == 0 || i + rows > n { break; }
+            let r0 = t.read::<u32>(o + 3, 1)[0];
+            out.push((r0, rows as u32));
+            i += rows;
+        }
+        out
+    }
     /// Fill the tick block of microbatch slot `m` and the batch's embeddings.
     fn write_tick(&mut self, m: usize, b: &Batch, dev_emb: bool, spec: u8) -> Result<(u32, u32)> {
         let n = b.rows.len();
@@ -4243,11 +4275,12 @@ impl Engine {
         let mut src = [b.x.addr; 3];
         let rq = lw.opt("attn_res_query.weight");
         // Decode P0: fold the post convolutions into the depth mix that consumes them (mix_a_conv,
-        // bit-identical, GPU-verified shapes): decode batch (not prefill), no tap dump, n <= 8 with a
-        // single sequence (n == 1, or spec-2 verify with all rows in one run - conv mode 2's `runs1`
-        // rule) and static taps (both post convs always pass dyn = 0). The wave64 mix pair is implied:
-        // mix32 is opt-in and the fusion never coexists with it (see K::mixes).
-        let fuse = mix_conv_fuse() && !skip("conv") && !skip("mix") && !k.pf() && !c.tap_dump_on.get() && k.n <= 8 && (k.n == 1 || k.spec == 2 && k.runs1);
+        // bit-identical, GPU-verified shapes): decode batch (not prefill), no tap dump, n <= 8, either
+        // one run covering every row (spec-2 verify, `runs1`) or all-singleton rows (plain decode,
+        // `nrun == n`; each row reads its own seq/r0/nseq and commits its own conv state). Taps are
+        // static (both post convs always pass dyn = 0). The wave64 mix pair is implied; mix32
+        // composes with the fusion through `mix_a_conv_32` (see K::mixes).
+        let fuse = mix_conv_fuse() && !skip("conv") && !skip("mix") && !k.pf() && !c.tap_dump_on.get() && k.n <= 8 && (k.spec == 2 && k.runs1 || k.spec == 0 && k.nrun == k.n as u16);
         if rq.is_none() {
             // no am mix at this visit: the rmsnorm branch below reads b.x directly
             self.flush_conv(k, rec, pending)?;
@@ -4442,7 +4475,8 @@ impl Engine {
             rec.group_begin_t("L1117a");
         }
         // P2 3b: qsa_q's epoch-A gate mirrors the score/select gate further below
-        let qchain = attn_ep && qsa_full.is_some() && c.qsa.is_some() && k.qsa_chain && !pf && k.n <= SPARSE_ROWS;
+        let qchain = attn_ep && qsa_full.is_some() && c.qsa.is_some() && k.qsa_chain
+            && (!pf || k.spec == 2) && k.n <= QSA_ROWS;
         if let (Some(i), Some(qs)) = (qsa_full, c.qsa.as_ref()) {
             // KB* computes this pass's completed blocks (reading the OLD tail), then KT appends the
             // run's last rows to the tail. Two shapes (L-017b): the prefill KB is block-parallel
@@ -4476,10 +4510,17 @@ impl Engine {
                 rec.dispatch(g, &pk, &push, (8, ny, 1));
             }
             if qchain {
-                // qsa_q: raw GEMV, grid (16, 2, 1) = 32 workgroups x 16 slots/WG = 512 slots (RMS folded into qsa_score)
+                // qsa_q: one raw GEMV per run, grid (16, 2, 1) = 32 workgroups x 16 slots/WG.
+                // Phase 3: x and qi are offset by the run's absolute first row; the shader's 8
+                // unrolled accumulators and ncap cover exactly that run.
                 let pq = g.pipe("qsa_q", &[i as u32])?;
-                let pushq = Push::new().p(nrm[0]).p(qs.qi.addr + (i as u64) * (8 * 512 * 4)).p(qs.w.addr).p(k.tick).u(k.n as u32);
-                rec.dispatch(g, &pq, &pushq, (16, 2, 1));
+                for (row0, rows) in self.qsa_run_spans(m, k.n) {
+                    let pushq = Push::new()
+                        .p(nrm[0] + (row0 as u64) * (D as u64) * 4)
+                        .p(qs.qi.addr + ((i as u64) * QSA_ROWS as u64 + row0 as u64) * (512 * 4))
+                        .p(qs.w.addr).p(k.tick).u(rows);
+                    rec.dispatch(g, &pq, &pushq, (16, 2, 1));
+                }
             }
             if qa_head {
                 // epoch B head: KBf (+ KT when folded) and, in the legacy arms, standalone KT.
@@ -4626,16 +4667,20 @@ impl Engine {
         let mut qs_uhead = 0u64;
         let mut qunion = false;
         if let (Some(i), Some(qs)) = (qsa_full, c.qsa.as_ref()) {
-            if k.qsa_chain && !pf && k.n <= SPARSE_ROWS {
+            if k.qsa_chain && (!pf || k.spec == 2) && k.n <= QSA_ROWS {
                 let ncap = k.n as u32;
-                let qi = qs.qi.addr + (i as u64) * (8 * 512 * 4);
-                let sco = qs.score.addr + (i as u64) * (8 * qs.nblk as u64 * 4);
+                let qi = qs.qi.addr + (i as u64) * (QSA_ROWS as u64 * 512 * 4);
+                let sco = qs.score.addr + (i as u64) * (QSA_ROWS as u64 * qs.nblk as u64 * 4);
                 // qsa_q: raw GEMV, grid (16, 2, 1) = 32 workgroups x 16 slots/WG = 512 slots (RMS folded into qsa_score)
                 // (P2 3b: with the epoch layout on, qsa_q rode epoch A above - see qchain)
                 if !attn_ep {
                     let pq = g.pipe("qsa_q", &[i as u32])?;
-                    let push = Push::new().p(nrm[0]).p(qi).p(qs.w.addr).p(k.tick).u(ncap);
-                    rec.dispatch(g, &pq, &push, (16, 2, 1));
+                    for (row0, rows) in self.qsa_run_spans(m, k.n) {
+                        let push = Push::new()
+                            .p(nrm[0] + (row0 as u64) * (D as u64) * 4)
+                            .p(qi + (row0 as u64) * 512 * 4).p(qs.w.addr).p(k.tick).u(rows);
+                        rec.dispatch(g, &pq, &push, (16, 2, 1));
+                    }
                 }
                 // CHERRY_QSA_EXCLUDE_QW (default ON): score / select skip the blocks below the
                 // attn_qsa window boundary kme (qsa_score.comp / qsa_sel.comp EXQW spec constant);
@@ -4714,36 +4759,49 @@ impl Engine {
                 qs_uhead = qs.uhead.addr;
                 qstride = qs.cfg.kblk;
                 qcap = (qs.nblk, ki);
-                qunion = k.qsa_union && !pf;
+                qunion = k.qsa_union && (!pf || k.spec == 2);
                 if qunion {
-                    debug_assert!(k.n <= 8, "union path is sized for <= 8 rows");
+                    debug_assert!(k.n <= QSA_ROWS, "QSA union rings cover {} rows", QSA_ROWS);
                     let wide = k.qsa_union8;
                     let eff_nblk = if wide { qs.nblk.min(32768) } else { qs.nblk };
                     let nch_cap = qsa_union_cap(ki, qw) as u32;
-                    // sel -> ascending union blocks with row masks -> indirect args. This runs
-                    // before L1152 grouping; the explicit barrier protects INDIRECT_COMMAND_READ.
-                    // The 8-row shader scans at most 32768 blocks; the host gate uses the ACTIVE
-                    // depth and the key carries `qsa_union8`, so a deeper replay re-records.
+                    let uhead_run = crate::qsa::uhead_bytes(qs.cfg.kblk) as u64;
+                    let runs = self.qsa_run_spans(m, k.n);
+                    debug_assert!(runs.len() <= QSA_RUNS && runs.iter().all(|&(_, r)| r >= 2 && r <= 8),
+                        "union runs {runs:?} outside 2..=8 rows");
+                    // sel -> ascending union blocks with row masks -> indirect args, ONE region
+                    // per run. The explicit barrier protects INDIRECT_COMMAND_READ for all runs.
                     let pu = g.pipe(if wide { "qsa_union8" } else { "qsa_union" }, &[])?;
-                    let pushu = Push::new()
-                        .p(qs.sel.addr).p(qs.uhead.addr).p(qs.qargs.addr).p(k.tick)
-                        .u(eff_nblk).u(qs.cfg.kblk).u(ki).u(i as u32).u(k.n as u32);
-                    assert_eq!(pushu.0.len(), 52, "qsa_union push layout");
-                    rec.dispatch(g, &pu, &pushu, (1, 1, 1));
+                    for &(row0, rows) in &runs {
+                        let qa = qs.qargs.sub(row0 as usize * 12, 12);
+                        let mut pushu = Push::new()
+                            .p(qs.sel.addr).p(qs.uhead.addr + row0 as u64 * uhead_run).p(qa.addr).p(k.tick)
+                            .u(eff_nblk).u(qs.cfg.kblk).u(ki).u(i as u32).u(rows);
+                        if wide {
+                            pushu = pushu.u(row0);
+                            assert_eq!(pushu.0.len(), 56, "qsa_union8 push layout");
+                        } else {
+                            assert_eq!(pushu.0.len(), 52, "qsa_union push layout");
+                        }
+                        rec.dispatch(g, &pu, &pushu, (1, 1, 1));
+                    }
                     rec.barrier(g);
                     let pua = g.pipe("attn_qsa_u", &[sp[0], sp[1], sp[2], sp[3], 32, 4, qw, qc_on, qc_sets, qc_slo, qc_shi])?;
-                    let pusha = Push::new()
-                        .p(b.q.addr).p(b.tab.addr).p(b.bkv.addr).p(base).p(b.part.addr)
-                        .p(k.tick).p(c.tail.addr).p(c.page_bytes as u64).p(so)
-                        .p(c.sealed.addr).p(qsel).p(qs.uhead.addr)
-                        .p(qcm).p(qcd)
-                        .u(NMAX as u32).u(slot).u(40).u(RING as u32).u(eff_nblk).u(0).u(nch_cap)
-                        .u(hp.extent as u32).u(c.tail_cap as u32)
-                        .u(if ts == usize::MAX { 0 } else { ts as u32 })
-                        .u((c.kvf.ntslots() * 2 * c.tail_cap * 2048) as u32)
-                        .u(k.n as u32).f(1.0 / (hp.hd as f32).sqrt());
-                    assert_eq!(pusha.0.len(), 164, "attn_qsa_u push layout");
-                    rec.dispatch_indirect(g, &pua, &pusha, &qs.qargs);
+                    for &(row0, rows) in &runs {
+                        let qa = qs.qargs.sub(row0 as usize * 12, 12);
+                        let pusha = Push::new()
+                            .p(b.q.addr).p(b.tab.addr).p(b.bkv.addr).p(base).p(b.part.addr)
+                            .p(k.tick).p(c.tail.addr).p(c.page_bytes as u64).p(so)
+                            .p(c.sealed.addr).p(qsel).p(qs.uhead.addr + row0 as u64 * uhead_run)
+                            .p(qcm).p(qcd)
+                            .u(NMAX as u32).u(slot).u(40).u(RING as u32).u(eff_nblk).u(0).u(nch_cap)
+                            .u(hp.extent as u32).u(c.tail_cap as u32)
+                            .u(if ts == usize::MAX { 0 } else { ts as u32 })
+                            .u((c.kvf.ntslots() * 2 * c.tail_cap * 2048) as u32)
+                            .u(rows).u(row0).f(1.0 / (hp.hd as f32).sqrt());
+                        assert_eq!(pusha.0.len(), 168, "attn_qsa_u push layout");
+                        rec.dispatch_indirect(g, &pua, &pusha, &qa);
+                    }
                     qattn = nch_cap;
                 } else {
                     // per-row gather: worst-case keys = 4*min(nsel, nblk) + window (QW + 31 max)
@@ -4883,7 +4941,8 @@ impl Engine {
             assert!((qattn as usize) * 8 * 392 * 4 * k.n <= PART_BYTES,
                     "qsa split partials {} B exceed PART_BYTES {}", (qattn as usize) * 8 * 392 * 4 * k.n, PART_BYTES);
             // ROI #11: QLOAD rides spec id 11 (boot-time only); KMAX is always qsa_kmax() (ROI #9).
-            let pq = g.pipe("attn_qsa", &[sp[0], sp[1], sp[2], sp[3], qsa_kmax(), 4, qw, qc_on, qc_sets, qc_slo, qc_shi, qsa_load_opt()])?;
+            let qsa_uhead_spec = c.qsa.as_ref().map_or(0u32, |q| crate::qsa::uhead_bytes(q.cfg.kblk) as u32);
+            let pq = g.pipe("attn_qsa", &[sp[0], sp[1], sp[2], sp[3], qsa_kmax(), 4, qw, qc_on, qc_sets, qc_slo, qc_shi, qsa_load_opt(), qsa_uhead_spec])?;
             if qunion {
                 // kstride = 0 selects exactly the recent window; uhead supplies its nu chunk offset.
                 let pushw = qsa_push(0, 0, qattn, qs_uhead);
@@ -4949,7 +5008,7 @@ impl Engine {
         if qattn != 0 {
             // L-017b: the attn_qsa partials live in their own nch = qattn split space, not the tick's
             // dense (ck, nch) - fold them with the sink / gate logic of attn_merge in the _merge variant.
-            let pm = g.pipe("attn_qsa_merge", &[])?;
+            let pm = g.pipe("attn_qsa_merge", &[c.qsa.as_ref().map_or(0u32, |q| crate::qsa::uhead_bytes(q.cfg.kblk) as u32)])?;
             let pushm = Push::new().p(b.part.addr).p(b.att.addr).p(k.tick).p(b.gte.addr)
                 .p(if qunion { qs_uhead } else { 0u64 }).u(qattn).u(which).u(rot).u(qwin);
             assert_eq!(pushm.0.len(), 56, "attn_qsa_merge push layout");
@@ -5389,7 +5448,7 @@ impl Engine {
         };
         let ks8 = ctrl_ks8_on()
             && (nc == 1 || batch3)
-            && (1..=16).contains(&k.n)
+            && k.n <= 15
             && !k.pf()
             && !self.emu
             && !self.prof
@@ -5398,7 +5457,7 @@ impl Engine {
         // Tier 2 ROI #9: plain prefill uses the dense F32 GEMM for ctrl_down (the cap in
         // `gemm_inner` applies only to this 64-row / 2D shape) and, when the fused toggle is on,
         // one `gemm2_gf_post` dispatch for gain + forget + gate. Decode and spec=2 keep every current path.
-        let pf_ctrl = k.pf() && k.spec != 2 && !self.emu && !self.prof && !skip("ctrl")
+        let pf_ctrl = k.pf() && spec_prefill(k.spec) && !self.emu && !self.prof && !skip("ctrl")
             && cs.iter().all(|c| ks8_shape(c.0));
         // L-069 Fusion A: boot-frozen strict opt-in, default ON, replay bit 15. It deliberately
         // omits `!self.prof` so AUX_PROF=1 can time the fused dispatch exactly.
@@ -5842,7 +5901,7 @@ impl Engine {
             gu_fuse_q8_layer(gu, dn)
         });
         Ok(gu_fuse_q8_on()
-            && (k.pf() || (k.n >= 2 && pf_fam("moe"))) && !k.emu && k.spec != 2
+            && (k.pf() || (k.n >= 2 && pf_fam("moe"))) && !k.emu && spec_prefill(k.spec)
             && situ_q8_on()
             && k.hp.ff % 32 == 0 && k.hp.ff <= 2048
             && has_eligible && mmq_xq() && gtn == 64 && gtx == 16
@@ -5926,7 +5985,7 @@ impl Engine {
         }
         // Batch 3A: process-static arm bits; a CB recorded under any of these pipelines must never
         // replay across a toggle flip. Decode and spec=2 verify stay untouched.
-        let pf_arm = k.pf() && k.spec != 2;
+        let pf_arm = k.pf() && spec_prefill(k.spec);
         if pf_arm && dense_tk32() { a |= ARM_DENSE_TK32; }
         if pf_arm && dense_q8_regx() { a |= ARM_DENSE_Q8_REGX; }
         if pf_arm && dense_rn4() { a |= ARM_DENSE_RN4; }
@@ -6021,8 +6080,17 @@ impl Engine {
         // ROI #4: the recorded `conv` mode-1 grid is the recording batch's run count, so `nrun` must
         // ride the key whenever the arm can be live (off => 0: no extra CBs for a plain shape change).
         let nrun_key = if nrun > 0 && conv_rungrid() && nrun as usize <= CONV_RUN_CAP { nrun } else { 0 };
+        // Phase 3: per-run QSA dispatches bake each run's row count into their grids, so that
+        // shape must ride the replay key. Four bytes suffice (one byte per run, each <= 8 rows).
+        let qsa_runs_key = if qsa && qsa_chain && n > 8 {
+            let mut v = 0u32;
+            for (j, &(_, rows)) in self.qsa_run_spans(m, n).iter().take(QSA_RUNS).enumerate() {
+                v |= (rows & 0xFF) << (8 * j);
+            }
+            v
+        } else { 0 };
         let key = ((m, nb, ob, multi, cands, spec, shallow, sparse, qsa, qsa_chain, dump),
-                   (pfz, qsa_union, qsa_union8, dev, arms, runs1, rewind_armed, nrun_key),
+                   (pfz, qsa_union, qsa_union8, dev, arms, runs1, rewind_armed, nrun_key, qsa_runs_key),
                    (nchf_key, nchs_key));
         if std::env::var("CHERRY_CB_TRACE").is_ok_and(|v| v != "0") {
             // Stage B diagnostic: new-CB count can be read straight from `cached`; `rec_n` is the
@@ -6563,20 +6631,31 @@ impl Engine {
         let mut qsa_union = false;
         let mut qsa_union8 = false;
         if let Some(qs) = self.card.qsa.as_ref() {
-            let same_seq = batch.rows.windows(2).all(|w| w[0].0 == w[1].0);
-            let cap = qsa_union_cap(qs.cfg.kblk, qs.cfg.qw); // max-layer K: the PART_BYTES guard
-            // ROI #2: the cache request ring holds SPARSE_ROWS rows x kblk entries. An 8-row union
-            // must never outgrow it; sel[] is already allocated for 8 rows x 8 slots.
-            debug_assert!(n <= 8 || !qsa_chain, "union rows exceed the 8-row sel / req rings");
-            if let Some(qc) = qs.qcache.as_ref() {
-                debug_assert!(n > 8 || !qsa_chain || qc.req.bytes >= n * qs.cfg.kblk as usize * 12, "qsa req ring too small for {n} rows");
+            // Phase 3: runs are the tick's maximal same-res groups. A batched DFly2-KV verify has
+            // B<=4 runs of <= 1+W<=8 rows each, so one 8-row union per run stays exact.
+            let (mut run_count, mut maxrun, mut i) = (0usize, 0usize, 0usize);
+            while i < n {
+                let res = batch.rows[i].0;
+                let mut j = i + 1;
+                while j < n && batch.rows[j].0 == res { j += 1; }
+                run_count += 1;
+                maxrun = maxrun.max(j - i);
+                i = j;
             }
-            if qsa_chain && (2..=8).contains(&n) && same_seq && qs.cfg.kblk <= 2048
+            let cap = qsa_union_cap(qs.cfg.kblk, qs.cfg.qw); // max-layer K: the PART_BYTES guard
+            debug_assert!(n <= QSA_ROWS || !qsa_chain, "QSA rings cover {} rows", QSA_ROWS);
+            if let Some(qc) = qs.qcache.as_ref() {
+                debug_assert!(n > QSA_ROWS || !qsa_chain || qc.req.bytes >= n * qs.cfg.kblk as usize * 12,
+                    "qsa req ring too small for {n} rows");
+            }
+            if qsa_chain && n >= 2 && n <= QSA_ROWS && run_count <= QSA_RUNS && maxrun <= 8
+                && (n <= 8 || spec_b4())
+                && qs.cfg.kblk <= 2048
                 && cap * 392 * 4 * 8 * n <= PART_BYTES
                 && std::env::var("CHERRY_QSA_UNION").map_or(true, |v| v != "0") {
-                // legacy 4-row bitmap covers all 65536 blocks (262144 tokens); the 8-row bitmap
-                // covers 32768 blocks, so gate it on the ACTIVE depth, not the pool capacity.
-                // maxkeys.0 = max(pos+1), hence <= 131072 means every selected block < 32768.
+                // legacy 4-row bitmap covers all 65536 blocks; the 8-row bitmap covers 32768
+                // blocks, so gate it on the ACTIVE depth, not the pool capacity. For n>8 each run
+                // gets its own 8-row bitmap and uhead region (CHERRY_SPEC_B4 only).
                 let legacy = n <= 4;
                 let wide = qsa_union8_opt() && maxkeys.0 <= 131072 && qs.nblk <= 65536;
                 if legacy || wide {
@@ -7269,7 +7348,7 @@ impl Engine {
         if q.score.ptr.is_null() {
             return vec![];
         }
-        q.score.read::<f32>((layer * 8 + row) * q.nblk as usize, q.nblk as usize)
+        q.score.read::<f32>((layer * QSA_ROWS + row) * q.nblk as usize, q.nblk as usize)
     }
 
     /// binary16 -> f32 (probe read-backs only)
@@ -7310,7 +7389,7 @@ impl Engine {
         if q.qi.ptr.is_null() {
             return vec![];
         }
-        q.qi.read::<f32>((layer * 8 + row) * (crate::qsa::QSA_HIDX * crate::qsa::QSA_DIDX), crate::qsa::QSA_HIDX * crate::qsa::QSA_DIDX)
+        q.qi.read::<f32>((layer * QSA_ROWS + row) * (crate::qsa::QSA_HIDX * crate::qsa::QSA_DIDX), crate::qsa::QSA_HIDX * crate::qsa::QSA_DIDX)
     }
 
     /// L-017 probes: row `r` of this-visit scratch buffer `j` of the attn block (2304 f32; the last recorded
@@ -7326,13 +7405,14 @@ impl Engine {
     }
 
     /// L-017 probes: read one (row, slot) selection list (K i32 block ids, -1 pad) of the last decode batch.
+    /// `sel` is [QSA_ROWS][QSA_NFULL][kblk]: the row stride is 8 slots, not 32.
     pub fn qsa_sel_read(&self, row: usize, slot: usize) -> Vec<i32> {
         let q = self.card.qsa.as_ref().expect("qsa buffers absent");
         if q.sel.ptr.is_null() {
             return vec![];
         }
         let k = q.cfg.kblk as usize;
-        q.sel.read::<i32>((row * 8 + slot) * k, k)
+        q.sel.read::<i32>(crate::qsa::max_sel_index(row, slot) * k, k)
     }
 
     /// Toggle the trained QSA indexer path (plan L-017); requires the buffers (--qsa / CHERRY_QSA).
@@ -7466,6 +7546,12 @@ impl Engine {
         self.card.draft.is_some()
     }
 
+    /// Phase 3: how many attached speculative slots this bundle allows. Batched rounds are
+    /// DFly2-KV-only (zero draft KV / conv state, so no per-slot ring duplication) and opt-in.
+    pub fn spec_batch(&self) -> usize {
+        if spec_b4() && self.card.draft.as_ref().is_some_and(|d| d.hp.kind == crate::dspark::DraftKind::Dfly2Kv) { 4 } else { 1 }
+    }
+
     /// L-020a4: can `attn_qsa` decode full-attention slot `slot`'s pool format? Block formats (< 12)
     /// always can (the kernel's tail split is inert for them: `sealed == base` without KVarN). KVarN
     /// (>= 12) needs this stage's gather + bf16 tail fallback: `QSA_KVN`. One predicate for the
@@ -7484,15 +7570,15 @@ impl Engine {
     }
 
     /// Committed positions the drafter's context KV can hold (its share of the VRAM above the pool floor).
-    /// DFlash-2 rings wrap forever: `usize::MAX` means "no cap" to serve / spec-check.
+    /// and DFly2-KV (read-only target KV): `usize::MAX` means "no cap" to serve / spec-check.
     pub fn draft_ctx(&self) -> usize {
         self.card.draft.as_ref().map_or(0, |d| d.dctx)
     }
 
-    /// DFlash-2 selector sampling controls (no-op for stock DSpark / 2DSD).
+    /// DFlash-2 / DFly2-KV selector sampling controls (no-op for stock DSpark / 2DSD).
     pub fn set_draft_sampling(&self, temp: f32, greedy: bool, draws: [f32; 7]) {
         if let Some(d) = self.card.draft.as_ref() {
-            if d.hp.kind == crate::dspark::DraftKind::Dflash2 { d.set_sampling(temp, greedy, draws); }
+            if matches!(d.hp.kind, crate::dspark::DraftKind::Dflash2 | crate::dspark::DraftKind::Dfly2Kv) { d.set_sampling(temp, greedy, draws); }
         }
     }
 
@@ -7500,17 +7586,17 @@ impl Engine {
         self.card.draft.as_ref().map(|d| d.hp.kind)
     }
 
-    /// DFlash-2's up-to-32-candidate q per slot (None for the point-mass DSpark / 2DSD heads).
+    /// DFlash-2 / DFly2-KV up-to-32-candidate q per slot (None for the point-mass DSpark / 2DSD heads).
     pub fn draft_sampled_q(&self, w: usize) -> Option<Vec<Vec<(u32, f64)>>> {
         self.card.draft.as_ref().and_then(|d| {
-            if d.hp.kind == crate::dspark::DraftKind::Dflash2 { Some(d.sampled_pairs(w)) } else { None }
+            if matches!(d.hp.kind, crate::dspark::DraftKind::Dflash2 | crate::dspark::DraftKind::Dfly2Kv) { Some(d.sampled_pairs(w)) } else { None }
         })
     }
-    /// DFlash-2 selector's per-slot T=1 confidence of the chosen candidate (slots 224..224+w in out_q_rb).
+    /// DFlash-2 / DFly2-KV selector's per-slot T=1 confidence of the chosen candidate (out_q words 224..230).
     /// None for the point-mass DSpark / 2DSD heads.
     pub fn dflash2_slot_confs(&self, w_max: usize) -> Option<Vec<f32>> {
         self.card.draft.as_ref().and_then(|d| {
-            if d.hp.kind == crate::dspark::DraftKind::Dflash2 { Some(d.slot_confs(w_max)) } else { None }
+            if matches!(d.hp.kind, crate::dspark::DraftKind::Dflash2 | crate::dspark::DraftKind::Dfly2Kv) { Some(d.slot_confs(w_max)) } else { None }
         })
     }
     /// Apply a pending conv rewind now (L-014): a plain (spec=0) decode tick feeds a row of the attached
@@ -7689,19 +7775,28 @@ impl Engine {
             }
             None => return Ok(()),
         };
+        self.spec_settle(res, committed, pass_end, accepted + 1)
+    }
+
+    /// Phase 3: settle a zero-state (DFly2-KV) verify round whose Spec lives in the serve worker.
+    /// Positions come from the caller's sequence frontier, not Engine's single-slot Spec.
+    pub fn spec_after_round_at(&mut self, res: usize, pos0: usize, rows: usize, accepted: usize) -> Result<()> {
+        ensure!(self.draft_kind() == Some(crate::dspark::DraftKind::Dfly2Kv),
+            "batched spec settle requires a zero-state DFly2-KV drafter");
+        self.spec_settle(res, pos0 + accepted + 1, pos0 + rows, accepted + 1)
+    }
+
+    fn spec_settle(&mut self, res: usize, committed: usize, pass_end: usize, accepted_plus1: usize) -> Result<()> {
         // L-020a (KVarN): seal the accepted prefix now. The verify pass itself does not seal (spec 2 skips
         // seal_after), and if sealing waited for the next committed pass the tail-ring window (last
         // tail_cap rows) would slide past `sealed` and the climbing ghost rows would poison the slots the
         // [sealed, base) tail reads use - the L-007 failure that made spec_attach refuse KVarN. The seal
         // sources are this pass's tail rows, still inside the window (tail_cap >= rows + 128 by the tail rule).
         if std::env::var("CHERRY_KV_DEBUG").is_ok() {
-            eprintln!("round: res {res} rows {rows} acc {accepted} committed {committed} pass_end {pass_end}");
+            eprintln!("round: res {res} committed {committed} pass_end {pass_end} accepted+1 {accepted_plus1}");
         }
         if self.card.kvf.kvarn() && res < self.card.nres {
             if self.handoff_active {
-                // L-027: record only; the CB is prepended to the next round's single submission,
-                // never dropped (R1/R3). ROI #3: a round that seals nothing returns None and must
-                // leave an earlier pending seal CB untouched.
                 let rec = self.seal_upto_record(res, committed as u32, pass_end as u32, "s")?;
                 keep_pending(&mut self.pending_seal, rec);
             } else {
@@ -7710,7 +7805,7 @@ impl Engine {
         }
         // L-017: a verify pass (spec 2) does not advance the indexer stream itself; the accepted
         // prefix is what the stream continues from, ONLY if QSA was armed and contiguous at round start.
-        let round_start = committed.saturating_sub(accepted + 1);
+        let round_start = committed.saturating_sub(accepted_plus1);
         if res < self.card.nres
             && !self.card.qsa_disarmed[res].get()
             && self.card.qsa_frontier[res].get() as usize == round_start
@@ -7819,7 +7914,7 @@ impl Engine {
             None => anyhow::bail!("no spec attached"),
         };
         self.handoff_active = true;
-        self.write_draft_ctl(anchor, pos0, frow, keep, rewind, w)?;
+        self.write_draft_ctl(anchor, pos0, frow, keep, rewind, w, self.spec.map_or(0, |sp| sp.res))?;
         let seq = self.card.mb[0].hand.read::<u32>(15, 1)[0].wrapping_add(1).max(1);
         self.card.mb[0].hand.write(15, &[seq]);
         let mut rows = vec![(res, pos0 as u32, anchor)];
@@ -7828,7 +7923,7 @@ impl Engine {
         let pl = self.plan_batch(&batch, 2, true)?;
         let c = &self.card;
         let d = c.draft.as_ref().unwrap();
-        let dkey = if d.hp.kind == crate::dspark::DraftKind::Dflash2 { (0usize, 1u8) } else { (w, 1u8) };
+        let dkey = if matches!(d.hp.kind, crate::dspark::DraftKind::Dflash2 | crate::dspark::DraftKind::Dfly2Kv) { (0usize, 1u8) } else { (w, 1u8) };
         let draft_cb = if !(self.prof || self.emu || std::env::var("AUX_NO_REPLAY").is_ok()) && c.dcache.borrow().contains_key(&dkey) {
             c.dcache.borrow()[&dkey].cb
         } else {
@@ -7933,6 +8028,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Phase 3: flush a partial round's conv rewind for one batched slot at job end. The engine's
+    /// single-Slot `spec_off` only covers its primary slot; DFly2-KV has no other persistent state.
+    pub fn spec_flush_rewind_for(&mut self, res: usize, keep: usize) -> Result<()> {
+        self.spec_rewind_flush(keep, res)?;
+        if let Some(d) = &self.card.draft {
+            d.ctl.write(3, &[0u32; 1]);
+        }
+        Ok(())
+    }
+
     /// `run` with drafter side passes (see `run_cands_spec`): for committed passes of the attached sequence when
     /// the full logits are wanted.
     pub fn run_spec(&mut self, batch: &Batch, spec: u8) -> Result<Vec<Vec<f32>>> {
@@ -7951,20 +8056,49 @@ impl Engine {
     /// Returns the w draft tokens (element j = draft for position pos0+1+j).
     /// The host-written draft control block and ticks. Shared verbatim by the host and device-handoff paths;
     /// only the anchor embedding moves to H0.
-    fn write_draft_ctl(&mut self, anchor: u32, pos0: usize, frow: usize, keep: usize, rewind: bool, _w: usize) -> Result<()> {
+    fn write_draft_ctl(&mut self, anchor: u32, pos0: usize, frow: usize, keep: usize, rewind: bool, _w: usize, res: usize) -> Result<()> {
         let d = self.card.draft.as_ref().unwrap();
         let dflash2 = d.hp.kind == crate::dspark::DraftKind::Dflash2;
-        if !dflash2 {
+        let dfly2kv = d.hp.kind == crate::dspark::DraftKind::Dfly2Kv;
+        if !dflash2 && !dfly2kv {
             ensure!(pos0 < d.dctx, "draft context full at pos {pos0} (dctx {})", d.dctx);
         }
         let nch_full = (pos0 + 8 + 255) / 256;
         let lo_swa = if pos0 > d.hp.window { pos0 - d.hp.window } else { 0 };
         let nch_swa = (pos0 - lo_swa + 8 + 255) / 256;
-        let res = self.spec.map_or(0, |sp| sp.res) as u32;
+        let nch_qsa = if dfly2kv {
+            // QSA reads 4*kblk selected 4-token blocks plus the exact [p0-QW, p0) window;
+            // the shader's QW is the target's configured window, not a hard-coded 1024.
+            let q = self.card.qsa.as_ref().ok_or_else(|| anyhow::anyhow!("DFly2-KV needs --qsa on the target"))?;
+            crate::dspark::dfly2kv_nctx_qsa(q.cfg.kblk as usize, q.cfg.qw as usize)
+        } else { nch_full };
+        let res = res as u32;
         d.ctl.write(0, &[anchor, frow as u32, pos0 as u32, rewind as u32, keep as u32, nch_full as u32, nch_swa as u32, res, 0, 0, 0, 0, 0, 0, 0, 0]);
         let mut dt = vec![0u32; crate::engine::TICK_WORDS];
         dt[0] = crate::dspark::DBLOCK as u32;
-        if dflash2 {
+        if dfly2kv {
+            // Target-slot proof: the shader's LAYER_IDX 37/39/7 are asserted against the resident
+            // visit map and the target's own sliding-window pattern, never assumed from the draft GGUF.
+            ensure!(self.hp.swa.get(crate::dspark::DFLY2KV_SLOTS[0]) == Some(&true)
+                && self.hp.swa.get(crate::dspark::DFLY2KV_SLOTS[1]) == Some(&false)
+                && self.hp.swa.get(crate::dspark::DFLY2KV_SLOTS[2]) == Some(&true),
+                "DFly2-KV target slots must be SWA / full / SWA (pattern {:?})", self.hp.swa);
+            let visit = |slot: usize| self.card.visits.iter().find(|v| v.slot == slot).map(|v| v.kind);
+            ensure!(visit(crate::dspark::DFLY2KV_SLOTS[0]) == Some(Kind::Swa(crate::dspark::DFLY2KV_SWA_RINGS[0]))
+                && visit(crate::dspark::DFLY2KV_SLOTS[1]) == Some(Kind::Full(crate::dspark::DFLY2KV_FULL_SLOT))
+                && visit(crate::dspark::DFLY2KV_SLOTS[2]) == Some(Kind::Swa(crate::dspark::DFLY2KV_SWA_RINGS[1])),
+                "DFly2-KV target slot/ring ids mismatch");
+            d.write_dfly2kv_desc(&self.card)?;
+            // §5.4: dtick[8..10] is the QSA attention grid, [12..14] the SWA grid. The shaders'
+            // intra-block chunk is c == NCTX, so grid.x must always be NCTX+1, including
+            // p0 == 0 / small p0 where nch_* is 0; dfly2kv_merge folds exactly those partials.
+            dt[2] = crate::dspark::DBLOCK as u32;
+            dt[8] = (nch_qsa + 1) as u32; dt[9] = 8; dt[10] = 1;
+            dt[12] = (crate::dspark::DFLY2KV_NCTX_SWA + 1) as u32; dt[13] = 8; dt[14] = 1;
+            let mut sc = d.sel.get();
+            sc[crate::dspark::SEL_ANCHOR] = anchor;
+            d.sel_ctl.write(0, &sc);
+        } else if dflash2 {
             // §5.4: no full-attention plane; topk's stage grid needs nout=8, attention grid from dtick[12..14].
             dt[2] = crate::dspark::DBLOCK as u32;
             dt[12] = nch_swa as u32; dt[13] = 8; dt[14] = 1;
@@ -7983,6 +8117,14 @@ impl Engine {
     }
 
     pub fn spec_draft(&mut self, anchor: u32, pos0: usize, frow: usize, keep: usize, rewind: bool, w: usize) -> Result<Vec<u32>> {
+        let res = self.spec.map_or(0, |sp| sp.res);
+        self.spec_draft_for(res, anchor, pos0, frow, keep, rewind, w)
+    }
+
+    /// Phase 3: one DFly2-KV draft for a slot whose Spec lives outside Engine (B<=4 rounds).
+    /// The drafter keeps no KV/conv state, so the only per-slot values are the BAR ctl words
+    /// written here; the cached CB replays them live.
+    pub fn spec_draft_for(&mut self, res: usize, anchor: u32, pos0: usize, frow: usize, keep: usize, rewind: bool, w: usize) -> Result<Vec<u32>> {
         let w = w.min(crate::dspark::DBLOCK - 1).max(1);
         // anchor row: gain * rmsnorm(target embedding row) (graph_inkling2's `anchors`)
         let mut row = vec![0.0f32; D];
@@ -7996,10 +8138,10 @@ impl Engine {
             *x = *x * inv * f32::from_le_bytes(gain[i * 4..i * 4 + 4].try_into().unwrap());
         }
         self.card.draft.as_ref().unwrap().cur.write(0, &row);
-        self.write_draft_ctl(anchor, pos0, frow, keep, rewind, w)?;
+        self.write_draft_ctl(anchor, pos0, frow, keep, rewind, w, res)?;
         let c = &self.card;
         let d = c.draft.as_ref().unwrap();
-        let dkey = if d.hp.kind == crate::dspark::DraftKind::Dflash2 { (0usize, 0u8) } else { (w, 0u8) };
+        let dkey = if matches!(d.hp.kind, crate::dspark::DraftKind::Dflash2 | crate::dspark::DraftKind::Dfly2Kv) { (0usize, 0u8) } else { (w, 0u8) };
         let cb = if !(self.prof || self.emu || std::env::var("AUX_NO_REPLAY").is_ok()) && c.dcache.borrow().contains_key(&dkey) {
             c.dcache.borrow()[&dkey].cb
         } else {
@@ -8042,6 +8184,7 @@ impl Engine {
         self.dseq.map(|s| (s, self.ddlen))
     }
 
+    /// DFly2-KV owns no persistent state, so a snapshot is always 0 B and a resumed hot prefix needs no restore.
     /// L-014: (device slice, host offset, length) of every region of a drafter-KV snapshot for a prefix of
     /// `pos` positions, and the snapshot's total byte size. Layout: per drafter layer in order — an SWA layer
     /// is its full K+V ring, a linear layer is K[0..pos] then V[0..pos] of its plane. Taps / f_rnn / chain
@@ -8049,7 +8192,11 @@ impl Engine {
     /// spec=1 before the first draft round reads them, so they are re-injected fresh every resume.
     fn snap_regions(&self, pos: usize) -> Result<(Vec<(Slice, usize, usize)>, usize)> {
         let d = self.card.draft.as_ref().ok_or_else(|| anyhow::anyhow!("no drafter attached"))?;
-        if d.dctx != usize::MAX { ensure!(pos <= d.dctx, "drafter snapshot: pos {pos} > dctx {}", d.dctx); }
+        if d.hp.kind == crate::dspark::DraftKind::Dfly2Kv {
+            let (kv, conv, snap, scratch) = crate::dspark::dfly2kv_zero_state();
+            assert_eq!((kv, conv, snap, scratch), (0, 0, 0, crate::dspark::DFLY2KV_SCRATCH));
+            return Ok((Vec::new(), 0));
+        }
         let mut out = vec![];
         let mut hoff = 0usize;
         for il in 0..d.hp.n_layer {
@@ -8102,6 +8249,9 @@ impl Engine {
     pub fn drafter_snap_issue(&self, pos: usize) -> Result<Option<PendingSnap>> {
         if self.card.draft.is_none() || pos == 0 {
             return Ok(None);
+        }
+        if self.card.draft.as_ref().is_some_and(|d| d.hp.kind == crate::dspark::DraftKind::Dfly2Kv) {
+            return Ok(None); // 0 B state: no copy, no fence, no staging allocation
         }
         let (regions, total) = self.snap_regions(pos)?;
         if total > Self::snap_max_bytes() {

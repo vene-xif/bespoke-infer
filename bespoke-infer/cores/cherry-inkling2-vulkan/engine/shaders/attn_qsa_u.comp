@@ -13,6 +13,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t qc_meta, qc_data;   // L-041 cache tags / payloads (0 when the cache is off - never dereferenced then)
     uint nmax, slot, nsw, ring, nblk, kstride, nch, extent, tail_cap, tslot, tres;
     uint nrow;
+    uint row0;      // first absolute batch row of this run (Phase 3 per-run union)
     float scale;
 } p;
 layout(constant_id = 4) const uint UC = 32u;
@@ -47,11 +48,12 @@ uint64_t tail_row(uint res, uint kv, uint kvh, uint key) {
 void main() {
     uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y;
     uint t = gl_LocalInvocationID.x;
-    uint nrow = min(min(p.nrow, tick_n(p.tick)), 8u);
+    uint navail = tick_n(p.tick) > p.row0 ? tick_n(p.tick) - p.row0 : 0u;
+    uint nrow = min(min(p.nrow, navail), 8u);
     uint nu = GU32(p.uhead).v[1];
     if (c >= nu || c >= p.nch || nrow < 2u) {
         for (uint r = 0u; r < nrow; ++r) {
-            uint64_t dst = p.part + (((uint64_t(r) * 8u + g) * p.nch + c) * 392u) * 4u;
+            uint64_t dst = p.part + (((uint64_t(p.row0 + r) * 8u + g) * p.nch + c) * 392u) * 4u;
             if (t < 6u) F32(dst).v[t] = t < 3u ? -1e30 : 0.0;
             for (uint i = t; i < 384u; i += 256u) F32(dst + 32ul).v[i] = 0.0;
             barrier();
@@ -62,7 +64,7 @@ void main() {
     // Query rows are staged once per workgroup, not once per key.
     for (uint i = t; i < 96u * nrow; i += 256u) {   // only active rows: q has nrow x 3072 floats
         uint rr = i / 96u, hh = (i / 32u) % 3u, qi = i & 31u;
-        QS[rr][hh][qi] = V4(p.q + (uint64_t(rr) * 3072u + (uint64_t(g) * 3u + hh) * 128u) * 4u).v[qi];
+        QS[rr][hh][qi] = V4(p.q + (uint64_t(p.row0 + rr) * 3072u + (uint64_t(g) * 3u + hh) * 128u) * 4u).v[qi];
     }
     for (uint j = t; j < NK; j += 256u) {
         AM[j] = 0u; VAD[j] = 0ul; VSC[j] = 0xFFFFFFFFu;
@@ -82,18 +84,18 @@ void main() {
         if (rmask != 0u && b < p.nblk) {
             for (uint r = 0u; r < nrow; ++r) {
                 if (((rmask >> r) & 1u) == 0u) continue;
-                uint pos_r = row_pos(p.tick, r);
+                uint pos_r = row_pos(p.tick, p.row0 + r);
                 uint kme_r = pos_r + 1u > QW ? (pos_r + 1u - QW) & ~31u : 0u;
                 if (key < kme_r) amask |= 1u << r;
             }
         }
         if (amask != 0u) {
             uint ra = 0u; while (((amask >> ra) & 1u) == 0u) ++ra;
-            uint pos_a = row_pos(p.tick, ra), base_a = row_base(p.tick, ra), r0_a = row_r0(p.tick, ra);
-            uint64_t pt = row_pt(p.tick, ra);
-            uint rs = row_ring(p.tick, ra);
+            uint pos_a = row_pos(p.tick, p.row0 + ra), base_a = row_base(p.tick, p.row0 + ra), r0_a = row_r0(p.tick, p.row0 + ra);
+            uint64_t pt = row_pt(p.tick, p.row0 + ra);
+            uint rs = row_ring(p.tick, p.row0 + ra);
             Cache cc = Cache(p.base, p.page_bytes, p.slot_off, 0u, p.slot, p.nsw, p.ring);
-            uint sealed = kvn_fmt(KQ) ? GU32(p.sealed).v[row_seq(p.tick, ra) * 8u + p.slot] : base_a;
+            uint sealed = kvn_fmt(KQ) ? GU32(p.sealed).v[row_seq(p.tick, p.row0 + ra) * 8u + p.slot] : base_a;
             float d[8][3];
             for (uint r = 0u; r < 8u; ++r)
                 for (uint h = 0u; h < 3u; ++h) d[r][h] = 0.0;
@@ -106,9 +108,9 @@ void main() {
             uint qway = 0u;
             const uint64_t qcs = uint64_t(QCS_LO) | (uint64_t(QCS_HI) << 32);
             if (QCACHE != 0u && 4u * (key >> 2u) + 3u < sealed && (!kvn_fmt(KQ) || (key >> 2u) >= 32u)) {
-                const uint slot_id = row_seq(p.tick, ra) * 8u + p.slot;
+                const uint slot_id = row_seq(p.tick, p.row0 + ra) * 8u + p.slot;
                 qset = qc_hash(slot_id, key >> 2u) % QC_SETS;
-                const int qw = qc_lookup(p.qc_meta, qset, row_epoch(p.tick, ra), qc_tag_lo(slot_id, key >> 2u));
+                const int qw = qc_lookup(p.qc_meta, qset, row_epoch(p.tick, p.row0 + ra), qc_tag_lo(slot_id, key >> 2u));
                 if (qw >= 0) {
                     qhit = true;
                     qway = uint(qw);
@@ -156,7 +158,7 @@ void main() {
                     }
                 }
             } else if (!qhit && kvn_fmt(KQ) && key < base_a) {  // no exact-path double-count on a hit
-                uint64_t tr = tail_row(row_seq(p.tick, ra), 0u, g, key);
+                uint64_t tr = tail_row(row_seq(p.tick, p.row0 + ra), 0u, g, key);
                 for (uint l = 0u; l < 16u; ++l) {
                     float v[8]; tail_row8(tr, l, v);
                     vec4 a = vec4(v[0], v[1], v[2], v[3]), bb = vec4(v[4], v[5], v[6], v[7]);
@@ -254,7 +256,7 @@ void main() {
                 } else if (key >= 128u && key < sealed && kvn_fmt(VQ)) {
                     VAD[j] = kvn_tile(cc, pt, 1u, key, g); VSC[j] = 2u << 30;
                 } else if (kvn_fmt(VQ) && key < base_a && p.tail_cap != 0u) {
-                    VAD[j] = tail_row(row_seq(p.tick, ra), 1u, g, key); VSC[j] = 1u << 30;
+                    VAD[j] = tail_row(row_seq(p.tick, p.row0 + ra), 1u, g, key); VSC[j] = 1u << 30;
                 } else if (key < base_a) {
                     uint64_t vpl; uint vcap, vidx;
                     cache_loc(cc, pt, rs, 1u, key, vpl, vcap, vidx);
@@ -273,9 +275,9 @@ void main() {
                     }
                 }
                 for (uint r = 0u; r < nrow; ++r) if (((amask >> r) & 1u) != 0u) {
-                    uint pos_r = row_pos(p.tick, r);
+                    uint pos_r = row_pos(p.tick, p.row0 + r);
                     uint dist = min(pos_r - key, p.extent);
-                    uint64_t tabr = (uint64_t(r) * 24u + g * 3u) * (p.extent + 1u) + dist;
+                    uint64_t tabr = (uint64_t(p.row0 + r) * 24u + g * 3u) * (p.extent + 1u) + dist;
                     S[r][0][j] = d[r][0] * p.scale + ldf(p.tab, tabr);
                     S[r][1][j] = d[r][1] * p.scale + ldf(p.tab, tabr + (p.extent + 1u));
                     S[r][2][j] = d[r][2] * p.scale + ldf(p.tab, tabr + 2u * (p.extent + 1u));
@@ -314,7 +316,7 @@ void main() {
     float ls[24];
     [[unroll]] for (uint i = 0u; i < 24u; ++i) ls[i] = (red[i][0] + red[i][1]) + (red[i][2] + red[i][3]);
     for (uint r = 0u; r < nrow; ++r) {
-        uint64_t dst = p.part + (((uint64_t(r) * 8u + g) * p.nch + c) * 392u) * 4u;
+            uint64_t dst = p.part + (((uint64_t(p.row0 + r) * 8u + g) * p.nch + c) * 392u) * 4u;
         if (t < 6u) F32(dst).v[t] = t < 3u ? mm[r * 3u + t] : ls[r * 3u + (t - 3u)];
     }
     float outacc[8][8];
@@ -396,7 +398,7 @@ void main() {
     if (t < 48u) {
         uint h2 = t >> 4u, l2 = t & 15u;
         for (uint r = 0u; r < nrow; ++r) {
-            uint64_t dst = p.part + (((uint64_t(r) * 8u + g) * p.nch + c) * 392u) * 4u;
+            uint64_t dst = p.part + (((uint64_t(p.row0 + r) * 8u + g) * p.nch + c) * 392u) * 4u;
             for (uint e = 0u; e < 8u; ++e) F32(dst).v[8u + h2 * 128u + l2 * 8u + e] = outacc[r][e];
         }
     }

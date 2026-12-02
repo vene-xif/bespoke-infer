@@ -1,0 +1,263 @@
+#version 460
+// DFly2-KV stage C corrections (spec §5.2, reference_model.forward_single_slot), specialized by
+// MODE and SLOT. All three modes have boot-stable pushes and read per-tick data from the BAR table:
+//   MODE 0 (1 WG): double-normed [hidden, embed] concat into d.inp (the correction FFN/attn input).
+//   MODE 1 (1 WG): clip d.kdraw, unit-RMSNorm d.vdraw, append into blk_k/v[SLOT].
+//   MODE 2 (24 WGs, one per query head h = gl_WorkGroupID.x): clip q/r, compute rel_row[h],
+//                 L22 SWA-1024 context attention and causal gated block read into d.ctx[h].
+// Every MODE 2 workgroup owns one head's d.rel / d.ctx row and all staging is per-WG LDS, so the
+// 24 head workgroups are race-free. The target L22 SWA ring is read-only; no KV/conv writes.
+#include "dfly2kv.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 4) const uint SLOT = 0u;
+layout(constant_id = 5) const uint LAYER_IDX = 19u; // L22 SWA ring cell (visit 22)
+layout(constant_id = 6) const uint MODE = 0u;
+layout(constant_id = 9) const uint RING = 2080u;
+layout(constant_id = 10) const uint NSW = 40u;
+layout(push_constant, scalar) uniform P {
+    uint64_t desc;
+} p;
+
+// descriptor words (all boot-stable BDA)
+#define A_EMB_TAB      0u
+#define A_EMB_GAIN     1u
+#define A_HN           2u
+#define A_DIDS         3u
+#define A_HCORR        4u
+#define A_INP          5u
+#define A_ACT          6u
+#define A_Q            7u
+#define A_R            8u
+#define A_KB           9u
+#define A_VB          10u
+#define A_REL         11u
+#define A_GB          12u
+#define A_CTX         13u
+#define A_BLK_K       14u
+#define A_BLK_V       15u
+#define A_HNORM       16u
+#define A_ENORM       17u
+#define A_GATE        18u
+#define A_UP          19u
+#define A_DOWN        20u
+#define A_QIN         21u
+#define A_RIN         22u
+#define A_QSCALE      23u
+#define A_RSCALE      24u
+#define A_RELPROJ     25u
+#define A_O           26u
+#define A_KBPROJ      27u
+#define A_VBPROJ      28u
+#define A_SINK        29u
+#define A_RELB        30u
+#define A_GBPROJ      31u
+#define A_GBBIAS      32u
+#define A_CTL         33u
+#define A_RINGS       34u
+
+uint64_t ad(uint i) {
+    uvec2 w = U64v(p.desc + uint64_t(i) * 8ul).v[0];
+    return uint64_t(w.x) | (uint64_t(w.y) << 32u);
+}
+
+shared float QS[DF_DH];
+shared float PR[DF_RE];
+
+uint64_t ring_data(uint res, uint g, uint key, bool kv) {
+    Cache c = Cache(ad(A_RINGS), 0ul, 0ul, 1u, LAYER_IDX, NSW, RING);
+    uint64_t pl; uint cap, idx;
+    cache_loc(c, 0ul, res, kv ? 1u : 0u, key, pl, cap, idx);
+    return bat_data(pl, cap, kv ? 1u : 0u, g, idx);
+}
+uint64_t ring_scale(uint res, uint g, uint key, bool kv) {
+    Cache c = Cache(ad(A_RINGS), 0ul, 0ul, 1u, LAYER_IDX, NSW, RING);
+    uint64_t pl; uint cap, idx;
+    cache_loc(c, 0ul, res, kv ? 1u : 0u, key, pl, cap, idx);
+    return bat_scale(pl, cap, kv ? 1u : 0u, g, idx);
+}
+void ring_k8(uint res, uint g, uint key, uint l, out float v[8]) {
+    kv_row8(KVB, ring_data(res, g, key, false), ring_scale(res, g, key, false), l, v);
+}
+float ring_vdim(uint res, uint g, uint key, uint l, uint e) {
+    float v[8];
+    kv_row8(VVB, ring_data(res, g, key, true), ring_scale(res, g, key, true), l, v);
+    return v[e];
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint64_t ctl = ad(A_CTL);
+
+    if (MODE == 0u) {
+        // embed_normalized(prev_tok) = unit RMSNorm (no token_embd_norm gain) -> corr.embed_norm
+        // (double norm #2), and corr.hidden_norm(h[SLOT]) -> input concat [hn, en].
+        uint tok = SLOT <= 1u ? GU32(ctl).v[DF_CTL_ANCHOR] : GU32(ad(A_DIDS)).v[(SLOT - 2u) * 32u];
+        uint64_t erow = ad(A_EMB_TAB) + uint64_t(tok) * 1296ul; // Q4_K token_embd row
+        float se = 0.0, sh = 0.0;
+        float eb[9];
+        [[unroll]] for (uint j = 0u; j < 9u; ++j) {
+            uint i = t + 256u * j;
+            float e = df_q4k(erow + uint64_t(i >> 8u) * 144ul, i & 255u);
+            float h = ldf(ad(A_HN), uint64_t(SLOT) * DF_D + i);
+            eb[j] = e;
+            se += e * e; sh += h * h;
+        }
+        float se_tot = wg_sum(se), sh_tot = wg_sum(sh);
+        float inv_e = 1.0 / sqrt(se_tot / float(DF_D) + DF_EPS);
+        float inv_h = 1.0 / sqrt(sh_tot / float(DF_D) + DF_EPS);
+        float se2 = 0.0;
+        [[unroll]] for (uint j = 0u; j < 9u; ++j) {
+            uint i = t + 256u * j;
+            float en1 = eb[j] * inv_e; // embed_normalized = unit RMSNorm, no embedding gain
+            eb[j] = en1;
+            se2 += en1 * en1;
+        }
+        float inv_e2 = 1.0 / sqrt(wg_sum(se2) / float(DF_D) + DF_EPS);
+        [[unroll]] for (uint j = 0u; j < 9u; ++j) {
+            uint i = t + 256u * j;
+            float en = (eb[j] * inv_e2) * F32(ad(A_ENORM) + uint64_t(i) * 4ul).v[0]; // double norm #2
+            float hn = (ldf(ad(A_HN), uint64_t(SLOT) * DF_D + i) * inv_h)
+                     * F32(ad(A_HNORM) + uint64_t(i) * 4ul).v[0];
+            stf(ad(A_INP), i, hn);
+            stf(ad(A_INP), DF_D + i, en);
+        }
+        return;
+    }
+
+    if (MODE == 1u) {
+        // k_blk: l2 clip; v_blk: unit RMSNorm; append this slot's rows into the ephemeral caches.
+        // A_KB / A_VB are the raw [8 heads][128] ko.mmv outputs; A_BLK_* are [slot][8][128].
+        for (uint g = 0u; g < DF_KVH; ++g) {
+            float sk = 0.0, sv = 0.0;
+            if (t < DF_DH) {
+                float k = ldf(ad(A_KB), uint64_t(g) * DF_DH + t);
+                float v = ldf(ad(A_VB), uint64_t(g) * DF_DH + t);
+                sk = k * k; sv = v * v;
+            }
+            float kt = wg_sum(sk), vt = wg_sum(sv);
+            if (t < DF_DH) {
+                float k = ldf(ad(A_KB), uint64_t(g) * DF_DH + t);
+                float v = ldf(ad(A_VB), uint64_t(g) * DF_DH + t);
+                precise float fk = min(DF_QCLIP / (sqrt(kt) + DF_EPS), 1.0);
+                stf(ad(A_KB), uint64_t(g) * DF_DH + t, k * fk);
+                stf(ad(A_VB), uint64_t(g) * DF_DH + t, v * (1.0 / sqrt(vt / float(DF_DH) + DF_EPS)));
+            }
+            barrier();
+        }
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            uint idx = t + 256u * k;
+            uint g = idx >> 7u, didx = idx & 127u;
+            uint64_t src = uint64_t(g) * DF_DH + didx;
+            uint64_t dst = (uint64_t(SLOT) * DF_KVH + g) * DF_DH + didx;
+            stf(ad(A_BLK_K), dst, ldf(ad(A_KB), src));
+            stf(ad(A_BLK_V), dst, ldf(ad(A_VB), src));
+        }
+        return;
+    }
+
+    // MODE 2: one workgroup per query head. No loop over heads, no cross-WG LDS or global staging.
+    uint h = gl_WorkGroupID.x;
+    if (h >= DF_QH) return;
+    uint res = GU32(ctl).v[DF_CTL_RES];
+    uint p0 = GU32(ctl).v[DF_CTL_POS0];
+    uint64_t qbase = ad(A_Q) + uint64_t(h) * DF_DH * 4ul;
+    uint64_t rbase = ad(A_R) + uint64_t(h) * DF_DR * 4ul;
+
+    // q = l2_clip(q_raw * q_scale), r = l2_clip(r_raw * r_scale), exactly as the CPU oracle.
+    // The scales are separate F32 tables, not part of the mmv weights, so apply them here.
+    if (t < DF_DH) QS[t] = ldf(qbase, t) * F32(ad(A_QSCALE) + (uint64_t(h) * DF_DH + t) * 4ul).v[0];
+    barrier();
+    float ss = 0.0;
+    for (uint u = t; u < DF_DH; u += 256u) ss += QS[u] * QS[u];
+    float nrm = sqrt(wg_sum(ss));
+    precise float qf = min(DF_QCLIP / (nrm + DF_EPS), 1.0);
+    if (t < DF_DH) {
+        float v = QS[t] * qf;
+        QS[t] = v;
+        stf(qbase, t, v);
+    }
+    barrier();
+    float rv = t < DF_DR ? ldf(rbase, t) * F32(ad(A_RSCALE) + (uint64_t(h) * DF_DR + t) * 4ul).v[0] : 0.0;
+    float rs = wg_sum(rv * rv);
+    precise float rf = min(DF_RCLIP / (sqrt(rs) + DF_EPS), 1.0);
+    if (t < DF_DR) stf(rbase, t, rv * rf);
+    barrier();
+
+    // rel_row[h,0..1023] = r[h,:] @ corr.attn_rel_proj[:,0..1023], staged in this WG's PR.
+    for (uint k = 0u; k < 4u; ++k) {
+        uint d = t + 256u * k;
+        precise float rr = 0.0;
+        for (uint e = 0u; e < DF_DR; ++e)
+            rr += ldf(rbase, e) * F32(ad(A_RELPROJ) + (uint64_t(e) * DF_RE + d) * 4ul).v[0];
+        PR[d] = rr;
+    }
+    barrier();
+
+    // L22 SWA context read: at most 1024 committed keys, plain softmax (no gate/sink).
+    uint cstart = p0 + SLOT > DF_WIN - 1u ? p0 + SLOT - (DF_WIN - 1u) : 0u;
+    uint nc = p0 > cstart ? p0 - cstart : 0u;
+    float mx = -1.0e30, sc[4];
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        uint u = t + 256u * k, key = cstart + u;
+        float d0 = 0.0;
+        if (u < nc) {
+            float vv[8];
+            [[unroll]] for (uint l = 0u; l < 16u; ++l) {
+                ring_k8(res, h / 3u, key, l, vv);
+                vec4 a = vec4(vv[0], vv[1], vv[2], vv[3]);
+                vec4 b = vec4(vv[4], vv[5], vv[6], vv[7]);
+                d0 += dot(a, vec4(QS[8u * l], QS[8u * l + 1u], QS[8u * l + 2u], QS[8u * l + 3u]));
+                d0 += dot(b, vec4(QS[8u * l + 4u], QS[8u * l + 5u], QS[8u * l + 6u], QS[8u * l + 7u]));
+            }
+            uint dist = p0 + SLOT - key;
+            sc[k] = d0 * DF_SCALE;
+            if (dist < DF_RE) sc[k] += PR[dist];
+        } else sc[k] = -1.0e30;
+        mx = max(mx, sc[k]);
+    }
+    float m = wg_max(mx);
+    float es = 0.0;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        uint u = t + 256u * k;
+        float pr = u < nc && sc[k] > -1.0e29 ? exp(sc[k] - m) : 0.0;
+        PR[u] = pr; // reuse this WG's rel staging as softmax probabilities
+        es += pr;
+    }
+    barrier();
+    float z = wg_sum(es);
+    barrier();
+    for (uint d = t; d < DF_DH; d += 256u) {
+        float acc = 0.0;
+        for (uint u = 0u; u < nc; ++u) {
+            uint l = d >> 3u, e = d & 7u;
+            acc += (z > 0.0 ? PR[u] / z : 0.0)
+                 * ring_vdim(res, h / 3u, cstart + u, l, e);
+        }
+        stf(ad(A_CTX), uint64_t(h) * DF_DH + d, acc);
+    }
+
+    // Causal gated block read over slots 0..SLOT, sink-normalized, tanh-gated.
+    float ggate = tanh_s(ldf(ad(A_GB), h)
+                       + F32(ad(A_GBBIAS) + (uint64_t(h) * 16u + SLOT) * 4ul).v[0]);
+    float sink = F32(ad(A_SINK) + uint64_t(h) * 4ul).v[0];
+    float s[8], smx = -1.0e30;
+    [[unroll]] for (uint u = 0u; u <= SLOT; ++u) {
+        float prod = t < DF_DH ? QS[t] * ldf(ad(A_BLK_K), ((uint64_t(u) * DF_KVH + h / 3u) * DF_DH + t)) : 0.0;
+        float dsum = wg_sum(prod);
+        s[u] = dsum * DF_SCALE + F32(ad(A_RELB) + (uint64_t(h) * 16u + SLOT - u) * 4ul).v[0];
+        smx = max(smx, s[u]);
+    }
+    float zsum = 0.0;
+    [[unroll]] for (uint u = 0u; u <= SLOT; ++u) zsum += exp(s[u] - smx);
+    float tot = smx + log(zsum + exp(sink - smx));
+    if (t < DF_DH) {
+        float acc = 0.0;
+        [[unroll]] for (uint u = 0u; u <= SLOT; ++u) {
+            float pr = exp(s[u] - tot);
+            acc += pr * ldf(ad(A_BLK_V), ((uint64_t(u) * DF_KVH + h / 3u) * DF_DH + t));
+        }
+        uint64_t a = uint64_t(h) * DF_DH + t;
+        stf(ad(A_CTX), a, ldf(ad(A_CTX), a) + acc * ggate);
+    }
+}

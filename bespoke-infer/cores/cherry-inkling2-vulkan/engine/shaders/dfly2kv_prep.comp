@@ -1,0 +1,40 @@
+#version 460
+// DFly2-KV stage A prep (spec §5.2). H0 (dspark_handoff MODE 0) seeds cur[0]; this shader then
+// overwrites it with the DRAFT oracle's unit-RMSNorm embedding (no target token_embd_norm gain:
+// reference HANDOFF §2 / dfly2kv_ref.py::embed_norm), writes the trained mask_embedding into rows
+// 1..7 and the eight log-scaling factors tau(pos0+s) into a BAR word block. All inputs are boot-stable.
+#extension GL_EXT_control_flow_attributes : require
+#include "dfly2kv.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t cur;   // [8][2304] f32
+    uint64_t mask;  // [2304] f32 trained mask_embedding
+    uint64_t tau;   // [8] f32 BAR
+    uint64_t ctl;   // SPEC_WORDS
+    uint64_t emb_tab; // pinned target Q4_K token embedding table
+    uint vocab_used, row_bytes;
+    float eps;
+} p;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint anchor = GU32(p.ctl).v[DF_CTL_ANCHOR];
+    float e[9];
+    float s2 = 0.0;
+    [[unroll]] for (uint j = 0u; j < 9u; ++j) {
+        uint i = t + 256u * j;
+        e[j] = anchor < p.vocab_used
+            ? df_q4k(p.emb_tab + uint64_t(anchor) * uint64_t(p.row_bytes)
+                     + uint64_t(i >> 8u) * 144ul, i & 255u) : 0.0;
+        s2 += e[j] * e[j];
+    }
+    float inv = 1.0 / sqrt(wg_sum(s2) / float(DF_D) + p.eps);
+    [[unroll]] for (uint j = 0u; j < 9u; ++j)
+        stf(p.cur, t + 256u * j, e[j] * inv); // unit RMSNorm: NO target embedding gain
+    barrier();
+    for (uint r = 1u; r < DF_BS; ++r) {
+        for (uint i = t; i < DF_D; i += 256u)
+            F32(p.cur + (uint64_t(r) * DF_D + i) * 4ul).v[0] = F32(p.mask + uint64_t(i) * 4ul).v[0];
+    }
+    if (t < DF_BS) F32(p.tau + uint64_t(t) * 4ul).v[0] = df_tau(p.ctl, t);
+}

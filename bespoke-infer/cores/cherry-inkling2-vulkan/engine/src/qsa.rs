@@ -29,9 +29,15 @@ use std::path::Path;
 pub const QSA_MAGIC: u32 = 0x5153_4154; // 'QSAT': the in-dim-major (transposed) repack, engine/tools/qsa_transpose.py
 pub const QSA_NFULL: usize = 8;
 pub const QSA_NEMBD: usize = 2304;
-pub const QSA_HIDX: usize = 4;
 pub const QSA_DIDX: usize = 128;
+pub const QSA_HIDX: usize = 4;
 pub const QSA_BLK: usize = 4;
+/// Phase 3: rows covered by the QSA rings (4 speculative slots x (1 + W<=7)). Every ring is
+/// indexed by the ABSOLUTE batch row, so a run's first row is also its metadata region index.
+pub const QSA_ROWS: usize = 32;
+/// Phase 3: maximal same-sequence runs in one verify batch (B<=4). uhead/qargs have one region
+/// per possible run start row (QSA_ROWS), but at most QSA_RUNS are live in a round.
+pub const QSA_RUNS: usize = 4;
 /// raw hidden tail slots per (res, layer), indexed pos & (QSA_TAIL-1). After a rollback to L, the
 /// straddling block reads positions [L-3, L-1]; every position appended above L came from a round at
 /// frontier F <= L+W-1 (accept >= 1 per round) with draft width W, so it is <= L+2W-2. With slot
@@ -42,12 +48,24 @@ pub const QSA_LAYER_BYTES: usize = 2_950_160;
 // (wq @0 f16, wk @2359296 f16, q_norm_w @2949120 f32, k_norm_w @2949632 f32, w_head @2950144 f32 - the shaders read these offsets)
 const QSA_WH_OFF: usize = 2_950_144;
 
-/// One `uhead` buffer (header + four-entry-slack per 8-block-budget entry) at selection budget
-/// `kblk` blocks: the single source of truth shared by the Qsa::new alloc and the cache_bytes pool
-/// arithmetic. ROI #14 widened the budget from 4 to 8 rows; the legacy 4-row union emits fewer
-/// entries into the same buffer.
+/// One per-run `uhead` region (header + four-entry-slack per 8-block-budget entry) at selection
+/// budget `kblk` blocks: the single source of truth shared by the Qsa::new alloc and the
+/// cache_bytes pool arithmetic. Phase 3 allocates QSA_ROWS regions, indexed by the tick's
+/// `row_r0` (first batch row of the run); a legacy 1-run batch uses region 0 only.
 pub fn uhead_bytes(kblk: u32) -> usize {
     (8 + 4 * (8 * kblk as usize + 64)) * 4
+}
+
+/// Flattened (row, slot) index into `Qsa::sel`: the buffer is [QSA_ROWS][QSA_NFULL][kblk], so a
+/// row advances by QSA_NFULL (8) slots - NOT QSA_ROWS (32). Max at (31, 7) = 255. The QSA
+/// shaders, the host probe and this formula must all use the same stride.
+pub fn max_sel_index(row: usize, slot: usize) -> usize {
+    row * QSA_NFULL + slot
+}
+
+/// Total (row, slot) positions in `Qsa::sel` = QSA_ROWS * QSA_NFULL = 256, each kblk i32 wide.
+pub fn sel_capacity_slots() -> usize {
+    QSA_ROWS * QSA_NFULL
 }
 
 #[derive(Clone, Copy)]
@@ -90,7 +108,7 @@ pub struct QCache {
     pub data: Slice,
     /// tags [set][way 8]{epoch, qc_tag_lo, stamp, aux}: all-zero = invalid (epoch counts from 1)
     pub meta: Slice,
-    /// per-visit request ring, SPARSE_ROWS x kstride entries x 12 B (enq writes, fill reads)
+    /// per-visit request ring, QSA_ROWS x kstride entries x 12 B (enq writes, fill reads)
     pub req: Slice,
     /// per-set chain heads: stored value = req index + 1, 0 = empty (boot-zeroed)
     pub head: Slice,
@@ -113,10 +131,10 @@ pub fn qc_geometry(mib: usize) -> Option<(u32, usize, usize)> {
 }
 
 /// L-041b: bytes of the per-engine ctl block (wcnt 0..16, args 16..28, worklist 32..).
-/// `wl_cap = min(8 * kblk, sets)`: enq is guarded to `nrow * nsel <= 8 * kblk` requests, and
-/// distinct sets cannot exceed `sets`, so one slot per dirty set always fits.
+/// `wl_cap = min(QSA_ROWS * kblk, sets)`: enq is guarded to `nrow * nsel <= QSA_ROWS * kblk` requests,
+/// and distinct sets cannot exceed `sets`, so one slot per dirty set always fits.
 pub fn qc_ctl_bytes(sets: u32, kblk: u32) -> usize {
-    32 + 4 * (8usize * kblk as usize).min(sets as usize)
+    32 + 4 * (QSA_ROWS * kblk as usize).min(sets as usize)
 }
 
 /// CPU mirror of `qc_hash` in qsa_cache.glsl (the selftest collide fixture picks forced-collision
@@ -148,15 +166,16 @@ pub struct Qsa {
     pub kc: Slice,
     /// [res][layer][16 x 2304] f32 raw hidden tail
     pub kt: Slice,
-    /// [layer][row][4 x 128] f32 indexed queries (per-layer scratch, in-order reuse)
+    /// [layer][QSA_ROWS][4 x 128] f32 indexed queries (per-layer scratch, in-order reuse)
     pub qi: Slice,
-    /// [layer][row][nblk] f32 block scores (per-row, per-layer scratch)
+    /// [layer][QSA_ROWS][nblk] f32 block scores (scratch DeviceOnly: 32 rows x nblk is ~25 MB
+    /// at 128k context and nothing reads it back through BAR)
     pub score: Slice,
-    /// [row][slot][K] i32 selected blocks (-1 pad)
+    /// [QSA_ROWS][slot][K] i32 selected blocks (-1 pad)
     pub sel: Slice,
-    /// union header: [0]=U, [1]=nu, entries from 8
+    /// [QSA_ROWS] union headers: [0]=U, [1]=nu, entries from 8; region index = tick row_r0
     pub uhead: Slice,
-    /// indirect dispatch args (12 B)
+    /// [QSA_ROWS] indirect dispatch args (12 B), indexed like uhead
     pub qargs: Slice,
     /// L-017b: decode block-key scratch [res][slot][64 blk][8 E-slice][128 dim] f32 (qsa_k KBs/KBf)
     pub kps: Slice,
@@ -216,18 +235,18 @@ impl Qsa {
         // prefixes (where that would not hold) disarm QSA entirely (qsa_frontier in Engine).
         let kc = s.alloc(g, nres * QSA_NFULL * (nblk as usize) * (QSA_DIDX * 2))?;
         let kt = s.alloc(g, nres * QSA_NFULL * (QSA_TAIL * QSA_NEMBD * 4))?;
-        // qi/score/sel: own host-visible arena (same reasoning as w, and tiny): probe tooling reads
-        // them back without AUX_DEBUG. GPU access is plain VRAM either way.
-        let qi = warena.alloc(g, 8 * QSA_NFULL * (QSA_HIDX * QSA_DIDX * 4))?;
-        let score = warena.alloc(g, 8 * QSA_NFULL * (nblk as usize) * 4)?;
-        let sel = warena.alloc(g, 8 * QSA_NFULL * (cfg.kblk as usize) * 4)?;
-        debug_assert_eq!(sel.bytes, 8 * QSA_NFULL * cfg.kblk as usize * 4, "sel row cap");
+        // qi/sel stay in the host-visible arena (probe tooling reads them back without AUX_DEBUG);
+        // score is scratch-only: 32 rows x nblk is ~25 MB at 128k and has no host reader.
+        let qi = warena.alloc(g, QSA_ROWS * QSA_NFULL * (QSA_HIDX * QSA_DIDX * 4))?;
+        let score = s.alloc(g, QSA_ROWS * QSA_NFULL * (nblk as usize) * 4)?;
+        let sel = warena.alloc(g, sel_capacity_slots() * cfg.kblk as usize * 4)?;
+        debug_assert_eq!(sel.bytes, sel_capacity_slots() * cfg.kblk as usize * 4, "sel row cap");
         // L-017b: decode-side block-key partials (8 E-slices x 128 dims per (res, slot, block-window
         // slot); a decode visit appends at most n/4 + 1 blocks per run, so the 64-entry window cannot
         // alias within one visit). L-017's 4-key attn3 mask buffer is gone: attn_qsa reads sel directly.
         let kps = s.alloc(g, nres * QSA_NFULL * 64 * 8 * QSA_DIDX * 4)?;
-        let uhead = warena.alloc(g, uhead_bytes(cfg.kblk))?;
-        let qargs = warena.alloc(g, 12)?;
+        let uhead = warena.alloc(g, QSA_ROWS * uhead_bytes(cfg.kblk))?;
+        let qargs = warena.alloc(g, QSA_ROWS * 12)?;
         // L-041: the block VRAM cache. Geometry asserts are hard boot errors (a silently clamped
         // cache hides a config typo); the payloads live in `s` (DeviceOnly scratch), which the
         // caller counts into the VRAM-fit arithmetic exactly like every other cache here.
@@ -239,8 +258,8 @@ impl Qsa {
                 ensure!(cfg.kblk < (1 << 21), "QSA kblk {} does not fit the 21-bit cache tag field", cfg.kblk);
                 ensure!(nblk <= 65536, "qsa cache: nblk {nblk} > 65536");
                 ensure!(nres < 256, "qsa cache: slot_id packs res in 11 bits (nres {nres} >= 256)");
-                let req = s.alloc(g, 8 * (cfg.kblk as usize) * 12)?;
-                debug_assert_eq!(req.bytes, 8 * cfg.kblk as usize * 12, "qsa req ring row cap (ROI #2)");
+                let req = s.alloc(g, QSA_ROWS * (cfg.kblk as usize) * 12)?;
+                debug_assert_eq!(req.bytes, QSA_ROWS * cfg.kblk as usize * 12, "qsa req ring row cap (ROI #2)");
                 let head = s.alloc(g, (sets as usize) * 4)?;
                 let data = s.alloc(g, data_bytes)?;
                 let meta = s.alloc(g, meta_bytes)?;
@@ -282,11 +301,11 @@ impl Qsa {
         QSA_NFULL * QSA_LAYER_BYTES
             + nres * QSA_NFULL * nblk * QSA_DIDX * 2
             + nres * QSA_NFULL * QSA_TAIL * QSA_NEMBD * 4
-            + 8 * QSA_NFULL * QSA_HIDX * QSA_DIDX * 4
-            + 8 * QSA_NFULL * nblk * 4
-            + 8 * QSA_NFULL * cfg.kblk as usize * 4
-            + uhead_bytes(cfg.kblk)   // uhead: one buffer, same formula as the Qsa::new alloc (was 8x over-count)
-            + 12
+            + QSA_ROWS * QSA_NFULL * QSA_HIDX * QSA_DIDX * 4
+            + QSA_ROWS * QSA_NFULL * nblk * 4
+            + sel_capacity_slots() * cfg.kblk as usize * 4
+            + QSA_ROWS * uhead_bytes(cfg.kblk)   // one region per possible run start row
+            + QSA_ROWS * 12
             + nres * QSA_NFULL * 64 * 8 * QSA_DIDX * 4
         // L-041b: qcache.ctl is deliberately NOT added here: cache_bytes excludes ALL qcache
         // buffers (data / meta / req / head / ctl) by design; the cache is budgeted via cache_mib
@@ -399,6 +418,40 @@ mod tests {
         let cfg = QsaCfg { k: [768, 384, 480, 384, 480, 384, 480, 736], kblk: 768, local: 0, sink: 4, qw: 2048, cache_mib: 256 };
         let uniform = QsaCfg { k: [768; QSA_NFULL], ..cfg };
         assert_eq!(Qsa::cache_bytes(2, 131072, &cfg), Qsa::cache_bytes(2, 131072, &uniform));
+    }
+
+    /// Phase 3: the rings are sized for 32 absolute batch rows and one uhead/qargs region per
+    /// possible run start (row_r0 in the tick). Sizing is shared by the allocator and cache_bytes.
+    #[test]
+    fn row32_ring_sizing() {
+        assert_eq!(QSA_ROWS, 32);
+        assert_eq!(QSA_RUNS, 4);
+        let cfg = QsaCfg { k: [512; QSA_NFULL], kblk: 512, local: 0, sink: 4, qw: 1024, cache_mib: 256 };
+        let (nres, nblk) = (2usize, (131072 / QSA_BLK) as usize);
+        let expected = QSA_NFULL * QSA_LAYER_BYTES
+            + nres * QSA_NFULL * nblk * QSA_DIDX * 2
+            + nres * QSA_NFULL * QSA_TAIL * QSA_NEMBD * 4
+            + QSA_ROWS * QSA_NFULL * QSA_HIDX * QSA_DIDX * 4
+            + QSA_ROWS * QSA_NFULL * nblk * 4
+            + QSA_ROWS * QSA_NFULL * 512 * 4
+            + QSA_ROWS * uhead_bytes(512)
+            + QSA_ROWS * 12
+            + nres * QSA_NFULL * 64 * 8 * QSA_DIDX * 4;
+        assert_eq!(Qsa::cache_bytes(nres, 131072, &cfg), expected);
+    }
+
+    /// Red-team regression: `sel` is [QSA_ROWS=32][QSA_NFULL=8][kblk], so the row stride is 8
+    /// slots, never 32. The last legal (row, slot) is 31*8+7 = 255 inside 256 slots.
+    #[test]
+    fn sel_row_stride_is_qsa_nfull() {
+        assert_eq!(QSA_NFULL, 8);
+        assert_eq!(QSA_ROWS, 32);
+        assert_eq!(sel_capacity_slots(), 256);
+        assert_eq!(max_sel_index(0, 0), 0);
+        assert_eq!(max_sel_index(31, 7), 255);
+        assert!(max_sel_index(31, 7) < sel_capacity_slots(), "sel row stride must be QSA_NFULL, not QSA_ROWS");
+        // the rejected 32-row stride lands 4x past the buffer on the last row
+        assert!(31 * QSA_ROWS + 7 >= sel_capacity_slots());
     }
 
     /// The shipped artifact validates; any mutation of the header or a w_head entry is rejected.

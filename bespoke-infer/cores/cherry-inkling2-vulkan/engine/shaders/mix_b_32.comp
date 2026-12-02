@@ -106,13 +106,15 @@ void main() {
     }
     barrier();
     uint i = sl * 32u + t;
-    // Deferred-conv state commit (verbatim mix_b.comp): row 0's 72 workgroups cover each channel
-    // exactly once; all taps are loaded before any store within a thread. The phase-1 workgroups
-    // only read conv_state, and this dispatch follows their barrier.
-    if (p.cstate != 0u && r == 0u) {
-        uint nseq = row_nseq(p.tick, 0u);
-        if (nseq >= 2u) {
-            uint r0 = row_r0(p.tick, 0u), seq = row_seq(p.tick, 0u);
+    // Deferred-conv commit (verbatim mix_b.comp): singleton rows (nseq == 1) commit their own
+    // (r0, seq) with this workgroup's 32 channels; a multi-row run keeps the single row-0 owner
+    // (72 workgroups cover each channel exactly once). tick_n == 1 skips the commit already done
+    // inline in mix_a_conv_32. All taps load before any store within a thread; phase-1 workgroups
+    // only read conv_state and this dispatch follows their barrier.
+    if (p.cstate != 0u && tick_n(p.tick) > 1u) {
+        uint nseq = row_nseq(p.tick, r);
+        if (nseq == 1u || (r == 0u && nseq >= 2u)) {
+            uint r0 = row_r0(p.tick, r), seq = row_seq(p.tick, r);
             commit(r0, seq, nseq, i);
         }
     }

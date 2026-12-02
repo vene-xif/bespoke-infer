@@ -1,0 +1,63 @@
+#version 460
+// DFly2-KV sampler (spec §5.2): 30*tanh(raw_logit/30) on the top-32 candidate values, then
+// greedy or temperature sampling with the per-slot BAR draw. No rank-256 selector correction
+// (DFlash-2's edge term does not exist here). T=1 confidence and the adaptive-W product are
+// written exactly as in dflash2_select; per-tick values come from sel_ctl, never pushes.
+#include "dfly2kv.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 4) const uint SLOT = 1u; // 1..7, boot-stable dispatch parameter
+layout(push_constant, scalar) uniform P {
+    uint64_t cand;     // [8][32] u32 candidate token ids (row slot = slot-1)
+    uint64_t vals;     // [8][32] f32 raw logits of those ids
+    uint64_t sel_ctl;  // BAR SEL_WORDS
+    uint64_t dids;     // [8][32] u32 chosen id at word 0 of each row
+    uint64_t out_q;    // [7][32] f32 sampling probs + 7 T=1 confidences at [224..230]
+    uint64_t out_idx;  // [7] u32 chosen candidate index
+} p;
+
+shared float SH_S[32];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    float temp = max(uintBitsToFloat(GU32(p.sel_ctl).v[DF_SEL_TEMP]), 1.0e-5);
+    bool greedy = GU32(p.sel_ctl).v[DF_SEL_GREEDY] != 0u;
+    float draw = uintBitsToFloat(GU32(p.sel_ctl).v[DF_SEL_DRAWS + SLOT - 1u]);
+    uint row = SLOT - 1u;
+    if (t < 32u) {
+        float raw = F32(p.vals + (uint64_t(row) * 32u + t) * 4ul).v[0];
+        SH_S[t] = DF_CAP * tanh_s(raw / DF_CAP);
+    }
+    barrier();
+    if (t != 0u) return;
+    float mx = SH_S[0];
+    [[unroll]] for (uint c = 1u; c < 32u; ++c) mx = max(mx, SH_S[c]);
+    float qs[32], z = 0.0;
+    [[unroll]] for (uint c = 0u; c < 32u; ++c) {
+        qs[c] = greedy ? 0.0 : exp((SH_S[c] - mx) / temp);
+        z += qs[c];
+    }
+    uint idx = 0u;
+    if (greedy) {
+        float best = SH_S[0];
+        [[unroll]] for (uint c = 1u; c < 32u; ++c)
+            if (SH_S[c] > best) { best = SH_S[c]; idx = c; }
+        qs[idx] = 1.0;
+    } else {
+        idx = 31u;
+        float cum = 0.0;
+        [[unroll]] for (uint c = 0u; c < 32u; ++c) {
+            cum += qs[c] / z;
+            if (cum > 0.0 && draw < cum) { idx = c; break; }
+        }
+        [[unroll]] for (uint c = 0u; c < 32u; ++c) qs[c] /= z;
+    }
+    uint id = U32(p.cand + (uint64_t(row) * 32u + idx) * 4ul).v[0];
+    U32(p.dids + uint64_t(row) * 32u * 4ul).v[0] = id;
+    U32(p.out_idx + uint64_t(SLOT - 1u) * 4ul).v[0] = idx; // [7], e = slot-1 as in dflash2_select
+    [[unroll]] for (uint c = 0u; c < 32u; ++c)
+        F32(p.out_q + (uint64_t(row) * 32u + c) * 4ul).v[0] = qs[c];
+    float zc = 0.0;
+    [[unroll]] for (uint c = 0u; c < 32u; ++c) zc += exp(SH_S[c] - mx);
+    F32(p.out_q + uint64_t(7u * 32u + SLOT - 1u) * 4ul).v[0] = exp(SH_S[idx] - mx) / zc;
+}

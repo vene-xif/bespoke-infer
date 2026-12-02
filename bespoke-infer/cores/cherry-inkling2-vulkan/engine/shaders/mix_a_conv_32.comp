@@ -4,10 +4,12 @@
 // mix_a_conv's 9 x 256-channel workgroups, so the deferred-conv mix composes with mix32.
 // Push = mix_a_32's prefix + the exact mix_a_conv conv block (176 B; pipe_w32 specializes NS/NQ).
 // Helpers xin/past/conv_row/commit/capture are verbatim from mix_a_conv.comp (FMA shape preserved).
-// n == 1: capture, conv, inline commit, mix (the only state reader). n = 2..8: WG b == 0 captures
-// the chist block; each row computes its own conv output from read-only conv_state; the post-batch
-// commit runs in mix_b_32's phase 2. Partials keep mix_a_32's [row][grid.x][60] layout,
-// written one slot at a time (inactive slots are zero) so mix_b_32 reads them unchanged.
+// n == 1: capture, conv, inline commit, mix (the only state reader). n = 2..8: each row captures its
+// own chist block when it is a singleton run (nseq == 1); a multi-row run keeps its single WG-0
+// capture. Each row computes its own conv output (token i = 0 for singletons, i = b inside a
+// single multi-row run) from read-only conv_state; the post-batch commit runs in mix_b_32's phase 2.
+// Partials keep mix_a_32's [row][grid.x][60] layout, written one slot at a time (inactive slots are
+// zero) so mix_b_32 reads them unchanged.
 #include "common.glsl"
 layout(local_size_x = 32) in;
 layout(constant_id = 0) const uint NS = 5u;
@@ -61,10 +63,11 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     uint i = sl * 32u + t;
     bool in_ = i < p.D;
-    // The caller gates the fusion on a single run covering every row (n == 1, or spec-2 verify with
-    // runs1): row 0's (seq, r0, nseq) describes the whole batch.
-    uint seq = row_seq(p.tick, 0u), r0 = row_r0(p.tick, 0u), nseq = row_nseq(p.tick, 0u);
-    uint r = r0 + b;
+    // The fusion is gated on one run covering every row (n == 1 or spec-2 verify with runs1) or on
+    // all-singleton rows (spec=0, nrun == n). Read THIS row's tick descriptor: for the single-run
+    // shape all rows carry row 0's (seq, r0, nseq), so the old r0 + b math is unchanged.
+    uint seq = row_seq(p.tick, b), r0 = row_r0(p.tick, b), nseq = row_nseq(p.tick, b);
+    uint r = b;
     float xout = 0.0; bool fused = false;
     if (nrows == 1u) {
         if (in_ && nseq == 1u) {
@@ -72,8 +75,8 @@ void main() {
             xout = conv_row(0u, 0u, seq, 0, i); commit(0u, seq, 1u, i); fused = true;
         }
     } else {
-        if (b == 0u && in_ && p.chist != 0u && nseq <= 8u) capture(seq, r0, nseq, i);
-        if (in_) { xout = conv_row(r, r0, seq, int(b), i); fused = true; }
+        if (in_ && p.chist != 0u && nseq <= 8u && (nseq == 1u || b == 0u)) capture(seq, r0, nseq, i);
+        if (in_) { xout = nseq == 1u ? conv_row(b, r0, seq, 0, i) : conv_row(r, r0, seq, int(b), i); fused = true; }
     }
     float v[NS], qv[NQ];
     for (uint s = 0u; s < NS; ++s) v[s] = in_ && s < p.ns ? (fused && p.st[s] == p.cy ? xout : ldf(p.st[s], uint64_t(uint64_t(r) * p.D + i))) : 0.0;

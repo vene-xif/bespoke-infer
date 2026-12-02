@@ -11,6 +11,7 @@ layout(push_constant, scalar) uniform P {
     uint nsel;     // this layer's gather budget, <= kstride
     uint slot;
     uint nrow;
+    uint row0;      // first absolute batch row of this run (Phase 3 per-run union)
 } p;
 #define UC 32u
 // ROI #14: eight-row D-UNION metadata. bm is a set (all eight rows are OR'd on every read), so
@@ -44,7 +45,7 @@ void main() {
     const uint total = p.nrow * p.nsel;
     for (uint i = tid; i < total; i += 256u) {
         const uint r = i / p.nsel, j = i - r * p.nsel;
-        const int b = GI32(p.sel + (uint64_t(r) * 8u + p.slot) * uint64_t(p.kstride) * 4ul).v[j];
+        const int b = GI32(p.sel + (uint64_t(p.row0 + r) * 8u + p.slot) * uint64_t(p.kstride) * 4ul).v[j];
         if (b < 0 || uint(b) >= p.nblk) continue;
         atomicOr(bm[r][uint(b) >> 5u], 1u << (uint(b) & 31u));
         atomicMax(wmax, uint(b));

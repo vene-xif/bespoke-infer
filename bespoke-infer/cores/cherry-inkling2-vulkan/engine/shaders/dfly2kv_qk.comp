@@ -1,0 +1,48 @@
+#version 460
+// DFly2-KV projection fixup (spec §5.2). Grid (24, 8, 4): z=0..3 selects
+//  0 q  = l2_clip(q_raw * q_scale[h][d], 16*sqrt(2), eps, tau[s] only on the global layer),
+//  1 r  = l2_clip(r_raw * r_scale[h][d], 8, eps, tau[s] only on the global layer),
+//  2 kd = l2_clip(k_d_raw, 16*sqrt(2), eps) (no scale, no tau),
+//  3 vd = unit RMSNorm(v_d_raw, eps).
+// tau is read from the BAR block written by dfly2kv_prep (never a replayed push).
+#include "dfly2kv.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 4) const uint GLOBAL = 0u; // 1 on layer 1 (target L23, full slot 7)
+layout(push_constant, scalar) uniform P {
+    uint64_t qraw, rraw, kdraw, vdraw;
+    uint64_t q, r, kd, vd;
+    uint64_t qscale, rscale, tau;
+} p;
+
+void main() {
+    uint mode = gl_WorkGroupID.z;
+    uint s = gl_WorkGroupID.y;
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    if (mode >= 2u && h >= DF_KVH) return; // kd/vd are written by the 8 KV-head groups only
+    uint n = mode == 1u ? DF_DR : DF_DH;
+    float x = t < n ? ldf(mode == 0u ? p.qraw : mode == 1u ? p.rraw
+                        : mode == 2u ? p.kdraw : p.vdraw,
+                        uint64_t(s) * (mode < 2u ? DF_QH : DF_KVH) * n
+                        + uint64_t(mode < 2u ? h : min(h, DF_KVH - 1u)) * n + t) : 0.0;
+    // q/r scales are F32 [head][dim], source C order, d fastest (converter dims [dim,head]).
+    if (mode < 2u && t < n) x *= ldf(mode == 0u ? p.qscale : p.rscale, uint64_t(h) * n + t);
+    float ss = wg_sum(x * x);
+    float nrm = sqrt(ss);
+    if (t >= n) return;
+    uint64_t dst;
+    if (mode == 0u) dst = p.q + (uint64_t(s) * DF_QH + h) * DF_DH * 4ul;
+    else if (mode == 1u) dst = p.r + (uint64_t(s) * DF_QH + h) * DF_DR * 4ul;
+    else if (mode == 2u) dst = p.kd + (uint64_t(s) * DF_KVH + min(h, DF_KVH - 1u)) * DF_DH * 4ul;
+    else dst = p.vd + (uint64_t(s) * DF_KVH + min(h, DF_KVH - 1u)) * DF_DH * 4ul;
+    float ov;
+    if (mode == 3u) {
+        ov = x * (1.0 / sqrt(ss / float(DF_DH) + DF_EPS));
+    } else {
+        float th = mode == 1u ? DF_RCLIP : DF_QCLIP;
+        precise float factor = min(th / (nrm + DF_EPS), 1.0);
+        ov = x * factor;
+        if (GLOBAL != 0u && mode < 2u) ov *= F32(p.tau + uint64_t(s) * 4ul).v[0];
+    }
+    stf(dst, t, ov);
+}
