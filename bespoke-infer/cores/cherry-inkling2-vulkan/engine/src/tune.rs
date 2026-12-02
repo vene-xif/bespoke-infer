@@ -3,7 +3,7 @@
 //! Results persist in a JSON file per device (bundle artifact): `CHERRY_TUNE_DIR` or ~/.cache/cherry-inkling2.
 
 use crate::gpu::{self, Arena, Gpu, Place, Push, Rec, Slice};
-use crate::model::Tensor;
+use crate::model::{Tensor, SOA_BLOCK};
 use anyhow::{ensure, Result};
 use std::collections::BTreeMap;
 
@@ -57,9 +57,10 @@ pub fn mmv6_family(ch: Choice) -> bool {
 
 /// L-025: lower mmv6 WAVES until the decode grid has at least `min_wgs` workgroups (pair-multiplied for MoE).
 /// `row0` in mmv6.comp only redistributes rows over waves; per-row reduction order, codebook class and all math
-/// are unchanged, so the result is bit-identical. No-op for every non-mmv6 choice.
+/// are unchanged, so the result is bit-identical. No-op for every non-mmv6 choice and for tile64 BSOA: its
+/// fixed RPW=32/WAVES=4 grid must not be lowered (18 tiles x 8 pairs at n=1 is already the measured peak).
 pub fn mmv6_min_wgs(t: &Tensor, ch: Choice, pairs: u32, min_wgs: u32) -> Choice {
-    if min_wgs == 0 || !mmv6_family(ch) {
+    if min_wgs == 0 || !mmv6_family(ch) || is_bsoa(t) {
         return ch;
     }
     // decode wave 1 encoding: ch = base + flags * 100 + waves; base 2000 (SGN 1) or 3000 (SGN 0).
@@ -92,24 +93,32 @@ pub fn mmv6_choice_situ(t: &Tensor, c: Choice, pairs: u32, sorted: bool) -> (Vec
 }
 
 fn mmv6_choice_s(t: &Tensor, moe: bool, c: Choice, pairs: u32, sorted: bool, situ: bool) -> (Vec<u32>, (u32, u32, u32)) {
-    let wv = c % 100;
+    let bsoa = is_bsoa(t);
+    let wv = if bsoa { BSOA_WAVES } else { c % 100 };
     let base = if (2000..3000).contains(&c) { 2000 } else { 3000 };
     let flags = (c - base) / 100;
-    let wgs = t.rows().div_ceil(gpu::mmv6_rpw(t.fmt, t.k()) * wv as usize) as u32;
-    let spec = gpu::mmv6_spec_full(
-        t.fmt,
-        moe,
-        t.k(),
-        wv,
-        if flags & 1 != 0 { Some(false) } else { None },
-        if flags & 4 != 0 { 1 } else { 0 },
-        if flags & 2 != 0 { 0 } else { 2 },
-        if base == 2000 { 1 } else { 0 },
-        sorted,
-        situ,
-    );
+    let spec = if bsoa {
+        // Silicon-proven tile64 reader: RPW 32 / LPR 2, WAVES 4, SGN 1, TLDS 1, XLDS 2, UNR 0.
+        // Every cached choice bit is ignored so the old 3416 (W16/UNR1/SGN0) cannot be replayed.
+        gpu::mmv6_spec_bsoa(t.fmt, moe, t.k(), wv, sorted, situ)
+    } else {
+        gpu::mmv6_spec_full(
+            t.fmt,
+            moe,
+            t.k(),
+            wv,
+            if flags & 1 != 0 { Some(false) } else { None },
+            if flags & 4 != 0 { 1 } else { 0 },
+            if flags & 2 != 0 { 0 } else { 2 },
+            if base == 2000 { 1 } else { 0 },
+            sorted,
+            situ,
+        )
+    };
+    let rpw = if bsoa { gpu::MMV6_BSOA_RPW } else { gpu::mmv6_rpw(t.fmt, t.k()) };
+    let wgs = t.rows().div_ceil(rpw * wv as usize) as u32;
     // SoA tensors (repacked ffn_gate_up_exps) push the plane flag onto every mmv6 pipeline they use
-    let spec = if t.soa.is_some() { gpu::mmv6_spec_soa(spec, true) } else { spec };
+    let spec = if t.soa.is_some() { gpu::mmv6_spec_soa(spec, t.soa.map_or(0, |s| s.c)) } else { spec };
     (spec, (wgs.min(32768), wgs.div_ceil(32768), if moe { pairs } else { 1 }))
 }
 
@@ -183,7 +192,21 @@ fn mk_push(t: &Tensor, x: &crate::gpu::Slice, y: &crate::gpu::Slice, tick: &crat
 /// `5000 + NBB*16 + WAVES` chunk/wave choices with synthetic Q8_1 activations.
 /// 27: `-dot4` keys clear non-dot4 candidates and sweep ONLY full-batch `NBB = nb` (1 dispatch/batch,
 /// `WAVES ∈ {2, 4, 8}`), fixing the v26 bug where half-chunk `dot4_nbb(nb)` was timed as 1 dispatch.
+/// Do NOT bump this for the BSOA arm: `-bsoa` segregates the key, and the BSOA choice is now FIXED
+/// (`BSOA_CHOICE`) with a forced spec in `mmv6_choice_s`. A global invalidation would silently re-tune
+/// every unrelated nb=1 dense/MoE shape: v28 did exactly that and changed n=1 choices (e.g.
+/// `f1-m32-nb1` 0 -> 104) that verify (nb>1) rewrites to choice 0, breaking the n=1 <-> spec=2 bit contract.
 const CANDIDATES_VERSION: u32 = 27;
+
+/// Fixed decode choice for fmt 6/7/8/9 tile64 BSOA: base 2000 (SGN 1), no flags (TLDS 1 / XLDS 2 /
+/// UNR 0), WAVES 4. `mmv6_choice_s` overrides RPW to 32 and builds the spec from these constants.
+pub const BSOA_CHOICE: Choice = 2004;
+pub const BSOA_WAVES: u32 = 4;
+
+/// True for the four in-place tile64 gate_up formats; their only decode reader is `mmv6` SOA = 2.
+pub fn is_bsoa(t: &Tensor) -> bool {
+    matches!(t.fmt, 6 | 7 | 8 | 9) && t.soa.is_some_and(|s| s.c == SOA_BLOCK)
+}
 
 /// Tune key; `situ` = the fused MoE gate_up SiTU choice (mmv6 SITU = 1 only, so it tunes separately:
 /// a non-SITU best choice need not be best with the fused epilogue). `tag` splits only the dense `q` / `gate`
@@ -198,7 +221,7 @@ pub fn key_t(t: &Tensor, moe: bool, nb: u32, situ: bool, tag: &str) -> String {
         if moe { "moe" } else { "dense" },
         nb,
         if situ { "-situ" } else { "" },
-        if t.soa.is_some() { "-soa" } else { "" },
+        if t.soa.map_or(0, |s| s.c) == SOA_BLOCK { "-bsoa" } else if t.soa.is_some() { "-soa" } else { "" },
         if tag.is_empty() { String::new() } else { format!("-{tag}") }
     )
 }
@@ -273,7 +296,12 @@ fn cold_flush(g: &Gpu, arena: &mut Arena) -> Option<(Slice, Slice, u32)> {
 /// Time candidates for tensor `t` (dense with `nb` rows, or expert mode with 8 pairs) and return the fastest choice.
 /// `situ` (decode wave 1): only mmv6 candidates, dispatched with SITU = 1 (`M` = gate rows, like the engine's fused
 /// gate_up push). An mmv6-ineligible situ tensor returns 0, which makes the engine fall back to mmv_moe + situ.
+/// Tile64 BSOA is NOT swept: its choice is fixed at `BSOA_CHOICE` and the spec forced by `mmv6_choice_s`,
+/// so a cached 3416 (W16/UNR1/SGN0, slower than canonical at both batch sizes) can never be selected.
 pub fn tune_one(g: &Gpu, t: &Tensor, moe: bool, nb: u32, tabs: u64, ones: u64, situ: bool, dot4: bool) -> Result<Choice> {
+    if is_bsoa(t) {
+        return Ok(BSOA_CHOICE);
+    }
     let mut a = Arena::new(Place::DeviceOnly, 0);
     let mut h = Arena::new(Place::Device, 0);
     let k = t.k();
@@ -534,6 +562,23 @@ mod tune_tests {
         assert_eq!(mmv6_min_wgs(&t, 2116, 8, 1000), 2101);
         assert_eq!(mmv6_min_wgs(&t, 3116, 8, 1000), 3101);
         assert_eq!(mmv6_min_wgs(&t, 4002, 8, 1000), 4002);
+    }
+
+    #[test]
+    fn bsoa_choice_is_fixed_and_forces_rpw32_w4_sgn1() {
+        use crate::model::Soa;
+        let mut t = iq3();
+        t.soa = Some(Soa { a: 41472, b: 1368576, c: SOA_BLOCK });
+        assert!(is_bsoa(&t));
+        // A stale tuned 3416 (W16 / UNR1 / SGN0) must not survive: every spec axis is forced.
+        let (spec, grid) = mmv6_choice_situ(&t, 3416, 8, false);
+        assert_eq!((spec[3], spec[4], spec[5], spec[6], spec[7], spec[8], spec[10], spec[13]),
+                   (1, 4, 256, 0, 1, 2, 32, SOA_BLOCK));
+        assert_eq!(grid, (2304u32.div_ceil(32 * 4), 1, 8));
+        let (plain, grid_plain) = mmv6_choice(&t, true, 3416, 8, false);
+        assert_eq!(&plain[..12], &spec[..12], "non-SITU arm must match every axis except SITU");
+        assert_eq!((plain[12], grid_plain), (0, grid));
+        assert_eq!(mmv6_min_wgs(&t, 2004, 8, 1000), 2004, "BSOA must skip the L-025 wave floor");
     }
 
     fn q4k() -> Tensor {

@@ -669,6 +669,10 @@ pub fn mmv6_rpw(fmt: u32, k: usize) -> usize {
     }
 }
 
+/// BSOA tile64 decode overrides `mmv6_rpw` with 32 rows per wave (LPR = 2): 16 rows x 2 groups per
+/// half-warp gives two whole 32-B sectors per field, and the local xor4/xor2/xor1 tree is bit-exact.
+pub const MMV6_BSOA_RPW: usize = 32;
+
 /// Formats mmv7 (batched decode) decodes: F32 / BF16 / Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_NL (fmt 10, decode
 /// wave 8: the 18-byte block + a 16-entry codebook staged in WT[0..15]; nibble order matches
 /// dequantize_row_iq4_nl). NVFP4 (11) and the IQ2/IQ3 set stay out - no group_w branch / untested.
@@ -686,11 +690,12 @@ pub const MMV6_SITU_IDX: usize = 12;
 /// Index of the SoA plane-layout flag in mmv6 specialization vectors (shader constant_id 13). Specs built without
 /// it keep the shader default 0 (canonical GGUF bytes).
 pub const MMV6_SOA_IDX: usize = 13;
-/// Append the SoA flag to an mmv6 specialization vector (`mmv6_spec*` return exactly `MMV6_SOA_IDX` entries, so the
-/// flag lands on constant_id 13). Pipelines cache on the whole vector: a SoA and a canonical spec never alias.
-pub fn mmv6_spec_soa(mut spec: Vec<u32>, soa: bool) -> Vec<u32> {
+/// Append the SoA layout kind to an mmv6 specialization vector (`mmv6_spec*` return exactly `MMV6_SOA_IDX`
+/// entries, so the kind lands on constant_id 13). Pipelines cache on the whole vector: canonical (no append),
+/// row-major (1) and block-major BSOA (2) specs never alias.
+pub fn mmv6_spec_soa(mut spec: Vec<u32>, soa_kind: u32) -> Vec<u32> {
     debug_assert_eq!(spec.len(), MMV6_SOA_IDX);
-    spec.push(soa as u32);
+    spec.push(soa_kind);
     spec
 }
 /// mmv6 specialization: [fmt, moe, groups, tables in LDS, waves, workgroup size, unroll, sign mode, x layout, knock-out, rows per wave, sorted pairs, situ]
@@ -721,6 +726,15 @@ pub fn mmv6_spec_full(fmt: u32, moe: bool, k: usize, waves: u32, tlds: Option<bo
         if moe && sorted { 1 } else { 0 },
         situ as u32, // SITU (constant_id 12); fused MoE gate_up pipelines set this to 1
     ]
+}
+
+/// Fixed tuned BSOA decode specialization: WAVES given by the caller (production = 4), SGN = 1,
+/// TLDS = 1, XLDS = 2, UNR = 0, RPIO = `MMV6_BSOA_RPW` instead of `mmv6_rpw`. The SOA kind is appended
+/// by `mmv6_spec_soa` at the call site so canonical/row-major/block-major pipelines never alias.
+pub fn mmv6_spec_bsoa(fmt: u32, moe: bool, k: usize, waves: u32, sorted: bool, situ: bool) -> Vec<u32> {
+    let mut s = mmv6_spec_full(fmt, moe, k, waves, Some(true), 0, 2, 1, sorted, situ);
+    s[10] = MMV6_BSOA_RPW as u32; // constant_id 10 = RPIO
+    s
 }
 
 /// mmv6 specialization with an explicit codebook-in-LDS choice (autotune explores both for the IQ formats).

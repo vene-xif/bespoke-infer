@@ -389,6 +389,105 @@ void stage(uint k0, uint b) {
     stage_x(k0, b);
 }
 
+// BSOA (SOA = 2, RAW = 0, fmt 6/7/8/9): the coalesced weight fields are loaded into registers BEFORE the dots
+// and decoded into the LDS tile AFTER them, so global latency overlaps the dot phase. Row bound is implicit:
+// boot asserts ff % 64 == 0 and main returns when m0 >= p.M, so all TM = 128 lanes map to valid rows here.
+void bsoa_load(uint k0, out uint qd, out uint aux, out uint dd) {
+    uint t = gl_LocalInvocationID.x;
+    uint r = t & (TM - 1u), h = t / TM;
+    uint kb = k0 >> 5u, ib = kb & 7u, sb = kb >> 3u;
+    uint wrow = row_addr(r);
+    uint dmp = p.K >> 8u;
+    uint tile = wrow >> 6u, rt = wrow & 63u;
+    uint bi = sb * 8u + ib;
+    // tile64 BSOA: d [tile][sb][64], qs [tile][bi][h][64] (u16 for IQ2_XXS, u32 otherwise),
+    // extra [tile][bi][64] (u32 fmt 6/9, u8 fmt 7, u16 fmt 8). 64 rows = exactly one prefill tile.
+    uint didx = (tile * dmp + sb) * 64u + rt;
+    uint qidx = ((tile * dmp * 8u + bi) * 2u + h) * 64u + rt;
+    uint aidx = (tile * dmp * 8u + bi) * 64u + rt;
+    dd = uint(U16(g_wbase + uint64_t(didx) * 2ul).v[0]);
+    if (FMT == FMT_IQ2_XXS) {
+        qd  = uint(U16(g_wbase + uint64_t(p.soa_a) + uint64_t(qidx) * 2ul).v[0]);
+        aux = U32(g_wbase + uint64_t(p.soa_b) + uint64_t(aidx) * 4ul).v[0];
+    } else if (FMT == FMT_IQ2_XS) {
+        qd  = U32(g_wbase + uint64_t(p.soa_a) + uint64_t(qidx) * 4ul).v[0];
+        aux = uint(U8(g_wbase + uint64_t(p.soa_b) + uint64_t(aidx)).v[0]);
+    } else if (FMT == FMT_IQ2_S) {
+        qd  = U32(g_wbase + uint64_t(p.soa_a) + uint64_t(qidx) * 4ul).v[0];
+        aux = uint(U16(g_wbase + uint64_t(p.soa_b) + uint64_t(aidx) * 2ul).v[0]);
+    } else { // fmt 9
+        qd  = U32(g_wbase + uint64_t(p.soa_a) + uint64_t(qidx) * 4ul).v[0];
+        aux = U32(g_wbase + uint64_t(p.soa_b) + uint64_t(aidx) * 4ul).v[0];
+    }
+}
+
+// Same FP expression tree as stage()'s matching branch: wp[k4] -> Wi[b][4h + k4][r].
+void bsoa_decode_w(uint b, uint qd, uint aux, uint dd) {
+    uint t = gl_LocalInvocationID.x;
+    uint r = t & (TM - 1u), h = t / TM;
+    float d = unpackHalf2x16(dd).x;
+    int wp[4];
+    float wsc;
+    if (FMT == FMT_IQ2_XXS) {
+        wsc = d * (0.5 + float(aux >> 28u)) * 0.25;
+        [[unroll]] for (uint l2 = 0u; l2 < 2u; ++l2) {
+            uint gi = (qd >> (8u * l2)) & 255u;
+            uint sg = U32(p.tabs).v[T_KSIGNS + ((aux >> (7u * (2u * h + l2))) & 127u)];
+            wp[2u * l2]      = apply_sign_mask4_z(U32(p.tabs).v[T_IQ2XXS + 2u * gi],     SM[sg & 15u]);
+            wp[2u * l2 + 1u] = apply_sign_mask4_z(U32(p.tabs).v[T_IQ2XXS + 2u * gi + 1u], SM[sg >> 4u]);
+        }
+    } else if (FMT == FMT_IQ2_XS) {
+        wsc = d * (0.5 + float((aux >> (4u * h)) & 15u)) * 0.25;
+        [[unroll]] for (uint l2 = 0u; l2 < 2u; ++l2) {
+            uint q  = (qd >> (16u * l2)) & 0xFFFFu;
+            uint gi = q & 511u;
+            uint sg = U32(p.tabs).v[T_KSIGNS + (q >> 9u)];
+            wp[2u * l2]      = apply_sign_mask4_z(U32(p.tabs).v[T_IQ2XS + 2u * gi],     SM[sg & 15u]);
+            wp[2u * l2 + 1u] = apply_sign_mask4_z(U32(p.tabs).v[T_IQ2XS + 2u * gi + 1u], SM[sg >> 4u]);
+        }
+    } else if (FMT == FMT_IQ2_S) {
+        uint qs = qd & 0xFFFFu, sgs = qd >> 16u;
+        uint qh = aux & 255u, sc = aux >> 8u;
+        wsc = d * (0.5 + float((sc >> (4u * h)) & 15u)) * 0.25;
+        [[unroll]] for (uint l2 = 0u; l2 < 2u; ++l2) {
+            uint l  = 2u * h + l2;
+            uint gi = ((qs >> (8u * l2)) & 255u) | ((qh << (8u - 2u * l)) & 0x300u);
+            uint sg = (sgs >> (8u * l2)) & 255u;
+            wp[2u * l2]      = apply_sign_mask4_z(U32(p.tabs).v[T_IQ2S + 2u * gi],     SM[sg & 15u]);
+            wp[2u * l2 + 1u] = apply_sign_mask4_z(U32(p.tabs).v[T_IQ2S + 2u * gi + 1u], SM[sg >> 4u]);
+        }
+    } else { // fmt 9, unchanged IQ3_XXS tree
+        wsc = d * (0.5 + float(aux >> 28u)) * 0.5;
+        uint si0 = (aux >> (7u * 2u * h)) & 127u;
+        uint si1 = (aux >> (7u * (2u * h + 1u))) & 127u;
+        wp[0] = apply_sign_mask4(WT[qd & 255u], SM[2u * si0]);
+        wp[1] = apply_sign_mask4(WT[(qd >> 8u) & 255u], SM[2u * si0 + 1u]);
+        wp[2] = apply_sign_mask4(WT[(qd >> 16u) & 255u], SM[2u * si1]);
+        wp[3] = apply_sign_mask4(WT[qd >> 24u], SM[2u * si1 + 1u]);
+    }
+    [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) Wi[b][4u * h + k4][r] = wp[k4];
+    Ws[b][HALF_SCALE ? h : 0u][r] = wsc;
+}
+
+// Prefetch one 40-byte Q8_1 activation block per token owned by this thread's staging slots.
+void xpre_load(uint k0, uint pass, out uint w0, out uint w1, out float dv) {
+    uint t = gl_LocalInvocationID.x;
+    uint part = t & 3u;
+    uint64_t xb = g_xa[pass] + uint64_t(k0 >> 5u) * 40ul;
+    w0 = U32(xb + uint64_t(2u * part) * 4ul).v[0];
+    w1 = U32(xb + uint64_t(2u * part + 1u) * 4ul).v[0];
+    dv = g_xok[pass] ? F32(xb + 32ul).v[0] : 0.0;
+}
+
+void xpre_commit(uint b, uint pass, uint w0, uint w1, float dv) {
+    uint t = gl_LocalInvocationID.x;
+    uint tok = pass * 64u + (t >> 2u);
+    uint part = t & 3u;
+    Xi[b][2u * part][tok] = int(w0);
+    Xi[b][2u * part + 1u][tok] = int(w1);
+    if (part == 0u) Xs[b][tok] = dv;
+}
+
 // 8 rows x 4 tokens per jg chunk (ds_read_b128-friendly): rows 4TX*g + tx*4 + 0..3, tokens jg*4TY + ty*4 + 0..3.
 // The integer chain covers a whole 32-value block for the 1-scale formats (one flush) or one 16-value half
 // for the 2-scale ones (two flushes); the scales are preloaded to registers per flush.
@@ -564,6 +663,41 @@ void main() {
                     barrier();   // publish nb before its dots
                 }
             }
+        }
+    } else if (SOA == 2u) {
+        // BSOA, one barrier/step: weight AND activation words prefetched a step ahead into registers.
+        barrier();       // publish WT / SM
+        uint qd, aux, dd;
+        uint xw0[TN / 64u], xw1[TN / 64u];
+        float xd[TN / 64u];
+        uint q0, a0, d0;
+        bsoa_load(kb, q0, a0, d0);
+        bsoa_decode_w(0u, q0, a0, d0);
+        [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass) {
+            uint w0, w1; float dv;
+            xpre_load(kb, pass, w0, w1, dv);
+            xpre_commit(0u, pass, w0, w1, dv);
+        }
+        if (kb + TK < end) {
+            bsoa_load(kb + TK, qd, aux, dd);
+            [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass)
+                xpre_load(kb + TK, pass, xw0[pass], xw1[pass], xd[pass]);
+        }
+        barrier();
+        for (uint k0 = kb; k0 < end; k0 += TK) {
+            uint b = uint(((k0 - kb) / TK) & 1u), nb = b ^ 1u;
+            if (k0 + TK < end) {
+                bsoa_decode_w(nb, qd, aux, dd);
+                [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass)
+                    xpre_commit(nb, pass, xw0[pass], xw1[pass], xd[pass]);
+            }
+            if (k0 + 2u * TK < end) {
+                bsoa_load(k0 + 2u * TK, qd, aux, dd);
+                [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass)
+                    xpre_load(k0 + 2u * TK, pass, xw0[pass], xw1[pass], xd[pass]);
+            }
+            if (KO != 2u && (WSKIP == 0u || wave_tok0 < g_n_tok)) dots(b);
+            barrier();   // publish nb / retire b; executed by every wave, including skipped ones
         }
     } else {
         barrier();       // publish WT (IQ3_XXS global-read path reads it during staging)

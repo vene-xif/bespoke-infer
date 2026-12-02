@@ -4,7 +4,7 @@
 //! blocks, the loop bank, the prelude output).
 
 use crate::gpu::{self, Arena, Gpu, Instance, Place, Push, Rec, Slice};
-use crate::model::{CardWeights, Hp, Model, Tensor};
+use crate::model::{CardWeights, Hp, Model, Tensor, SOA_BLOCK};
 use anyhow::{ensure, Result};
 use ash::vk;
 use std::sync::Arc;
@@ -904,7 +904,7 @@ const ARM_MMQ_IQ4NL: u32 = 1 << 18;
 const ARM_DENSE_Q8_REGX: u32 = 1 << 24;
 
 /// PK-FMA arm changes attn_pf's spec word on every `pf_visit` (bit 23). Packed-f16 PV arms 5/6 change it
-/// too (bit 28) and int8-QK arm 6 changes it again (bit 29); bit 27 stays free and bit 26 is MoE-down's.
+/// too (bit 28) and int8-QK arm 6 changes it again (bit 29); bit 27 is the fmt-9 BSOA layout arm.
 const ARM_ATTN_PF_PKFMA: u32 = 1 << 23;
 /// L-041: packed-f16 PV arm (5) changes attn_pf's spec word on every `pf_visit` dispatch. Bit 28 keeps
 /// a toggled binary from replaying a CB recorded on the shipped arm.
@@ -918,6 +918,9 @@ const ARM_PF_QKVR_OPT: u32 = 1 << 25;
 /// MoE-down opt: the TK=64 down spec is a different recorded pipeline (RM stays 8, TN stays 64).
 /// Bit 26 keeps a toggled binary from replaying a CB recorded on the TK=32 arm.
 const ARM_PF_MOE_DOWN_OPT: u32 = 1 << 26;
+/// fmt 9 gate_up block-major BSOA changes both the prefill (`RAW=0`, `SOA=2`) and decode (`SOA=2`) pipelines.
+/// Set for all K so a CB recorded on either layout can never replay under the other.
+const ARM_GU_BSOA: u32 = 1 << 27;
 
 /// Tier 2 replay bits (boot-frozen, prefill only): bit 19 = the ctrl dispatch set
 /// (`CTRL_GF_FUSED ∨ KSCAP != 32`), bit 20 = fused depth mix, bit 21 = 4-row router.
@@ -2037,6 +2040,39 @@ impl Card {
             base_used = g.vram_sysfs().map_or(0, |(u, _)| u as usize);
         }
         let hp = &model.hp;
+        // fmt 9 BSOA is an in-place byte permutation: every reader (prefill RAW=0/SOA=2, decode mmv6 SOA=2)
+        // must agree on the layout. Fail BEFORE the repack/upload when any precondition is missing (single
+        // source of truth for boot and for the runtime guards).
+        if crate::model::gate_up_bsoa_on() {
+            ensure!(g.wave64, "CHERRY_GU_BSOA requires wave64");
+            ensure!(mmq_active(), "CHERRY_GU_BSOA requires CHERRY_MMQ=1 + shaderIntegerDotProduct");
+            ensure!(mmq_xq(), "CHERRY_GU_BSOA requires XQ=1 (unset CHERRY_MMQ_NO_XQ)");
+            ensure!(gu_fuse_q8_on(), "CHERRY_GU_BSOA requires CHERRY_GU_FUSE_Q8=1");
+            ensure!(situ_q8_on(), "CHERRY_GU_BSOA requires CHERRY_SITU_Q8=1");
+            ensure!(!moe_dedup_gu(), "CHERRY_GU_BSOA requires CHERRY_MOE_DEDUP_GU unset/0");
+            ensure!(!moe_tn128(), "CHERRY_GU_BSOA requires CHERRY_MOE_TN128 unset/0");
+            ensure!(!mmq_a256(), "CHERRY_GU_BSOA requires CHERRY_A256 unset/0");
+            let (gtn, gtx, _) = moe_gu();
+            ensure!(gtn == 64 && gtx == 16, "CHERRY_GU_BSOA requires AUX_GU/CHERRY defaults (64,16,32)");
+            ensure!(hp.ff % 64 == 0, "CHERRY_GU_BSOA requires ff % 64 == 0");
+            let mut any = false;
+            for (name, info) in &model.gguf.tensors {
+                if !name.ends_with(".ffn_gate_up_exps.weight")
+                    || !matches!(crate::model::fmt_of(info.ty).ok(), Some(6) | Some(7) | Some(8) | Some(9))
+                {
+                    continue;
+                }
+                any = true;
+                let layer = name.split('.').nth(1).unwrap_or("");
+                let down = format!("blk.{layer}.ffn_down_exps.weight");
+                let di = model.gguf.info(&down).ok();
+                ensure!(
+                    di.is_some() && matches!(crate::model::fmt_of(di.unwrap().ty).ok(), Some(10) | Some(11)),
+                    "CHERRY_GU_BSOA: {name} has no mmq down fmt (10/11)"
+                );
+            }
+            ensure!(any, "CHERRY_GU_BSOA: model has no fmt 6/7/8/9 gate_up");
+        }
         // the single GPU owns every physical layer and every global
         let layers: Vec<usize> = (0..24).collect();
         let globals: Vec<&str> = vec!["output.weight", "token_embd_norm.weight", "output_norm.weight", "output_res_query.weight"];
@@ -2557,8 +2593,13 @@ impl K<'_> {
 
     /// As `choice`, with the fused SiTU epilogue as part of the tune key (decode wave 1): the `gate_up` SITU = 1
     /// dispatch gets its own optimal (WAVES, TLDS, XLDS, UNR) instead of inheriting the non-SITU choice.
+    /// Tile64 BSOA is the exception: its choice (2004) and spec (RPW 32 / W4 / SGN 1 / TLDS 1 / XLDS 2 / UNR 0)
+    /// are fixed, so neither a tuned entry nor a stale `-bsoa` cache row can change the decode reader.
     /// `tag` is appended AFTER `-situ` / `-soa`; only `choice_t` passes a non-empty tag.
     fn choice_s(&self, t: &Tensor, moe: bool, nb: u32, situ: bool, tag: &str) -> Result<crate::tune::Choice> {
+        if crate::tune::is_bsoa(t) {
+            return Ok(crate::tune::BSOA_CHOICE);
+        }
         let key = crate::tune::key_t(t, moe, nb, situ, tag);
         if let Some(&c) = self.c.tune.borrow().map.get(&key) {
             return Ok(c);
@@ -3157,7 +3198,10 @@ impl K<'_> {
         // ONLY plane-aware decode paths, all of them in the raw staging: force RAW = 1 and ignore the
         // AUX_NO_RAW / AUX_GU_RM debug knobs (they would select canonical decoders that misread the planes).
         let soa = t.soa;
-        let raw = soa.is_some() || ((6..=9).contains(&t.fmt) && std::env::var("AUX_NO_RAW").is_err());
+        let bsoa = soa.is_some_and(|s| s.c == SOA_BLOCK);
+        // BSOA bytes have no row-major / canonical reader here; the fused prefill dispatch is the only one.
+        ensure!(!bsoa, "BSOA gate_up must dispatch gemm_mmq_gu_q8 (set CHERRY_GU_FUSE_Q8=1)");
+        let raw = if bsoa { false } else { soa.is_some() || ((6..=9).contains(&t.fmt) && std::env::var("AUX_NO_RAW").is_err()) };
         // IQ2 uses the shipped 256-K record with TK = 32; AUX_GU_TK is not a legal knob for it.
         if raw && !matches!(t.fmt, 6 | 7 | 8) {
             tk = std::env::var("AUX_GU_TK").ok().and_then(|v| v.parse().ok()).unwrap_or(tk);
@@ -3258,10 +3302,11 @@ impl K<'_> {
         let pairs = (self.n * self.hp.top_k) as u32;
         let ch = if !self.emu { self.choice(t, true, 1)? } else { 0 };
         // L-025: pairs (8 at decode, 32 at verify) multiply the grid; only the NVFP4 down shape is underfilled.
-        let ch = if crate::tune::mmv6_family(ch) { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
-        // a repacked tensor decodes only on mmv6 (plane layout); the tuner guarantees it, the assert keeps a
-        // stale cached choice from silently feeding plane bytes to mmv / mmv3 / mmv4
-        ensure!(t.soa.is_none() || (3000..4000).contains(&ch), "mmv_moe: SoA tensor needs an mmv6 choice, got {ch}");
+        let ch = if crate::tune::mmv6_family(ch) && !crate::tune::is_bsoa(t) { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
+        // a repacked tensor decodes only on mmv6 (plane layout); the fixed BSOA choice is 2004 (SGN 1),
+        // so accept the whole mmv6 family here. A stale non-mmv6 choice would feed plane bytes to a
+        // canonical reader; fail closed instead.
+        ensure!(t.soa.is_none() || crate::tune::mmv6_family(ch), "mmv_moe: SoA tensor needs an mmv6 choice, got {ch}");
         let (p, grid) = self.mmv_pipe(t, true, 1, ch, pairs, pairs <= 64 && (moe_sorted() || dedup_sorted))?;
         let push = Push::new()
             .p(t.addr)
@@ -3307,7 +3352,9 @@ impl K<'_> {
         let pairs = (self.n * self.hp.top_k) as u32;
         // the "-situ" tune key: tuned with SITU = 1 dispatches, mmv6 candidates only (a non-mmv6 choice = fallback)
         let ch = self.choice_s(t, true, 1, true, "")?;
-        let ch = if crate::tune::mmv6_family(ch) { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
+        // Tile64 BSOA's fixed RPW=32/W4 grid is below dense_wgs_min at n=1. Both the L-025 min-wgs
+        // rewrite and the old WAVES>=2 clamp must be skipped or they silently reintroduce underfill.
+        let ch = if crate::tune::mmv6_family(ch) && !crate::tune::is_bsoa(t) { crate::tune::mmv6_min_wgs(t, ch, pairs, dense_wgs_min()) } else { ch };
         if !crate::tune::mmv6_family(ch) {
             ensure!(soa.is_none(), "mmv_moe_situ: SoA tensor fell back to choice {ch} (mmv6 only)");
             return Ok(false);
@@ -3399,6 +3446,10 @@ impl K<'_> {
     /// 1.02-1.03x vs the sorted-direct mmv6 3408 at gate_up n=4, parity at n=8; bit-identical). Still
     /// opt-in A/B (`CHERRY_MOE_DEDUP_GU=1`): the sorted-direct path (§2) stays the production default.
     pub fn mmv6_dedup_gate_up(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, y: u64, beta: f32, lb: f32) -> Result<()> {
+        // Fail-closed second line: the boot assert is primary, but a stale config must never feed BSOA
+        // bytes to the row-major dedup gate_up reader.
+        ensure!(!t.soa.is_some_and(|s| s.c == SOA_BLOCK),
+            "mmv6_dedup_gate_up: BSOA is unsupported (unset CHERRY_MOE_DEDUP_GU)");
         let b = &self.c.bufs;
         let ff = t.rows() / 2;
         let rpw = gpu::mmv6_rpw(t.fmt, t.k());
@@ -5061,7 +5112,10 @@ impl Engine {
         // still decides, opt-in) writes b.act directly, exactly like mmv_moe_situ - no b.gu round trip,
         // no situ dispatch.
         if dedup && moe_dedup_gu() && lw.get("ffn_gate_up_exps.weight").fmt == 9 {
-            k.mmv6_dedup_gate_up(rec, lw.get("ffn_gate_up_exps.weight"), lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, b.act.addr, hp.situ_beta, hp.situ_lb)?;
+            let gu = lw.get("ffn_gate_up_exps.weight");
+            ensure!(!gu.soa.is_some_and(|s| s.c == SOA_BLOCK),
+                "mmv6_dedup_gate_up: BSOA is unsupported (unset CHERRY_MOE_DEDUP_GU)");
+            k.mmv6_dedup_gate_up(rec, gu, lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, b.act.addr, hp.situ_beta, hp.situ_lb)?;
             situ_fused = true;
         }
         if !situ_fused && !prefill && !grouped && !self.emu && situ_fuse_on() {
@@ -5091,7 +5145,8 @@ impl Engine {
                 k.x_quant(rec, b.xn.addr, b.xq.addr, gu.k(), gu.k(), k.n as u32, 1, "x_quant")?;
                 // FMT is the specialization key: the shader derives HALF_SCALE / SBB / RWW / APW / BPW
                 // from it, so IQ2 (6/7/8) gets its own shorter superblock record and sign-grid staging.
-                let spec = [gu.fmt, 1, 16, 4, 32, 1, wskip(), 1, 0, 1, gu.soa_flag()];
+                let spec = [gu.fmt, 1, 16, 4, 32, 1, wskip(),
+                    if gu.soa.is_some_and(|s| s.c == SOA_BLOCK) { 0 } else { 1 }, 0, 1, gu.soa_flag()];
                 let p = k.mmq_pipe("gemm_mmq_gu_q8", &spec)?;
                 let push = Push::new()
                     .p(gu.addr).p(b.xq.addr).p(b.act.addr).p(k.tick).p(b.plist.addr).p(b.pitems.addr)
@@ -5722,6 +5777,7 @@ impl Engine {
         }
         if pf_arm && pf_mix_fused() && k.g().wave64 { a |= ARM_PF_MIX_FUSED; }
         if pf_arm && pf_router_mrow() && k.g().wave64 { a |= ARM_PF_ROUTER_MROW; }
+        if crate::model::gate_up_bsoa_on() { a |= ARM_GU_BSOA; }
         if Self::gu_fuse_q8_arm(k)? { a |= ARM_GU_FUSE_Q8; }
         Ok(a)
     }

@@ -839,7 +839,7 @@ fn soa_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Re
                         push = push.f(model.hp.situ_beta).f(model.hp.situ_lb);
                     }
                     rec.dispatch(g, &pc, &push, grid);
-                    let ps = g.pipe("mmv6", &gpu::mmv6_spec_soa(spec.clone(), true))?;
+                    let ps = g.pipe("mmv6", &gpu::mmv6_spec_soa(spec.clone(), sp.c))?;
                     let mut push = Push::new()
                         .p(ws.addr).p(xs.addr).p(ys.addr).p(tick.addr).p(idb.addr).p(scale.addr)
                         .u(rb as u32).u(k as u32).u(m as u32).u(TOP_K as u32).u(k as u32).u(m as u32)
@@ -938,6 +938,289 @@ fn soa_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Re
             eprintln!("soa     fmt {fmt:2} {name:34} prefill {label}: {bad} bit-different, {nonzero} finite nonzero {}", if ok { "ok" } else { "FAIL" });
         }
     }
+    Ok(fails)
+}
+
+/// Block-major BSOA gate (`selftest --filter bsoa`, also in the full sweep). Reads raw GGUF bytes and
+/// repacks locally, so the fixture is independent of `CHERRY_GU_BSOA` and of the engine's uploaded tensor.
+/// Every present fmt 6/7/8/9 gate_up tensor is exercised. Decode: canonical / row-major SoA / BSOA over
+/// SITU 0/1 x TLDS 0/1 x WAVES 1/2/4/8, bit-for-bit, plus both wrong-layout negative controls and a
+/// tile64 swapped-halves mutation control. The production RPW32/LPR2 reader is compared to the canonical
+/// LPR8 reader for n=1/2/4/8 at SITU 0/1 with SGN=1. Prefill: `gemm_mmq -> situ_q8` (independent anchor)
+/// vs `gemm_mmq_gu_q8` RAW=1 canonical vs RAW=0 BSOA, byte-for-byte.
+fn bsoa_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Result<usize> {
+    let mut names: Vec<&String> = model.gguf.tensors.keys()
+        .filter(|n| n.ends_with(".ffn_gate_up_exps.weight")
+            && fmt_of(model.gguf.info(n).unwrap().ty).is_ok_and(|f| matches!(f, 6 | 7 | 8 | 9)))
+        .collect();
+    names.sort();
+    ensure!(g.wave64, "bsoa: mmv6 needs wave64 subgroups");
+    let mut fails = 0usize;
+    for fmt in [6u32, 7, 8, 9] {
+        let pref = match fmt { 6 => "blk.0.", 7 => "blk.4.", 8 => "blk.1.", _ => "blk.9." };
+        let pick = names.iter().find(|n| n.contains(pref) && fmt_of(model.gguf.info(n).unwrap().ty).is_ok_and(|f| f == fmt))
+            .or_else(|| names.iter().find(|n| fmt_of(model.gguf.info(n).unwrap().ty).is_ok_and(|f| f == fmt)));
+        match pick {
+            Some(name) => fails += bsoa_check_fmt(g, arena, tabs, model, fmt, name)?,
+            None => eprintln!("bsoa    fmt {fmt:2}: no gate_up tensor present (skipped)"),
+        }
+    }
+    eprintln!("bsoa: {}", if fails == 0 { "PASS" } else { "FAIL" });
+    Ok(fails)
+}
+
+/// One-format body of `bsoa_check`; `name` is a raw GGUF gate_up tensor of `fmt`.
+fn bsoa_check_fmt(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model, fmt: u32, name: &str) -> Result<usize> {
+    use crate::model::{Soa, SOA_BLOCK, SOA_ROW};
+    const TOP_K: usize = 8;
+    const NEXP: usize = 4;
+    let mut fails = 0usize;
+    let info = model.gguf.info(name)?.clone();
+    let (k, rows) = (info.dims[0], info.dims[1]);
+    ensure!(info.dims.len() == 3 && k % 256 == 0 && rows == 2 * model.hp.ff, "bsoa fmt {fmt}: {name} shape");
+    let rb = info.row_bytes();
+    let canon_eb = rb * rows;
+    let all = model.gguf.bytes(name)?;
+    ensure!(all.len() >= canon_eb * NEXP, "bsoa fmt {fmt}: {name} shorter than {NEXP} experts");
+    let src = &all[..canon_eb * NEXP];
+    let (sp_row, planed_row, eb_row) = crate::model::soa_repack(fmt, &[k, rows, NEXP], src)
+        .ok_or_else(|| anyhow::anyhow!("bsoa fmt {fmt}: {name} not row-major repackable"))?;
+    let (sp_b, planed_b, eb_b) = crate::model::soa_repack_b(fmt, &[k, rows, NEXP], src)
+        .ok_or_else(|| anyhow::anyhow!("bsoa fmt {fmt}: {name} not BSOA-repackable"))?;
+    ensure!(eb_row == canon_eb && eb_b == canon_eb && planed_b.len() == src.len(), "bsoa fmt {fmt}: expert size");
+    ensure!(sp_row.c == SOA_ROW && sp_b.c == SOA_BLOCK, "bsoa fmt {fmt}: layout kind");
+    let mut a = src.to_vec();
+    let mut b = planed_b.clone();
+    a.sort_unstable();
+    b.sort_unstable();
+    ensure!(a == b, "bsoa fmt {fmt}: repack is not a permutation of the canonical bytes");
+    // Injected wrong-layout bug: swap the two q halves (h = 0 / h = 1) of (expert 0, bi 0). The q element
+    // is 2 B for IQ2_XXS and 4 B for the other formats. SiTU can clamp a gate row to zero, so swap EVERY
+    // differing non-zero row of this group instead of only row 0: that keeps the control non-vacuous at
+    // SITU = 1 as well as SITU = 0 (the old fmt-9 row-0 mutation could land on a zeroed row).
+    let qw = if fmt == 6 { 2usize } else { 4usize };
+    let mut mutated = planed_b.clone();
+    let mut nmut = 0usize;
+    let dmp = k / 256;
+    for row in 0..rows {
+        let tile = row / 64;
+        let rt = row % 64;
+        let qplane = (tile * dmp * 8) * 128 + rt; // (bi 0, h 0) in the tile64 q plane
+        let h0 = sp_b.a as usize + qplane * qw;
+        let h1 = sp_b.a as usize + (qplane + 64) * qw;
+        ensure!(h1 + qw <= mutated.len(), "bsoa fmt {fmt}: mutation offsets out of range");
+        let w0 = &mutated[h0..h0 + qw];
+        let w1 = &mutated[h1..h1 + qw];
+        if w0 == w1 || w0.iter().chain(w1).all(|&v| v == 0) {
+            continue;
+        }
+        for i in 0..qw { mutated.swap(h0 + i, h1 + i); }
+        nmut += 1;
+    }
+    ensure!(nmut > 0, "bsoa fmt {fmt}: swapped-halves control has no non-zero differing row");
+
+    let wc = arena.alloc(g, canon_eb * NEXP + 64)?; wc.write(0, src);
+    let ws = arena.alloc(g, eb_row * NEXP + 64)?; ws.write(0, &planed_row);
+    let wb = arena.alloc(g, eb_b * NEXP + 64)?; wb.write(0, &planed_b);
+    let wm = arena.alloc(g, eb_b * NEXP + 64)?; wm.write(0, &mutated);
+
+    let mut seed = 0xB50Au64;
+    let x: Vec<f32> = (0..k).map(|_| lcg(&mut seed)).collect();
+    let xs = arena.alloc(g, k * 4)?; xs.write(0, &x);
+    let ids: Vec<u32> = (0..TOP_K as u32).map(|i| i % NEXP as u32).collect();
+    let idb = arena.alloc(g, 64)?; idb.write(0, &ids);
+    let sc: Vec<f32> = (0..128).map(|i| 1.0 + i as f32 * 0.01).collect();
+    let scale = arena.alloc(g, 512)?; scale.write(0, &sc);
+    let tick = arena.alloc(g, 256)?; tick.write(0, &[1u32, 0, 1, 0]);
+    let ff = rows / 2;
+    let yc = arena.alloc(g, TOP_K * rows * 4)?;
+    let ys = arena.alloc(g, TOP_K * rows * 4)?;
+    let yb = arena.alloc(g, TOP_K * rows * 4)?;
+    let yn1 = arena.alloc(g, TOP_K * rows * 4)?;
+    let yn2 = arena.alloc(g, TOP_K * rows * 4)?;
+    let ym = arena.alloc(g, TOP_K * rows * 4)?;
+    let zeros = vec![0f32; TOP_K * rows];
+
+    // One mmv6 dispatch with an explicit layout kind: 0 = canonical bytes, 1 = row-major, 2 = BSOA.
+    // `rpio` selects the row partition (8 = legacy LPR8 sweep, 32 = production LPR2 tree) and `n` is
+    // pushed as p.n with nmul = 0 so the n=1/2/4/8 verify buckets are exercised directly.
+    let decode = |rec: &mut Rec, w: u64, eb: usize, y: &gpu::Slice, kind: u32, situ: u32, m: usize,
+                  wv: u32, tlds: bool, rpio: usize, sgn: u32, n: u32| -> Result<()> {
+        let mut spec = if kind == SOA_BLOCK && rpio == gpu::MMV6_BSOA_RPW {
+            gpu::mmv6_spec_bsoa(fmt, true, k, wv, false, situ == 1)
+        } else {
+            let mut s = gpu::mmv6_spec_full(fmt, true, k, wv, Some(tlds), 0, 2, sgn, false, situ == 1);
+            s[10] = rpio as u32;
+            s
+        };
+        if kind != 0 { spec = gpu::mmv6_spec_soa(spec, kind); }
+        let p = g.pipe("mmv6", &spec)?;
+        let soa: Option<Soa> = if kind == 0 { None } else if kind == SOA_ROW { Some(sp_row) } else { Some(sp_b) };
+        let mut push = Push::new()
+            .p(w).p(xs.addr).p(y.addr).p(tick.addr).p(idb.addr).p(scale.addr)
+            .u(rb as u32).u(k as u32).u(m as u32).u(n).u(k as u32).u(m as u32)
+            .u(TOP_K as u32).u(eb as u32).u(0).u(0).f(1.0).u(0).p(tabs.addr).soa(soa);
+        if situ == 1 { push = push.f(model.hp.situ_beta).f(model.hp.situ_lb); }
+        let grid = (rows.div_ceil(rpio) as u32, 1, TOP_K as u32);
+        rec.dispatch(g, &p, &push, grid);
+        Ok(())
+    };
+    let read = |y: &gpu::Slice| -> Vec<f32> { y.read(0, TOP_K * rows) };
+    let count = |a: &[f32], b: &[f32], min_nz: usize| -> (usize, usize, bool) {
+        let bad = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        let nz = b.iter().filter(|v| v.is_finite() && **v != 0.0).count();
+        (bad, nz, nz >= min_nz && b.iter().all(|v| v.is_finite()))
+    };
+
+    // ---- decode parity: all three layouts must agree bit-for-bit
+    for situ in [0u32, 1] {
+        let m = if situ == 1 { ff } else { rows };
+        let min_nz = if situ == 1 { TOP_K * m / 4 } else { TOP_K * m / 2 };
+        for wv in [1u32, 2, 4, 8] {
+            if 64 * wv > g.max_wg { continue; }
+            for tlds in [false, true] {
+                for y in [&yc, &ys, &yb, &yn1, &yn2, &ym] { y.write(0, &zeros); }
+                let mut rec = Rec::new(g, false)?;
+                rec.begin(g, false)?;
+                let rpw = gpu::mmv6_rpw(fmt, k);
+                decode(&mut rec, wc.addr, canon_eb, &yc, 0, situ, m, wv, tlds, rpw, 0, TOP_K as u32)?;
+                decode(&mut rec, ws.addr, eb_row, &ys, SOA_ROW, situ, m, wv, tlds, rpw, 0, TOP_K as u32)?;
+                decode(&mut rec, wb.addr, eb_b, &yb, SOA_BLOCK, situ, m, wv, tlds, rpw, 0, TOP_K as u32)?;
+                rec.end(g)?;
+                let f = g.fence()?;
+                gpu::submit(g, g.cq, rec.cb, f)?;
+                gpu::wait(g, f, 0)?;
+                unsafe { g.device.destroy_fence(f, None) };
+                let (a, b, c) = (read(&yc), read(&ys), read(&yb));
+                let (bad_s, _nz_s, ok_s) = count(&a, &b, min_nz);
+                let (bad_b, nz_b, ok_b) = count(&a, &c, min_nz);
+                let ok = ok_s && ok_b && bad_s == 0 && bad_b == 0;
+                fails += !ok as usize;
+                eprintln!("bsoa    fmt {fmt:2} {name:34} mmv6 situ{situ} w{wv} t{}: row {bad_s} / BSOA {bad_b} bit-different, {nz_b} finite nonzero {}",
+                    tlds as u32, if ok { "ok" } else { "FAIL" });
+
+                // One non-vacuity pass per SITU setting, at the largest tested WAVES.
+                if wv == 8 && !tlds {
+                    for y in [&yn1, &yn2, &ym] { y.write(0, &zeros); }
+                    let mut rec = Rec::new(g, false)?;
+                    rec.begin(g, false)?;
+                    decode(&mut rec, wc.addr, canon_eb, &yn1, SOA_BLOCK, situ, m, wv, tlds, rpw, 0, TOP_K as u32)?; // canonical -> BSOA reader
+                    decode(&mut rec, wb.addr, canon_eb, &yn2, 0, situ, m, wv, tlds, rpw, 0, TOP_K as u32)?;         // BSOA -> canonical reader
+                    decode(&mut rec, wm.addr, eb_b, &ym, SOA_BLOCK, situ, m, wv, tlds, rpw, 0, TOP_K as u32)?;      // swapped q halves ({nmut} rows)
+                    rec.end(g)?;
+                    let f = g.fence()?;
+                    gpu::submit(g, g.cq, rec.cb, f)?;
+                    gpu::wait(g, f, 0)?;
+                    unsafe { g.device.destroy_fence(f, None) };
+                    let (n1, n2, nm) = (read(&yn1), read(&yn2), read(&ym));
+                    // Negative controls: only >=1 differing FINITE nonzero value is required. Applying the
+                    // parity nonzero threshold here inverts the verdict for a deliberately misread buffer.
+                    let (d1, _z1, f1) = count(&a, &n1, 1);
+                    let (d2, _z2, f2) = count(&a, &n2, 1);
+                    let (dm, zm, fm) = count(&a, &nm, 1);
+                    let ok_c = d1 > 0 && d2 > 0 && dm > 0 && f1 && f2 && fm;
+                    fails += !ok_c as usize;
+                    eprintln!("bsoa    fmt {fmt:2} {name:34} controls situ{situ}: canonical->BSOA {d1}, BSOA->canonical {d2}, swapped-halves {dm} bit-different ({zm} finite nonzero, {nmut} rows) {}",
+                        if ok_c { "ok" } else { "FAIL" });
+                }
+            }
+        }
+    }
+    // ---- production tile64 path: canonical LPR8 reader vs BSOA RPW32/LPR2 tree at n=1/2/4/8.
+    // Both arms use the tuned SGN=1 / TLDS=1 / XLDS=2 / UNR=0 / WAVES=4 spec; only RPW differs.
+    for situ in [0u32, 1] {
+        let m = if situ == 1 { ff } else { rows };
+        for n in [1u32, 2, 4, 8] {
+            let min_nz = (n as usize) * if situ == 1 { m / 4 } else { m / 2 };
+            for y in [&yc, &yb] { y.write(0, &zeros); }
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            decode(&mut rec, wc.addr, canon_eb, &yc, 0, situ, m, 4, true, gpu::mmv6_rpw(fmt, k), 1, n)?;
+            decode(&mut rec, wb.addr, eb_b, &yb, SOA_BLOCK, situ, m, 4, true, gpu::MMV6_BSOA_RPW, 1, n)?;
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            unsafe { g.device.destroy_fence(f, None) };
+            let (a, c) = (read(&yc), read(&yb));
+            let (bad, nz, ok) = count(&a, &c, min_nz);
+            fails += !ok as usize;
+            eprintln!("bsoa    fmt {fmt:2} {name:34} prod situ{situ} n{n}: {bad} bit-different, {nz}/{min_nz} finite nonzero {}",
+                if ok { "ok" } else { "FAIL" });
+        }
+    }
+    eprintln!("bsoa    fmt {fmt:2} production decode = RPW32/LPR2 W4 SGN1 TLDS1 XLDS2 UNR0 (no min-wgs clamp)");
+
+    // ---- prefill: independent gemm_mmq -> situ_q8 anchor vs two fused arms
+    let mut order = Vec::new();
+    let mut items = vec![0u32; 4];
+    for (e, counts) in [(0usize, &[96usize, 64, 32][..]), (1, &[128usize, 100][..])] {
+        for &cnt in counts {
+            let off = order.len();
+            for t in 0..cnt { order.push((e * 96 + t) as u32); }
+            items.extend([e as u32, off as u32, cnt as u32]);
+        }
+    }
+    let npair = order.len();
+    ensure!(npair == 420 && ff / 64 == 18, "bsoa fmt {fmt}: prefill fixture geometry");
+    items[0] = ((items.len() - 4) / 3) as u32;
+    items[1] = (ff / 64) as u32;
+    items[2] = items[0];
+    items[3] = 1;
+    let plist = arena.alloc(g, npair * 4 + 64)?; plist.write(0, &order);
+    let ib = arena.alloc(g, items.len() * 4 + 64)?; ib.write(0, &items);
+    let tickp = arena.alloc(g, 256)?; tickp.write(0, &[npair as u32, 1, npair as u32, 0]);
+    let xp: Vec<f32> = (0..npair * k).map(|_| lcg(&mut seed) * 2.0).collect();
+    let xps = arena.alloc(g, xp.len() * 4)?; xps.write(0, &xp);
+    let xqin = arena.alloc(g, npair * (k / 32) * 40 + 64)?;
+    let gu_bytes = npair * (ff / 32) * 40;
+    let gref = arena.alloc(g, npair * rows * 4 + 64)?;
+    let qref = arena.alloc(g, gu_bytes + 64)?;
+    let qcan = arena.alloc(g, gu_bytes + 64)?;
+    let qbso = arena.alloc(g, gu_bytes + 64)?;
+    for y in [&gref, &qref, &qcan, &qbso] { y.write(0, &vec![0u8; y.bytes]); }
+
+    let spec_ref = vec![fmt, 1, 16, 4, 32, 1, 1, 1, 0, 1, 0];
+    let spec_bso = vec![fmt, 1, 16, 4, 32, 1, 1, 0, 0, 1, SOA_BLOCK];
+    let fused_push = |w: u64, xq: u64, out: u64, soa: Option<Soa>| -> Push {
+        Push::new()
+            .p(w).p(xq).p(out).p(tickp.addr).p(plist.addr).p(ib.addr).p(scale.addr).p(tabs.addr)
+            .u(rb as u32).u(k as u32).u(ff as u32).u(0).u(k as u32).u(ff as u32).u(canon_eb as u32).u(1).u(0)
+            .soa(soa).u(ff as u32).f(model.hp.situ_beta).f(model.hp.situ_lb)
+    };
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    let px = g.pipe("x_quant", &[])?;
+    rec.dispatch(g, &px, &Push::new().p(xps.addr).p(xqin.addr).p(tickp.addr)
+        .u(k as u32).u(k as u32).u(npair as u32).u(1), ((k / 32).div_ceil(64) as u32, npair as u32, 1));
+    // Independent anchor: v4+LUT gemm_mmq (canonical RAW=1) -> situ_q8.
+    let pm = g.pipe("gemm_mmq", &spec_ref)?;
+    rec.dispatch_indirect(g, &pm, &Push::new()
+        .p(wc.addr).p(xqin.addr).p(gref.addr).p(tickp.addr).p(plist.addr).p(ib.addr).p(scale.addr).p(tabs.addr)
+        .u(rb as u32).u(k as u32).u(rows as u32).u(0).u(k as u32).u(rows as u32).u(canon_eb as u32).u(1).u(0).soa(None),
+        &ib.sub(4, 12));
+    let ps = g.pipe("situ_q8", &[144])?;
+    rec.dispatch(g, &ps, &Push::new().p(gref.addr).p(qref.addr).p(tickp.addr)
+        .u(ff as u32).u(1).f(model.hp.situ_beta).f(model.hp.situ_lb), (1, npair as u32, 1));
+    let pf = g.pipe("gemm_mmq_gu_q8", &spec_ref)?;
+    rec.dispatch_indirect(g, &pf, &fused_push(wc.addr, xqin.addr, qcan.addr, None), &ib.sub(4, 12));
+    let pfb = g.pipe("gemm_mmq_gu_q8", &spec_bso)?;
+    rec.dispatch_indirect(g, &pfb, &fused_push(wb.addr, xqin.addr, qbso.addr, Some(sp_b)), &ib.sub(4, 12));
+    rec.end(g)?;
+    let f = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, f)?;
+    gpu::wait(g, f, 0)?;
+    unsafe { g.device.destroy_fence(f, None) };
+    let a = qref.read::<u8>(0, gu_bytes);
+    let b = qcan.read::<u8>(0, gu_bytes);
+    let c = qbso.read::<u8>(0, gu_bytes);
+    let d1 = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+    let d2 = a.iter().zip(&c).filter(|(x, y)| x != y).count();
+    let nz = c.iter().filter(|&&v| v != 0).count();
+    let ok = d1 == 0 && d2 == 0 && nz >= gu_bytes / 8;
+    fails += !ok as usize;
+    eprintln!("bsoa    fmt {fmt:2} prefill anchor vs RAW1 {d1} / BSOA pf2 {d2} byte-diffs, {nz}/{gu_bytes} nonzero counts 96/64/32/128/100: {}",
+        if ok { "ok" } else { "FAIL" });
     Ok(fails)
 }
 
@@ -1951,6 +2234,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     // load-time SoA repack of ffn_gate_up_exps: canonical vs plane layout, decode + prefill (filter: soa)
     if filter.is_empty() || filter == "soa" {
         fails += soa_check(&g, &mut arena, &tabs, model)?;
+    }
+    // fmt 9 block-major repack: canonical / row-major / BSOA parity + negative controls (filter: bsoa)
+    if filter.is_empty() || filter == "bsoa" {
+        fails += bsoa_check(&g, &mut arena, &tabs, model)?;
     }
     // P5 bit-exact MoE weight dedup: router_dedup + mmv6_moe_dedup vs router + mmv6 (filter: moe_dedup)
     if filter.is_empty() || filter == "moe_dedup" {
@@ -3417,7 +3704,7 @@ pub fn bench(model: &Model, device: &str) -> Result<()> {
                 if 64 * wv > g.max_wg {
                     continue;
                 }
-                let sp = gpu::mmv6_spec_soa(gpu::mmv6_spec_full(fmt, moe, k, wv, if tlds_off { Some(false) } else { None }, unr, 2, 0, false, false), true);
+                let sp = gpu::mmv6_spec_soa(gpu::mmv6_spec_full(fmt, moe, k, wv, if tlds_off { Some(false) } else { None }, unr, 2, 0, false, false), soa.as_ref().unwrap().0.c);
                 let gx = m.div_ceil(gpu::mmv6_rpw(fmt, k) * wv as usize);
                 variants.push((format!("mmv6 soa w{wv} u{unr} t{}", (!tlds_off) as u32), "mmv6", sp, gx, 1));
             }
@@ -9151,7 +9438,7 @@ fn gu_fuse_q8_one(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model, 
             cases += 1;
             let pipe = |name, spec: &[u32]| if w32 { g.pipe_w32(name, spec) } else { g.pipe(name, spec) };
             let mut spec = vec![fmt_gu, 1, 16, 4, 32, 1, 1, 1, 0, 1];
-            spec.push(soa.is_some() as u32);
+            spec.push(soa.map_or(0, |s| s.c));
             // fmt 10 (IQ4_NL) and fmt 11 (NVFP4) down ride gemm_mmq_v5's RM = 8 dot4 record - the
             // shipped tile. The TK=64 twin uses the same push/grid (RM and TN are unchanged).
             let (dn_kernel, spec_dn32) = if fmt_dn == 10 || fmt_dn == 11 {

@@ -339,6 +339,73 @@ float group_dot_soa(uint64_t wd, uint64_t wa, uint64_t wb, uint g) {
     return r;
 }
 
+// BSOA (SOA = 2, fmt 6/7/8/9): tile64 planes [tile][sb][64] / [tile][bi][half][64] / [tile][bi][64],
+// tile = row / 64, rt = row % 64, bi = sb * 8 + ib. A 32-lane half-warp at LPR = 2 covers 16 rows x 2
+// groups = two complete 32-B sectors per field. FP trees are copied verbatim from group_dot / group_dot_soa;
+// `row` MUST be the paired index `ridx`, not the local row, so SITU reads up weights from row + p.M.
+float group_dot_bsoa(uint64_t wbase, uint row, uint g) {
+    uint ib = g & 7u, sb = g >> 3u, xo = g * 8u;
+    uint bi = sb * 8u + ib, dmp = p.K >> 8u;
+    uint tile = row >> 6u, rt = row & 63u;
+    uint didx = (tile * dmp + sb) * 64u + rt;
+    uint qidx = (tile * dmp * 8u + bi) * 128u + rt; // (tile*dmp*8 + bi)*2 halves * 64 rows
+    uint aidx = (tile * dmp * 8u + bi) * 64u + rt;
+    float d = h16(wbase + uint64_t(didx) * 2ul);
+    if (FMT == 6u) {           // IQ2_XXS: d | [grid 4][aux 4] x 8, 16-bit q words
+        uint gq = u16a(wbase + uint64_t(p.soa_a) + uint64_t(qidx) * 2ul)
+                | (u16a(wbase + uint64_t(p.soa_a) + uint64_t(qidx + 64u) * 2ul) << 16u);
+        uint aux = U32(wbase + uint64_t(p.soa_b) + uint64_t(aidx) * 4ul).v[0];
+        float s = 0.0;
+        for (uint l = 0u; l < 4u; ++l) {
+            uint gi = (gq >> (8u * l)) & 255u;
+            s += gd(TB(2u * gi), TB(2u * gi + 1u), TB(KS_OFF + ((aux >> (7u * l)) & 127u)),
+                    xv(xo + 2u * l), xv(xo + 2u * l + 1u));
+        }
+        return d * (0.5 + float(aux >> 28u)) * 0.25 * s;
+    }
+    if (FMT == 7u) {           // IQ2_XS: d | [qs u16 x4] | sc[8]
+        uint q01 = U32(wbase + uint64_t(p.soa_a) + uint64_t(qidx) * 4ul).v[0];
+        uint q23 = U32(wbase + uint64_t(p.soa_a) + uint64_t(qidx + 64u) * 4ul).v[0];
+        uint sc  = u8a(wbase + uint64_t(p.soa_b) + uint64_t(aidx));
+        float s0 = 0.0, s1 = 0.0;
+        for (uint l = 0u; l < 4u; ++l) {
+            uint q  = ((l < 2u ? q01 : q23) >> (16u * (l & 1u))) & 0xFFFFu;
+            uint gi = q & 511u;
+            float v = gd(TB(2u * gi), TB(2u * gi + 1u), TB(KS_OFF + (q >> 9u)),
+                         xv(xo + 2u * l), xv(xo + 2u * l + 1u));
+            if (l < 2u) s0 += v; else s1 += v;
+        }
+        return d * 0.25 * ((0.5 + float(sc & 15u)) * s0 + (0.5 + float(sc >> 4u)) * s1);
+    }
+    if (FMT == 8u) {           // IQ2_S: d | [qs 2][sign 2] x 2 | [qh, sc][8]
+        uint a0 = U32(wbase + uint64_t(p.soa_a) + uint64_t(qidx) * 4ul).v[0];
+        uint a1 = U32(wbase + uint64_t(p.soa_a) + uint64_t(qidx + 64u) * 4ul).v[0];
+        uint qs  = (a0 & 0xFFFFu) | ((a1 & 0xFFFFu) << 16u);
+        uint sg  = (a0 >> 16u) | ((a1 >> 16u) << 16u);
+        uint hxsc = u16a(wbase + uint64_t(p.soa_b) + uint64_t(aidx) * 2ul);
+        uint qh = hxsc & 255u, sc = hxsc >> 8u;
+        float s0 = 0.0, s1 = 0.0;
+        for (uint l = 0u; l < 4u; ++l) {
+            uint gi = ((qs >> (8u * l)) & 255u) | ((qh << (8u - 2u * l)) & 0x300u);
+            float v = gd(TB(2u * gi), TB(2u * gi + 1u), (sg >> (8u * l)) & 255u,
+                         xv(xo + 2u * l), xv(xo + 2u * l + 1u));
+            if (l < 2u) s0 += v; else s1 += v;
+        }
+        return d * 0.25 * ((0.5 + float(sc & 15u)) * s0 + (0.5 + float(sc >> 4u)) * s1);
+    }
+    // fmt 9 (IQ3_XXS): unchanged FP tree.
+    uint q01 = U32(wbase + uint64_t(p.soa_a) + uint64_t(qidx) * 4ul).v[0];
+    uint q23 = U32(wbase + uint64_t(p.soa_a) + uint64_t(qidx + 64u) * 4ul).v[0];
+    uint aux = U32(wbase + uint64_t(p.soa_b) + uint64_t(aidx) * 4ul).v[0];
+    float s = 0.0;
+    for (uint l = 0u; l < 4u; ++l) {
+        uint q = ((l < 2u ? q01 : q23) >> (16u * (l & 1u))) & 0xFFFFu;
+        s += gd(TB(q & 255u), TB(q >> 8u), TB(KS_OFF + ((aux >> (7u * l)) & 127u)),
+                xv(xo + 2u * l), xv(xo + 2u * l + 1u));
+    }
+    return d * (0.5 + float(aux >> 28)) * 0.5 * s;
+}
+
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint lane = t & 63u, wave = t >> 6;
@@ -410,15 +477,46 @@ void main() {
     if (row < p.M) {
         uint ridx = PAIRED ? row + upper * p.M : row;
         if (SOA != 0u) {
-            // plane strides per superblock: A 96 (IQ3) / 64, B 16 (IQ2_S) / 8 (IQ2_XS); d 2 bytes
-            uint sbn = G >> 3u;
-            uint64_t wd = wbase + uint64_t(ridx) * uint64_t(sbn) * 2u;
-            uint64_t wa = wbase + uint64_t(p.soa_a) + uint64_t(ridx) * uint64_t(sbn) * (FMT == 9u ? 96u : 64u);
-            uint64_t wb = wbase + uint64_t(p.soa_b) + uint64_t(ridx) * uint64_t(sbn) * (FMT == 8u ? 16u : 8u);
-            if (UNR != 0u) {
-                for (uint g = ib; g < G; g += LPR) acc += group_dot_soa(wd, wa, wb, g);
+            if (SOA == 2u) {
+                // BSOA: pass ridx (not local row) so the up half reads up weights under SITU = 1.
+                if (LPR == 2u) {
+                    // RPW = 32: replicate the canonical LPR = 8 reduction tree locally, otherwise the
+                    // different FP association order changes the result by 1 ulp. Lane ib (0 or 1)
+                    // owns residues ib, ib+2, ib+4, ib+6 of every 8-group superblock; (s0+s4)+(s2+s6)
+                    // is t_ib + t_(ib+2) = u_ib, and the existing xor-1 below finishes u_0 + u_1.
+                    float s0 = 0.0, s2 = 0.0, s4 = 0.0, s6 = 0.0;
+                    if (UNR != 0u) {
+                        for (uint j = 0u; j < G; j += 8u) {
+                            s0 += group_dot_bsoa(wbase, ridx, j + ib + 0u);
+                            s2 += group_dot_bsoa(wbase, ridx, j + ib + 2u);
+                            s4 += group_dot_bsoa(wbase, ridx, j + ib + 4u);
+                            s6 += group_dot_bsoa(wbase, ridx, j + ib + 6u);
+                        }
+                    } else {
+                        [[dont_unroll]] for (uint j = 0u; j < G; j += 8u) {
+                            s0 += group_dot_bsoa(wbase, ridx, j + ib + 0u);
+                            s2 += group_dot_bsoa(wbase, ridx, j + ib + 2u);
+                            s4 += group_dot_bsoa(wbase, ridx, j + ib + 4u);
+                            s6 += group_dot_bsoa(wbase, ridx, j + ib + 6u);
+                        }
+                    }
+                    acc = (s0 + s4) + (s2 + s6);
+                } else if (UNR != 0u) {
+                    for (uint g = ib; g < G; g += LPR) acc += group_dot_bsoa(wbase, ridx, g);
+                } else {
+                    [[dont_unroll]] for (uint g = ib; g < G; g += LPR) acc += group_dot_bsoa(wbase, ridx, g);
+                }
             } else {
-                [[dont_unroll]] for (uint g = ib; g < G; g += LPR) acc += group_dot_soa(wd, wa, wb, g);
+                // plane strides per superblock: A 96 (IQ3) / 64, B 16 (IQ2_S) / 8 (IQ2_XS); d 2 bytes
+                uint sbn = G >> 3u;
+                uint64_t wd = wbase + uint64_t(ridx) * uint64_t(sbn) * 2u;
+                uint64_t wa = wbase + uint64_t(p.soa_a) + uint64_t(ridx) * uint64_t(sbn) * (FMT == 9u ? 96u : 64u);
+                uint64_t wb = wbase + uint64_t(p.soa_b) + uint64_t(ridx) * uint64_t(sbn) * (FMT == 8u ? 16u : 8u);
+                if (UNR != 0u) {
+                    for (uint g = ib; g < G; g += LPR) acc += group_dot_soa(wd, wa, wb, g);
+                } else {
+                    [[dont_unroll]] for (uint g = ib; g < G; g += LPR) acc += group_dot_soa(wd, wa, wb, g);
+                }
             }
         } else {
             uint64_t wr = wbase + uint64_t(ridx) * p.row_bytes;
