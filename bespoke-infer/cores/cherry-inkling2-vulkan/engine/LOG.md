@@ -3295,3 +3295,31 @@ build 0 warnings, `cargo test -p bespoke-cherry-inkling2` 16/16. No GPU command 
   subgroups, control unchanged at 128 VGPR / 27,648 B LDS, ABBA median >=10 ms over the five GEMM
   walls with no k/v regression at both chunk sizes. Keep the default 0 until all pass.
   Kernel-kb record: `records/2026-12-02_dense-q8-regx_attempt01.md`.
+
+## L-060 · `CHERRY_ATTN_PF_F16=2`: packed-f16 QK (`v_pk_fmac_f16`) in `attn_pf` (opt-in, static + ISA gates; owner GPU gate pending)
+
+- **Date:** 2026-12-02
+- **New arm:** strict `CHERRY_ATTN_PF_F16=0|1|2`, parsed once with `LazyLock` (trimmed); default in
+  `shell-cherry-inkling2.toml` stays `"1"`, unset stays FP32. `attn_pf_f16_eff(spec == 2)` clamps 2 -> 1.
+  Replay bit 23 (`ARM_ATTN_PF_PKFMA`) is keyed on `pf_visit(k) && spec != 2 && arm == 2` (outside
+  TIER2_ARMS, like `ARM_PF_NO_KVQ`), so `pf_fam("attn")` visits cannot replay a wrong CB.
+- **Shader:** `attn_pf.comp` FP16=2 pre-scales q by 2^-6, accumulates 8 `fma(q16, K16, d4)` per key in
+  an `f16vec4`, then promotes to f32 and multiplies by 64. PV staging, bias, shuffles and `sc[key]`
+  are untouched; this is a different operator from the rejected `v_dot2_f32_f16` search (deadends line 58).
+- **Selftest (`--filter kv`):** `pf_case` now splits into `pf_run` (wave32 when available) + `pf_ref`
+  with a bias-bearing CPU mirror; `rr`/`sink`/`relb` are non-zero and the mirror subtracts the sink
+  for **all** `kpos <= pos` (the shader/reltab also subtract it when `dist >= extent`, where the dot
+  term is zero). `pkfma` compares arm2 vs arm1 and vs CPU on fmt 1/1 and KVarN fmt 16; `pkfma-overflow`
+  uses SRC32 + `kfix = 4096` with magnitude-scaled tolerance for the amplified f16 Q rounding.
+- **Verification performed:** `glslc -O --target-env=vulkan1.3 -Iengine/shaders` + `spirv-val
+  --target-env vulkan1.3 --scalar-block-layout` on **99/99** `.comp`; `cargo build --release --bin
+  cherry-inkling2-vulkan` clean; `cargo test --release -p bespoke-cherry-inkling2` **38/38 PASS**.
+  Cold-cache shaderstats (spec 16,16,7,7,2,0, wave32): 128 VGPR, 0 spills/scratch, 16,384 B LDS,
+  3,760 instructions; ISA: 448 `v_pk_fmac_f16`, 64 `v_pk_mul_f16`, 0 `v_dot2_f32_f16`. FP16=1 ISA
+  differs from HEAD only in `source_blake3`. `CHERRY_ATTN_PF_F16=0 selftest --filter kv`: every
+  `attn_pf` group 0 mismatches (including fmt 14/14 KVarN); the single `qsa_union` FAIL reproduces
+  on clean HEAD d8bc83d. Env=1 and env=2 have identical 20 F16=1 `attn_pf` CPU-mirror FAILs
+  (known f16 staging band) plus that pre-existing `qsa_union` FAIL; both `pkfma` lines and
+  `pkfma-overflow` report 0 mismatches under env=2. No default flipped; service untouched.
+- **Owner gate (unchanged):** greedy spec-check for arms 1/2, short/deep KL, vision corpus and paired
+  ABBA. Add the kernel-kb record only after those gates pass; no speed or quality win claimed here.

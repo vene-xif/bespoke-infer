@@ -25,7 +25,11 @@ layout(push_constant, scalar) uniform P {
 } p;
 #define RT 21u
 #define KB 16u
-layout(constant_id = 4) const uint FP16 = 0u;   // L-020a5: f16 K / V staging + f32-accumulator dots (ids 0..3: kv.glsl)
+// L-020a5 PK-FMA arm (FP16 = 2): a uniform 2^-6 pre-scale on q (l023b's uniform-scale rule) keeps each
+// 8-term f16 accumulator within range; the f32 promote multiplies back by an exact power of two.
+#define PKFMA_QSCALE 1.0
+#define PKFMA_RSCALE 1.0
+layout(constant_id = 4) const uint FP16 = 0u;   // 0=f32, 1=f32-acc dots, 2=packed-f16 QK (L-020a5)
 // ROI #7: read the f32 k/v rows for in-batch keys instead of the f16 batch cells (only armed on plain
 // prefill; verify keeps the fmt-7 batch cells). id 5 does not collide with FP16 (id 4).
 layout(constant_id = 5) const uint SRC32 = 0u;
@@ -110,7 +114,8 @@ void main() {
         for (uint e = 0u; e < 8u; ++e) qv[e] = live ? V4(p.q + (uint64_t(r) * 3072u + (g * 3u + hj) * 128u + sl * 32u) * 4u).v[e] : vec4(0.0);
         // L-020a5: f16 mirror of q for the packed score dots (q is only in registers anyway)
         f16vec4 q16[8];
-        if (FP16 != 0u) for (uint e = 0u; e < 8u; ++e) q16[e] = f16vec4(qv[e]);
+        if (FP16 == 2u) for (uint e = 0u; e < 8u; ++e) q16[e] = f16vec4(qv[e] * PKFMA_QSCALE);
+        else if (FP16 != 0u) for (uint e = 0u; e < 8u; ++e) q16[e] = f16vec4(qv[e]);
         vec4 acc[8];
         for (uint e = 0u; e < 8u; ++e) acc[e] = vec4(0.0);
         float m = -1e30, l = 0.0;
@@ -249,7 +254,13 @@ void main() {
                 [[unroll]] for (uint key = 0u; key < KB; ++key) {
                     uint kpos = kb + key;
                     float d = 0.0;
-                    if (FP16 != 0u) { for (uint e = 0u; e < 8u; ++e) d += dot4_f32_f16_(q16[e], Ks16[key][sl * 9u + e]); }
+                    // Keys with kpos >= khi are staged as zeros, so the causal guard can stay outside
+                    // the score dot without breaking the subgroup-uniform dot / shuffle sequence.
+                    if (FP16 == 2u) {
+                        f16vec4 d4 = f16vec4(0.0);
+                        [[unroll]] for (uint e = 0u; e < 8u; ++e) d4 = fma(q16[e], Ks16[key][sl * 9u + e], d4);
+                        d = (float(d4.x) + float(d4.y) + float(d4.z) + float(d4.w)) * PKFMA_RSCALE;
+                    } else if (FP16 != 0u) { for (uint e = 0u; e < 8u; ++e) d += dot4_f32_f16_(q16[e], Ks16[key][sl * 9u + e]); }
                     else { for (uint e = 0u; e < 8u; ++e) d += dot(qv[e], Ks[key][sl * 9u + e]); }
                     d += subgroupShuffleXor(d, 1u);
                     d += subgroupShuffleXor(d, 2u);

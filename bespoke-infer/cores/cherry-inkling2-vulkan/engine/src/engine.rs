@@ -625,12 +625,12 @@ fn wskip() -> u32 {
 }
 
 /// L-020a5: shaderFloat16 support of the opened device (`Gpu::open` clears it when the driver does
-/// not report it; a toggle explicitly requested as 1 fails the boot instead).
+/// not report it; a toggle explicitly requested as 1/2 fails the boot instead).
 static F16_SUPPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub fn set_f16_support(ok: bool) {
     F16_SUPPORT.store(ok, std::sync::atomic::Ordering::Relaxed);
 }
-fn f16_supported() -> bool {
+pub(crate) fn f16_supported() -> bool {
     F16_SUPPORT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -802,10 +802,29 @@ fn gemm2_swizzle(moe: bool) -> u32 {
         .filter(|&s| s == 1 || s == 4 || s == 8).unwrap_or(1)
 }
 
-/// L-020a5: packed-f16 attn_pf K/V staging + f32-accumulator dots; independent of `gemm2_f16` for
-/// A/B isolation; rejected with it (same ISA gate), default OFF, `CHERRY_ATTN_PF_F16=1` probes.
+/// L-020a5: packed-f16 attn_pf K/V staging + f32-accumulator dots (1), or packed-f16 QK with an f16
+/// accumulator and f32 promote (2, `v_pk_fmac_f16`); independent of `gemm2_f16` for A/B isolation.
+/// The env is parsed once at first use (no mid-process flip); default 0 (FP32) and 1 stay as shipped.
+fn parse_attn_pf_f16(raw: Option<&str>) -> u32 {
+    match raw.map(str::trim) {
+        Some("2") => 2,
+        Some("1") => 1,
+        _ => 0,
+    }
+}
+static ATTN_PF_F16_PARSED: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+    parse_attn_pf_f16(std::env::var("CHERRY_ATTN_PF_F16").ok().as_deref())
+});
 pub fn attn_pf_f16() -> u32 {
-    (f16_supported() && std::env::var("CHERRY_ATTN_PF_F16").is_ok_and(|v| v == "1")) as u32
+    if !f16_supported() { return 0; }
+    *ATTN_PF_F16_PARSED
+}
+/// Spec=2 verify rows keep the shipped arm-1 staging even when arm 2 is armed in the process.
+pub fn attn_pf_f16_eff_word(arm: u32, spec: u8) -> u32 {
+    if spec == 2 { arm.min(1) } else { arm }
+}
+pub fn attn_pf_f16_eff(spec: u8) -> u32 {
+    attn_pf_f16_eff_word(attn_pf_f16(), spec)
 }
 
 /// AUX_PF_FAM=dense,attn,moe: batches of 2+ rows run those kernel families on the prefill kernels (debugging)
@@ -864,8 +883,10 @@ const ARM_MMQ_IQ4NL: u32 = 1 << 18;
 /// Wave D: XQ2 transpose dispatches and the 120-B REGX push change the recorded GEMM set (bit 24).
 const ARM_DENSE_Q8_REGX: u32 = 1 << 24;
 
+/// PK-FMA arm changes attn_pf's spec word on every `pf_visit` (bit 23). Bit 22 and 26 stay free.
+const ARM_ATTN_PF_PKFMA: u32 = 1 << 23;
 /// Wave E: qkvr's 4-row workgroup + KV=0 grid.y = 48 trim changes the recorded grid (bit 25).
-/// Bit 23 is free again (LOWREG reverted); bit 26 is free if dense Q8 DUAL is revived.
+/// Bit 23 is owned by attn_pf PK-FMA; bit 26 is free if dense Q8 DUAL is revived.
 const ARM_PF_QKVR_OPT: u32 = 1 << 25;
 
 /// Tier 2 replay bits (boot-frozen, prefill only): bit 19 = the ctrl dispatch set
@@ -2402,7 +2423,7 @@ pub struct K<'a> {
     /// bit4 ROI #16 n=1 fused router GEMV (wins over bit 0 when both toggles are set), bits 5..10 the
     /// conv/attn fusion and prefill ROI #4-#8 arms, bits 12..14 Batch 3A, bit 16 ROI #19 Q8_1 fusion,
     /// bits 17/18 Batch 3B IQ2 gate_up / IQ4_NL down, bits 19..21 Tier 2 PF ctrl/mix/router.
-    /// Bit 22 is free (rejected conv pre-fuse), bit 23 is free again (reverted LOWREG), bit 24 is
+    /// Bit 22 is free (rejected conv pre-fuse), bit 23 is attn_pf packed-f16 QK (PK-FMA), bit 24 is
     /// dense Q8 REGX, bit 25 is the prefill qkvr geometry opt; bit 26 is free if DUAL is revived.
     pub arms: u32,
     /// L-027 Card B: every verify row belongs to one sequence run (conv mode 2's `i == 0` rule).
@@ -4588,8 +4609,9 @@ impl Engine {
             // wave 7: the f16 attn_pf tile (L-020a5 staging) is wave32-safe (0 / 3,211,264 bit-diffs on the
             // 6900 XT) and 1.208x @ 4k / 1.188x @ 16k on pipe_w32; FP16 = 0 keeps wave64 (faster there).
             // CHERRY_ATTN_PF_W64=1 forces the wave64 twin for a clean A/B.
-            let pspec = [sp[0], sp[1], sp[2], sp[3], attn_pf_f16(), src32 as u32];
-            let pp = if attn_pf_f16() != 0 && g.supports_w32() && std::env::var("CHERRY_ATTN_PF_W64").is_err() {
+            let pf16 = attn_pf_f16_eff(k.spec);
+            let pspec = [sp[0], sp[1], sp[2], sp[3], pf16, src32 as u32];
+            let pp = if pf16 != 0 && g.supports_w32() && std::env::var("CHERRY_ATTN_PF_W64").is_err() {
                 g.pipe_w32("attn_pf", &pspec)?
             } else {
                 g.pipe("attn_pf", &pspec)?
@@ -5628,6 +5650,11 @@ impl Engine {
         // Prefill ROI #7: plain or draft-capture prefill (spec != 2) drops the f16 batch-cell round trip.
         if pf_visit(k) && k.spec != 2 && pf_no_kvq() {
             a |= ARM_PF_NO_KVQ;
+        }
+        // L-020a5 PK-FMA: changes attn_pf's spec word on every pf_visit dispatch, including
+        // pf_fam("attn") batches where k.pf() is false. Gate like ARM_PF_NO_KVQ.
+        if pf_visit(k) && k.spec != 2 && attn_pf_f16() == 2 {
+            a |= ARM_ATTN_PF_PKFMA;
         }
         // Prefill ROI #8: the block-parallel qsa_k shape only (the sliced decode shapes are untouched).
         if qsa_k_lds() && k.qsa && !qsa_k_sliced(k.n) {
@@ -8557,5 +8584,31 @@ mod regx_route_tests {
         assert!(!pf_gemm_route(false, 1, false, false, 3072));
         assert!(!pf_gemm_route(true, 2048, true, false, 3072));
         assert!(!pf_gemm_route(true, 2048, false, true, 3072));
+    }
+}
+
+#[cfg(test)]
+mod attn_pf_f16_tests {
+    use super::{attn_pf_f16_eff_word, parse_attn_pf_f16};
+
+    #[test]
+    fn env_parse_is_strict_and_trimmed() {
+        assert_eq!(parse_attn_pf_f16(Some("1")), 1);
+        assert_eq!(parse_attn_pf_f16(Some(" 1 ")), 1);
+        assert_eq!(parse_attn_pf_f16(Some("2")), 2);
+        assert_eq!(parse_attn_pf_f16(Some("2 ")), 2);
+        assert_eq!(parse_attn_pf_f16(Some(" 2")), 2);
+        for off in [None, Some(""), Some("0"), Some("02"), Some("12"), Some("1.0"), Some("true"), Some("junk")] {
+            assert_eq!(parse_attn_pf_f16(off), 0, "{off:?} must not arm an FP16 path");
+        }
+    }
+
+    #[test]
+    fn spec2_never_takes_the_pk_fma_arm() {
+        assert_eq!(attn_pf_f16_eff_word(2, 2), 1);
+        assert_eq!(attn_pf_f16_eff_word(1, 2), 1);
+        assert_eq!(attn_pf_f16_eff_word(0, 2), 0);
+        assert_eq!(attn_pf_f16_eff_word(2, 0), 2);
+        assert_eq!(attn_pf_f16_eff_word(2, 1), 2);
     }
 }

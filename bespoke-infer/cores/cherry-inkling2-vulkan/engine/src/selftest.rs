@@ -5849,14 +5849,52 @@ fn qsa_union_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &gpu::Slice, tail
 }
 
 
-/// Prefill attention over 3 rows (positions base .. base+2) against the same fixture; compares chunk-0 partials.
-fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, src32: bool) -> Result<usize> {
+/// Host inputs plus the kernel's partials for one attn_pf visit. `arm` is the explicit FP16 specialization
+/// word, so the PK-FMA gate can compare arms 1 and 2 on the same fixture inside one process.
+struct PfSample {
+    part: Vec<f32>,
+    q: Vec<f32>,
+    rr: Vec<f32>,
+    sink: Vec<f32>,
+    relb: Vec<f32>,
+    kfix: Option<f32>,
+}
+
+/// CPU mirror of attn_pf's partials: m / l / unnormalized 128-dim accumulator per (row, kvh, head),
+/// in the kernel's partial-slot layout, plus the largest relative bias seen (degenerate-fixture guard).
+struct PfRef {
+    m: Vec<f32>,
+    l: Vec<f32>,
+    acc: Vec<f32>,
+    max_bias: f32,
+}
+
+const PF_EXTENT: usize = 16;
+
+/// Shader inline bias: `<rq[row][h], relb[dist]> - sink[row][h]` for dist < extent; the sink is still
+/// subtracted for older keys (the dot term is then zero), exactly as reltab.comp / attn_pf.comp do.
+fn pf_bias(rr: &[f32], sink: &[f32], relb: &[f32], r: usize, g: usize, hj: usize, dist: usize) -> f32 {
+    let h = g * 3 + hj;
+    let rq = &rr[r * 384 + h * 16..r * 384 + h * 16 + 16];
+    let mut b = 0.0f32;
+    if dist < PF_EXTENT {
+        let rb = &relb[dist * 16..dist * 16 + 16];
+        for i in 0..16 { b += rq[i] * rb[i]; }
+    }
+    b - sink[r * 24 + h]
+}
+
+/// Setup + one attn_pf dispatch over three rows. Compared to the old fixture, `rr` / `sink` / `relb`
+/// are non-zero so a broken bias path cannot pass; `kfix` overrides the f32 K rows of the in-batch keys
+/// on the SRC32 arm for the arm-2 f16 accumulator overflow case.
+fn pf_run(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, src32: bool, arm: u32, kfix: Option<f32>) -> Result<PfSample> {
     use crate::engine::NMAX;
     let mut seed = 999 + f.kf as u64 * 13;
     let n = 3usize;
     // ROI #7: the f32 K / V rows of the batch (what attn_pf reads when SRC32 = 1). The fixture's `src`
     // is [key][K 1024 | V 1024]; the engine's b.k / b.v are two separate [row][1024] planes.
-    let krows: Vec<f32> = (0..n * 1024).map(|i| f.src[(f.base + i / 1024) * 2048 + i % 1024]).collect();
+    let mut krows: Vec<f32> = (0..n * 1024).map(|i| f.src[(f.base + i / 1024) * 2048 + i % 1024]).collect();
+    if src32 { if let Some(kfix) = kfix { krows.fill(kfix); } }
     let vrows: Vec<f32> = (0..n * 1024).map(|i| f.src[(f.base + i / 1024) * 2048 + 1024 + i % 1024]).collect();
     let ks = arena.alloc(g, n * 1024 * 4)?;
     ks.write(0, &krows);
@@ -5865,12 +5903,15 @@ fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail
     let q: Vec<f32> = (0..n * 3072).map(|_| lcg(&mut seed) * 3.0).collect();
     let qs = arena.alloc(g, q.len() * 4)?;
     qs.write(0, &q);
-    let rr = arena.alloc(g, n * 384 * 4)?;
-    rr.write(0, &vec![0f32; n * 384]); // same as tab: uninitialized arena memory must not leak into the fixture
-    let sink = arena.alloc(g, n * 24 * 4)?;
-    sink.write(0, &vec![0f32; n * 24]);
-    let relb = arena.alloc(g, 16 * 16)?;
-    relb.write(0, &[0u16; 128]);
+    let rr: Vec<f32> = (0..n * 384).map(|_| lcg(&mut seed) * 0.6).collect();
+    let rr_s = arena.alloc(g, rr.len() * 4)?;
+    rr_s.write(0, &rr);
+    let sink: Vec<f32> = (0..n * 24).map(|_| lcg(&mut seed) * 0.2).collect();
+    let sink_s = arena.alloc(g, sink.len() * 4)?;
+    sink_s.write(0, &sink);
+    let relb: Vec<f32> = (0..PF_EXTENT * 16).map(|_| lcg(&mut seed) * 0.6).collect();
+    let relb_s = arena.alloc(g, relb.len() * 4)?;
+    relb_s.write(0, &relb);
     let part = arena.alloc(g, n * 8 * 392 * 4)?;
     part.write(0, &vec![0f32; n * 8 * 392]); // attn_pf reduces its chunks into part: dirty memory would join the sum
     let mut tickw = vec![0u32; 16 + 12 * n + 8];
@@ -5899,9 +5940,15 @@ fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail
 
     let mut rec = Rec::new(g, false)?;
     rec.begin(g, false)?;
-    let p = g.pipe("attn_pf", &[f.kf, f.vf, f.kbf, f.vbf, crate::engine::attn_pf_f16(), src32 as u32])?;
+    // Production uses wave32 whenever FP16 is armed; the PK case must compare the same pipe shape.
+    let spec = [f.kf, f.vf, f.kbf, f.vbf, arm, src32 as u32];
+    let p = if g.supports_w32() && std::env::var("CHERRY_ATTN_PF_W64").is_err() {
+        g.pipe_w32("attn_pf", &spec)?
+    } else {
+        g.pipe("attn_pf", &spec)?
+    };
     let push = Push::new()
-        .p(qs.addr).p(rr.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(sink.addr).p(relb.addr).p(tail_s.addr)
+        .p(qs.addr).p(rr_s.addr).p(bkv_s.addr).p(pool_s.addr).p(part.addr).p(tick.addr).p(sink_s.addr).p(relb_s.addr).p(tail_s.addr)
         .p(f.page_bytes as u64).p(f.slot_off as u64).p(seal_s.addr)
         .u(NMAX as u32).u(0).u(f.slot as u32).u(40).u(1056).u(0).u(16).u(0).u(f.tail_cap).u(0).u((2 * f.tail_cap as usize * 2048) as u32)
         .f(0.1)
@@ -5914,63 +5961,150 @@ fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail
     gpu::wait(g, fl, 0)?;
     let got = part.read::<f32>(0, n * 8 * 392);
     unsafe { g.device.destroy_fence(fl, None) };
-    let mut bad = 0;
+    Ok(PfSample { part: got, q, rr, sink, relb, kfix })
+}
+
+/// CPU mirror of the same three rows, including the shader's inline relative bias.
+fn pf_ref(f: &Fix, s: &PfSample, src32: bool) -> PfRef {
+    let n = 3usize;
+    let fixed = s.kfix.map(|x| vec![x; 1024]);
+    let krows: Vec<f32> = (0..n * 1024).map(|i| f.src[(f.base + i / 1024) * 2048 + i % 1024]).collect();
+    let vrows: Vec<f32> = (0..n * 1024).map(|i| f.src[(f.base + i / 1024) * 2048 + 1024 + i % 1024]).collect();
     // ROI #7: the SRC32 arm reads the f32 rows for in-batch keys; the legacy arm the batch cells.
     let krow = |key: usize| -> &[f32] {
-        if src32 && key >= f.base { &krows[(key - f.base) * 1024..(key - f.base) * 1024 + 1024] } else { &f.kref[key] }
+        if src32 && key >= f.base {
+            match &fixed {
+                Some(v) => v.as_slice(),
+                None => &krows[(key - f.base) * 1024..(key - f.base) * 1024 + 1024],
+            }
+        } else { &f.kref[key] }
     };
     let vrow = |key: usize| -> &[f32] {
         if src32 && key >= f.base { &vrows[(key - f.base) * 1024..(key - f.base) * 1024 + 1024] } else { &f.vref[key] }
     };
+    let mut mvec = vec![0f32; n * 8 * 3];
+    let mut lvec = vec![0f32; n * 8 * 3];
+    let mut accvec = vec![0f32; n * 8 * 3 * 128];
+    let mut max_bias = 0f32;
     for r in 0..n {
         for gidx in 0..8usize {
             for hj in 0..3usize {
                 let h = gidx * 3 + hj;
-                let qv = &q[r * 3072 + h * 128..r * 3072 + h * 128 + 128];
+                let qv = &s.q[r * 3072 + h * 128..r * 3072 + h * 128 + 128];
                 let np = f.base + r + 1; // keys [0, np)
+                let mut scores = Vec::with_capacity(np);
                 let mut m = f32::MIN;
                 for key in 0..np {
                     let kr = &krow(key)[gidx * 128..gidx * 128 + 128];
                     let mut d = 0f32;
-                    for e in 0..128 {
-                        d += qv[e] * kr[e];
-                    }
-                    m = m.max(d * 0.1);
+                    for e in 0..128 { d += qv[e] * kr[e]; }
+                    let mut score = d * 0.1;
+                    let bias = pf_bias(&s.rr, &s.sink, &s.relb, r, gidx, hj, f.base + r - key);
+                    max_bias = max_bias.max(bias.abs());
+                    score += bias;
+                    scores.push(score);
+                    m = m.max(score);
                 }
                 let mut l = 0f32;
                 let mut acc = [0f32; 128];
                 for key in 0..np {
-                    let kr = &krow(key)[gidx * 128..gidx * 128 + 128];
-                    let vr = &vrow(key)[gidx * 128..gidx * 128 + 128];
-                    let mut d = 0f32;
-                    for e in 0..128 {
-                        d += qv[e] * kr[e];
-                    }
-                    let ex = (d * 0.1 - m).exp();
+                    let ex = (scores[key] - m).exp();
                     l += ex;
-                    for (o2, a) in acc.iter_mut().enumerate() {
-                        *a += ex * vr[o2];
-                    }
+                    let vr = &vrow(key)[gidx * 128..gidx * 128 + 128];
+                    for e in 0..128 { acc[e] += ex * vr[e]; }
                 }
+                let o = (r * 8 + gidx) * 3 + hj;
+                mvec[o] = m;
+                lvec[o] = l;
+                accvec[o * 128..o * 128 + 128].copy_from_slice(&acc);
+            }
+        }
+    }
+    PfRef { m: mvec, l: lvec, acc: accvec, max_bias }
+}
+
+/// Prefill attention over 3 rows against the fixture; compares chunk-0 partials with the CPU mirror.
+/// Arm 2's f16 staging error exceeds the old 1e-3 mirror band, so this gate stays clamped to arm 1.
+fn pf_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, src32: bool) -> Result<usize> {
+    let arm = crate::engine::attn_pf_f16_eff(0).min(1);
+    let s = pf_run(g, arena, f, pool_s, tail_s, bkv_s, src32, arm, None)?;
+    let cpu = pf_ref(f, &s, src32);
+    let mut bad = 0;
+    for r in 0..3usize {
+        for gidx in 0..8usize {
+            for hj in 0..3usize {
+                let o = (r * 8 + gidx) * 3 + hj;
                 let b = (r * 8 * 392 + gidx * 392) as usize;
                 let mut mag = 0f32;
-                for e in 0..128 {
-                    mag = mag.max(acc[e].abs());
-                }
+                for e in 0..128 { mag = mag.max(cpu.acc[o * 128 + e].abs()); }
                 let mut maxerr = 0f32;
                 for e in 0..128 {
-                    maxerr = maxerr.max((got[b + 8 + hj * 128 + e] - acc[e]).abs() / (mag + 1e-3));
+                    maxerr = maxerr.max((s.part[b + 8 + hj * 128 + e] - cpu.acc[o * 128 + e]).abs() / (mag + 1e-3));
                 }
-                if (got[b + hj] - m).abs() / (m.abs() + 1e-2) > 1e-3
-                    || (got[b + 3 + hj] - l).abs() / (l.abs() + 1e-2) > 1e-3
+                if (s.part[b + hj] - cpu.m[o]).abs() / (cpu.m[o].abs() + 1e-2) > 1e-3
+                    || (s.part[b + 3 + hj] - cpu.l[o]).abs() / (cpu.l[o].abs() + 1e-2) > 1e-3
                     || maxerr > 2e-3
                 {
                     bad += 1;
-                    eprintln!("  attn_pf r{r} g{gidx} h{hj}: m {} vs {m} | l {} vs {l} | accrel {maxerr:.2e}", got[b + hj], got[b + 3 + hj]);
+                    eprintln!("  attn_pf r{r} g{gidx} h{hj}: m {} vs {} | l {} vs {} | accrel {maxerr:.2e}",
+                              s.part[b + hj], cpu.m[o], s.part[b + 3 + hj], cpu.l[o]);
                 }
             }
         }
     }
+    Ok(bad)
+}
+
+/// L-020a5 PK-FMA gate: arm 2 vs arm 1 on fmt 1/1 and KVarN fmt 16 (where the old CPU-mirror band
+/// does not apply), plus arm 2 vs the bias-bearing CPU mirror. `kfix` runs the SRC32 overflow case.
+/// Silent unless `CHERRY_ATTN_PF_F16=2` is explicitly requested.
+fn pf_pkfma_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, src32: bool, kfix: Option<f32>, label: &str) -> Result<usize> {
+    if !std::env::var("CHERRY_ATTN_PF_F16").is_ok_and(|v| v.trim() == "2") { return Ok(0); }
+    if !crate::engine::f16_supported() {
+        eprintln!("  {label}: f16 unsupported, skipped");
+        return Ok(0);
+    }
+    let one = pf_run(g, arena, f, pool_s, tail_s, bkv_s, src32, 1, kfix)?;
+    let two = pf_run(g, arena, f, pool_s, tail_s, bkv_s, src32, 2, kfix)?;
+    let cpu = pf_ref(f, &two, src32);
+    let mut bad = 0;
+    if cpu.max_bias < 0.05 {
+        bad += 1;
+        eprintln!("  {label}: bias degenerate (max {:.3})", cpu.max_bias);
+    }
+    if one.part.iter().chain(two.part.iter()).any(|x| !x.is_finite()) {
+        bad += 1;
+        eprintln!("  {label}: non-finite partial");
+    }
+    for r in 0..3usize {
+        for gidx in 0..8usize {
+            for hj in 0..3usize {
+                let o = (r * 8 + gidx) * 3 + hj;
+                let b = (r * 8 * 392 + gidx * 392) as usize;
+                let mut check = |name: &str, m: f32, l: f32, acc: &[f32]| {
+                    let dm = (two.part[b + hj] - m).abs();
+                    let dl = (two.part[b + 3 + hj] - l).abs();
+                    let a = &two.part[b + 8 + hj * 128..b + 8 + hj * 128 + 128];
+                    let num: f32 = a.iter().zip(acc).map(|(x, y)| (x - y) * (x - y)).sum();
+                    let den: f32 = acc.iter().map(|x| x * x).sum();
+                    let rel_l2 = (num / den.max(1e-12)).sqrt();
+                    // kfix = 4096 amplifies the f16 Q round-trip in m (~thousands): the overflow gate
+                    // keeps the absolute band at ordinary magnitudes and scales it by |m|/|l| there.
+                    let scale = if kfix.is_some() { m.abs().max(l.abs()).max(1.0) } else { 1.0 };
+                    if dm > 2e-2 * scale || dl > 8e-2 * scale || rel_l2 > 2e-2 {
+                        bad += 1;
+                        if bad < 12 {
+                            eprintln!("  {label} r{r} g{gidx} h{hj} vs {name}: dm {dm:.2e} dl {dl:.2e} rel_l2 {rel_l2:.2e}");
+                        }
+                    }
+                };
+                check("arm1", one.part[b + hj], one.part[b + 3 + hj], &one.part[b + 8 + hj * 128..b + 8 + hj * 128 + 128]);
+                check("cpu", cpu.m[o], cpu.l[o], &cpu.acc[o * 128..o * 128 + 128]);
+            }
+        }
+    }
+    eprintln!("{:15} fmt {}/{} src32 {} kfix {} mismatches {bad} {}", label, f.kf, f.vf, src32,
+              kfix.map_or(0.0, |x| x), if bad == 0 { "ok" } else { "FAIL" });
     Ok(bad)
 }
 
@@ -6830,6 +6964,10 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
             fails += (bad > 0) as usize;
             eprintln!("{:5} fmt {kf}/{vf} prefill {label} mismatches {} {}", "attn_pf", bad, if bad == 0 { "ok" } else { "FAIL" });
         }
+        if (kf, vf) == (1, 1) {
+            fails += pf_pkfma_case(g, arena, &f, &pool_s, &tail_s, &bkv_s, false, None, "pkfma")?;
+            fails += pf_pkfma_case(g, arena, &f, &pool_s, &tail_s, &bkv_s, true, Some(4096.0), "pkfma-overflow")?;
+        }
         for (label, s32) in [("legacy", false), ("src32", true)] {
             let bad = commit_check(g, arena, &f, &pool_s, &bkv_s, (kf, vf), s32)?;
             fails += (bad > 0) as usize;
@@ -6958,6 +7096,9 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         let bad = pf_case(g, arena, &f, &pool_s, &tail_s, &bkv_s, false)?;
         fails += (bad > 0) as usize;
         eprintln!("{:5} kvarn fmt {nf} prefill mismatches {} {}", "attn_pf", bad, if bad == 0 { "ok" } else { "FAIL" });
+        if nf == 16 {
+            fails += pf_pkfma_case(g, arena, &f, &pool_s, &tail_s, &bkv_s, false, None, "pkfma")?;
+        }
         let bad = attn_verify_case(g, arena, &f, &pool_s, &tail_s, &bkv_s)?;
         fails += (bad > 0) as usize;
         eprintln!("{:5} kvarn fmt {nf} verify-shape mismatches {} {}", "attn3", bad, if bad == 0 { "ok" } else { "FAIL" });
