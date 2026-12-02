@@ -238,3 +238,24 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 - `cores/cherry-inkling2-vulkan/engine/src/selftest.rs` (quantization-aware `pf_ref`, `pf_i8qk_case` with 6-vs-5 + CPU bands, zero/large K edges, fmt 1/1 + KVarN 16; filter `kv`)
 - `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-063 entry)
 - no service, bundle or GPU benchmark touched in this pass
+
+## 2026-12-02 cherry prefill ctrl Fusion A adoption + conv sliding arm (gfx1030)
+
+- `records/2026-12-02_pf-ctrl-gf-post_attempt02.md` (new, refine; adopted)
+- `records/2026-12-02_pf-conv-slide_attempt01.md` (new, refine; inconclusive, default 0)
+- `index.md` (+2 lines), `deadends.md` (+1 Fusion B line)
+- `cores/cherry-inkling2-vulkan/README.md` (two knob rows)
+- `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-069 follow-up + L-070/L-071)
+- `cores/cherry-inkling2-vulkan/engine/src/engine.rs` (Fusion B removal, default-on toggle, conv-slide gate/dispatch/replay bit 22, 2 new tests)
+- `cores/cherry-inkling2-vulkan/engine/shaders/ctrl.comp` (modes 3/4 reverted)
+- `cores/cherry-inkling2-vulkan/engine/shaders/conv.comp` (SLIDE constant + `conv_slide`)
+- `cores/cherry-inkling2-vulkan/engine/shaders/gemm2_ctrl_down.comp` (deleted)
+- no service, bundle or GPU benchmark touched in this pass
+
+## 2026-12-02 cherry gu_q8 BSOA opt2 (gfx1030)
+
+- `records/2026-12-02_gu-bsoa-opt2_attempt01.md` (new, refine; inconclusive, GPU gates pending)
+- `index.md` (+1 line)
+- `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-072)
+- `cores/cherry-inkling2-vulkan/engine/shaders/gemm_mmq_gu_q8.comp` (IQ2 LDS codebooks, `g_d` hoist, dwordx2 `xpre_load`, call-site guards)
+- no engine, selftest, toggle, replay bit, VRAM or GPU benchmark change in this pass

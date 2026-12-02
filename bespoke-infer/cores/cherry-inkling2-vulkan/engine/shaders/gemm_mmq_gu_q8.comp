@@ -69,6 +69,14 @@ shared float Xsum[FMT == FMT_Q4_K ? BUF : 1u][FMT == FMT_Q4_K ? TN : 1u]; // sum
 shared uint  WT[FMT == FMT_IQ3_XXS ? 384u : 1u];
 shared uint SM[FMT == FMT_IQ3_XXS ? 256u :
                (FMT >= FMT_IQ2_XXS && FMT <= FMT_IQ2_S) ? 16u : 1u];
+// BSOA-only IQ2 codebooks: exact table extents from dq.glsl:25-29 (mirrors dq16.glsl:6-8).
+// Specialization-constant conditionals: fmt 9 keeps WT[384]+SM[256] and pays 8 B for these;
+// fmt 6/7/8 keep WT[1] and pay only their own grid (+ksigns) here.
+const bool  IQ2_LDS   = SOA == 2u && FMT >= FMT_IQ2_XXS && FMT <= FMT_IQ2_S;
+const uint  IQ2_GRID  = FMT == FMT_IQ2_XXS ? 512u : FMT == FMT_IQ2_XS ? 1024u : 2048u;
+const bool  IQ2_HASKS = FMT == FMT_IQ2_XXS || FMT == FMT_IQ2_XS;
+shared uint IQ2G [IQ2_LDS ? IQ2_GRID : 1u];                 // grid words, verbatim from p.tabs
+shared uint IQ2KS[IQ2_LDS && IQ2_HASKS ? 128u : 1u];        // T_KSIGNS, verbatim from p.tabs
 // v4: 2 * E2M1 nibble decode table (nib 0..15 -> { 0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12 }), zero branches
 shared int   FP4_LUT[FMT == FMT_NVFP4 ? 16u : 1u];
 // 256-K superblock bytes; IQ2 shortens the record. RWW stays odd to keep row banks distinct.
@@ -101,6 +109,7 @@ layout(push_constant, scalar) uniform P {
 
 uint g_n_tok, g_off, g_m0, g_t;
 uint g_r, g_h;
+float g_d;    // BSOA superblock scale, refreshed once per 8 K steps (see bsoa_load)
 uint64_t g_wbase;
 uint64_t g_dbase, g_qbase, g_abase;
 uint64_t g_xa[TN / 64u];    // x row address of this thread's staging slots (fixed over K)
@@ -396,12 +405,13 @@ void stage(uint k0, uint b) {
 // BSOA (SOA = 2, RAW = 0, fmt 6/7/8/9): the coalesced weight fields are loaded into registers BEFORE the dots
 // and decoded into the LDS tile AFTER them, so global latency overlaps the dot phase. Row bound is implicit:
 // boot asserts ff % 64 == 0 and main returns when m0 >= p.M, so all TM = 128 lanes map to valid rows here.
-void bsoa_load(uint k0, out uint qd, out uint aux, out uint dd) {
+void bsoa_load(uint k0, out uint qd, out uint aux, bool first) {
     uint kb = k0 >> 5u, sb = kb >> 3u;
     // tile64 BSOA: d [tile][sb][64], qs [tile][bi = kb][h][64] (u16 for IQ2_XXS, u32 otherwise),
     // extra [tile][bi = kb][64] (u32 fmt 6/9, u8 fmt 7, u16 fmt 8). The tile/rt/h terms of all
     // three addresses are hoisted into g_dbase / g_qbase / g_abase in main(); only sb/kb vary per K.
-    dd = uint(U16(g_dbase + uint64_t(sb * 128u)).v[0]);
+    if (first || (kb & 7u) == 0u)   // first prefetch has no cached g_d; later ones refresh at sb boundaries
+        g_d = unpackHalf2x16(uint(U16(g_dbase + uint64_t(sb * 128u)).v[0])).x;
     if (FMT == FMT_IQ2_XXS) {
         qd  = uint(U16(g_qbase + uint64_t(kb * 128u * BSOA_QW)).v[0]);
         aux = U32(g_abase + uint64_t(kb * 64u * BSOA_AW)).v[0];
@@ -418,27 +428,27 @@ void bsoa_load(uint k0, out uint qd, out uint aux, out uint dd) {
 }
 
 // Same FP expression tree as stage()'s matching branch: wp[k4] -> Wi[b][4h + k4][r].
-void bsoa_decode_w(uint b, uint qd, uint aux, uint dd) {
+void bsoa_decode_w(uint b, uint qd, uint aux) {
     uint r = g_r, h = g_h;   // hoisted in main() for the BSOA path
-    float d = unpackHalf2x16(dd).x;
+    float d = g_d;           // converted once per superblock by bsoa_load
     int wp[4];
     float wsc;
     if (FMT == FMT_IQ2_XXS) {
         wsc = d * (0.5 + float(aux >> 28u)) * 0.25;
         [[unroll]] for (uint l2 = 0u; l2 < 2u; ++l2) {
             uint gi = (qd >> (8u * l2)) & 255u;
-            uint sg = U32(p.tabs).v[T_KSIGNS + ((aux >> (7u * (2u * h + l2))) & 127u)];
-            wp[2u * l2]      = apply_sign_mask4_z(U32(p.tabs).v[T_IQ2XXS + 2u * gi],     SM[sg & 15u]);
-            wp[2u * l2 + 1u] = apply_sign_mask4_z(U32(p.tabs).v[T_IQ2XXS + 2u * gi + 1u], SM[sg >> 4u]);
+            uint sg = IQ2KS[(aux >> (7u * (2u * h + l2))) & 127u];
+            wp[2u * l2]      = apply_sign_mask4_z(IQ2G[2u * gi],     SM[sg & 15u]);
+            wp[2u * l2 + 1u] = apply_sign_mask4_z(IQ2G[2u * gi + 1u], SM[sg >> 4u]);
         }
     } else if (FMT == FMT_IQ2_XS) {
         wsc = d * (0.5 + float((aux >> (4u * h)) & 15u)) * 0.25;
         [[unroll]] for (uint l2 = 0u; l2 < 2u; ++l2) {
             uint q  = (qd >> (16u * l2)) & 0xFFFFu;
             uint gi = q & 511u;
-            uint sg = U32(p.tabs).v[T_KSIGNS + (q >> 9u)];
-            wp[2u * l2]      = apply_sign_mask4_z(U32(p.tabs).v[T_IQ2XS + 2u * gi],     SM[sg & 15u]);
-            wp[2u * l2 + 1u] = apply_sign_mask4_z(U32(p.tabs).v[T_IQ2XS + 2u * gi + 1u], SM[sg >> 4u]);
+            uint sg = IQ2KS[q >> 9u];
+            wp[2u * l2]      = apply_sign_mask4_z(IQ2G[2u * gi],     SM[sg & 15u]);
+            wp[2u * l2 + 1u] = apply_sign_mask4_z(IQ2G[2u * gi + 1u], SM[sg >> 4u]);
         }
     } else if (FMT == FMT_IQ2_S) {
         uint qs = qd & 0xFFFFu, sgs = qd >> 16u;
@@ -448,8 +458,8 @@ void bsoa_decode_w(uint b, uint qd, uint aux, uint dd) {
             uint l  = 2u * h + l2;
             uint gi = ((qs >> (8u * l2)) & 255u) | ((qh << (8u - 2u * l)) & 0x300u);
             uint sg = (sgs >> (8u * l2)) & 255u;
-            wp[2u * l2]      = apply_sign_mask4_z(U32(p.tabs).v[T_IQ2S + 2u * gi],     SM[sg & 15u]);
-            wp[2u * l2 + 1u] = apply_sign_mask4_z(U32(p.tabs).v[T_IQ2S + 2u * gi + 1u], SM[sg >> 4u]);
+            wp[2u * l2]      = apply_sign_mask4_z(IQ2G[2u * gi],     SM[sg & 15u]);
+            wp[2u * l2 + 1u] = apply_sign_mask4_z(IQ2G[2u * gi + 1u], SM[sg >> 4u]);
         }
     } else { // fmt 9, unchanged IQ3_XXS tree
         wsc = d * (0.5 + float(aux >> 28u)) * 0.5;
@@ -469,9 +479,11 @@ void xpre_load(uint k0, uint pass, out uint w0, out uint w1, out float dv) {
     uint t = gl_LocalInvocationID.x;
     uint part = t & 3u;
     uint64_t xb = g_xa[pass] + uint64_t(k0 >> 5u) * 40ul;
-    w0 = U32(xb + uint64_t(2u * part) * 4ul).v[0];
-    w1 = U32(xb + uint64_t(2u * part + 1u) * 4ul).v[0];
-    dv = g_xok[pass] ? F32(xb + 32ul).v[0] : 0.0;
+    uvec2 q = U64v(xb + uint64_t(8u * part)).v[0];   // one aligned dwordx2: w0 at +0, w1 at +4
+    w0 = q.x;
+    w1 = q.y;
+    dv = 0.0;
+    if (part == 0u && g_xok[pass]) dv = F32(xb + 32ul).v[0];   // only part 0 stores Xs
 }
 
 void xpre_commit(uint b, uint pass, uint w0, uint w1, float dv) {
@@ -661,11 +673,17 @@ void main() {
         }
     } else if (SOA == 2u) {
         // BSOA, one barrier/step: weight AND activation words prefetched a step ahead into registers.
-        barrier();       // publish WT / SM
-        uint qd, aux, dd;
+        if (IQ2_LDS) {
+            uint lo = FMT == FMT_IQ2_XXS ? T_IQ2XXS : FMT == FMT_IQ2_XS ? T_IQ2XS : T_IQ2S;
+            for (uint i = t; i < IQ2_GRID; i += 256u) IQ2G[i] = U32(p.tabs).v[lo + i];
+            if (IQ2_HASKS)
+                for (uint i = t; i < 128u; i += 256u) IQ2KS[i] = U32(p.tabs).v[T_KSIGNS + i];
+        }
+        barrier();       // publish WT / SM / IQ2G / IQ2KS
+        uint qd, aux;
         uint xw0[TN / 64u], xw1[TN / 64u];
         float xd[TN / 64u];
-        uint q0, a0, d0;
+        uint q0, a0;
         // tile64 BSOA bases: invariant over K and shared by all prefetch steps in this workgroup.
         g_r = g_t & (TM - 1u);
         g_h = g_t / TM;
@@ -675,15 +693,15 @@ void main() {
         g_dbase = g_wbase + uint64_t((tile * dmp * 64u + rt) * 2u);
         g_qbase = g_wbase + uint64_t(p.soa_a) + uint64_t((tile * dmp * 1024u + g_h * 64u + rt) * BSOA_QW);
         g_abase = g_wbase + uint64_t(p.soa_b) + uint64_t((tile * dmp * 512u + rt) * BSOA_AW);
-        bsoa_load(kb, q0, a0, d0);
-        bsoa_decode_w(0u, q0, a0, d0);
+        bsoa_load(kb, q0, a0, true);
+        bsoa_decode_w(0u, q0, a0);
         [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass) {
             uint w0, w1; float dv;
             xpre_load(kb, pass, w0, w1, dv);
             xpre_commit(0u, pass, w0, w1, dv);
         }
         if (kb + TK < end) {
-            bsoa_load(kb + TK, qd, aux, dd);
+            bsoa_load(kb + TK, qd, aux, false);
             [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass)
                 xpre_load(kb + TK, pass, xw0[pass], xw1[pass], xd[pass]);
         }
@@ -691,12 +709,12 @@ void main() {
         for (uint k0 = kb; k0 < end; k0 += TK) {
             uint b = uint(((k0 - kb) / TK) & 1u), nb = b ^ 1u;
             if (k0 + TK < end) {
-                bsoa_decode_w(nb, qd, aux, dd);
+                bsoa_decode_w(nb, qd, aux);
                 [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass)
                     xpre_commit(nb, pass, xw0[pass], xw1[pass], xd[pass]);
             }
             if (k0 + 2u * TK < end) {
-                bsoa_load(k0 + 2u * TK, qd, aux, dd);
+                bsoa_load(k0 + 2u * TK, qd, aux, false);
                 [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass)
                     xpre_load(k0 + 2u * TK, pass, xw0[pass], xw1[pass], xd[pass]);
             }
