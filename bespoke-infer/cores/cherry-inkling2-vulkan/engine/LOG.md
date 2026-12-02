@@ -3323,3 +3323,32 @@ build 0 warnings, `cargo test -p bespoke-cherry-inkling2` 16/16. No GPU command 
   `pkfma-overflow` report 0 mismatches under env=2. No default flipped; service untouched.
 - **Owner gate (unchanged):** greedy spec-check for arms 1/2, short/deep KL, vision corpus and paired
   ABBA. Add the kernel-kb record only after those gates pass; no speed or quality win claimed here.
+
+## L-061 · `CHERRY_ATTN_PF_F16=5`: packed-f16 PV accumulator in `attn_pf` (opt-in, owner GPU gate pending)
+
+- **Date:** 2026-12-02
+- **New arm:** strict `CHERRY_ATTN_PF_F16=0|1|2|5`, parsed once with `LazyLock` (trimmed); unset stays
+  FP32 (0) and the deploy default is unchanged. `attn_pf_f16_eff_word(5, 2) == 1`, so spec=2 verify
+  keeps the shipped arm-1 staging. Replay bit 28 (`ARM_ATTN_PF_PV16`) is keyed on
+  `pf_visit(k) && spec != 2 && arm == 5`; bit 23 remains PK-FMA's. `gpu.rs`'s shaderFloat16 gate now
+  rejects an explicit `=5` on hardware without the feature.
+- **Shader:** `attn_pf.comp` FP16=5 keeps the shipped `v_pk_fmac_f16` QK path (q scale / restore both
+  1.0) and accumulates each 16-key block's PV in a local `f16vec4 pa[8]`, promoted to the f32
+  `acc[8]` after the exact online-softmax rescale. No new LDS (`Ks16`/`Vs16` only), no push or grid
+  change, `pspec` stays 6 words; arms 0/1/2 keep their prior code paths.
+- **Selftest (`--filter kv`):** `pf_pv16_case` runs unconditionally when f16 is available (no env gate)
+  and compares arm 5 against arms 1 and 2 on wave32, fmt 1/1 and KVarN fmt 16; dm <= 2e-2,
+  dl <= 8e-2, rel_l2 <= 2e-2, 0 non-finite, plus a max_bias >= 0.05 fixture guard.
+- **Verification performed:** `glslc -O --target-env=vulkan1.3 -Iengine/shaders` +
+  `spirv-val --target-env vulkan1.3 --scalar-block-layout` on **99/99** `.comp`;
+  `cargo build --release --bin cherry-inkling2-vulkan` clean; `cargo test --release -p
+  bespoke-cherry-inkling2` **38/38 PASS** (strict `5` parse, `5 -> 1` spec clamp).
+  `MESA_SHADER_CACHE_DISABLE=1 CHERRY_ATTN_PF_F16=5 selftest --filter kv` on cherry: both `pv16`
+  lines report `mismatches 0 ok`; the filter still exits 1 on the same pre-existing QSA / attn3
+  verify-shape / f16 CPU-mirror failures documented in L-060, none of which dispatch arm 5.
+- **Note:** `--filter attn_pf` is not a registered selftest filter; the KV battery is `--filter kv`.
+- **Owner gate (unchanged):** cold-cache shaderstats (expect 128 VGPR, 0 spills, LDS 11,264 /
+  14,368 B for spec 7,7,7,7,5,0 and 16,16,7,7,5,0), greedy spec-check (`--widths 0,1,2,3,4,7`,
+  spec=2 bit-identical), short/deep KL <= 1.15x, paired ABBA (>= 2 ms at 4k, no other tag > 1 ms).
+  No speed or quality win is claimed; no default flipped; service untouched.
+  Kernel-kb record: `records/2026-12-02_attn-pf-pv16-f16_attempt01.md`.

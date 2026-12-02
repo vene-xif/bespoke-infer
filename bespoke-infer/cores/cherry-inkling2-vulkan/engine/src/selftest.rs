@@ -6108,6 +6108,58 @@ fn pf_pkfma_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice
     Ok(bad)
 }
 
+/// L-041 packed-f16 PV gate: arm 5 (shipped `v_pk_fmac_f16` QK plus a block-local f16 PV accumulator)
+/// against the two shipped arms 1 and 2, on the same wave32 pipeline shape. No env gate: the whole
+/// point is to validate the new spec word whenever f16 is available. `kfix` is kept for parity with
+/// the PK-FMA case although no PV fixture uses it yet.
+fn pf_pv16_case(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, tail_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, src32: bool, kfix: Option<f32>, label: &str) -> Result<usize> {
+    if !crate::engine::f16_supported() {
+        eprintln!("  {label}: f16 unsupported, skipped");
+        return Ok(0);
+    }
+    let one = pf_run(g, arena, f, pool_s, tail_s, bkv_s, src32, 1, kfix)?;
+    let two = pf_run(g, arena, f, pool_s, tail_s, bkv_s, src32, 2, kfix)?;
+    let five = pf_run(g, arena, f, pool_s, tail_s, bkv_s, src32, 5, kfix)?;
+    let cpu = pf_ref(f, &five, src32);
+    let mut bad = 0;
+    if cpu.max_bias < 0.05 {
+        bad += 1;
+        eprintln!("  {label}: bias degenerate (max {:.3})", cpu.max_bias);
+    }
+    if five.part.iter().chain(one.part.iter()).chain(two.part.iter()).any(|x| !x.is_finite()) {
+        bad += 1;
+        eprintln!("  {label}: non-finite partial");
+    }
+    for r in 0..3usize {
+        for gidx in 0..8usize {
+            for hj in 0..3usize {
+                let b = (r * 8 * 392 + gidx * 392) as usize;
+                let mut check = |name: &str, other: &PfSample| {
+                    let dm = (five.part[b + hj] - other.part[b + hj]).abs();
+                    let dl = (five.part[b + 3 + hj] - other.part[b + 3 + hj]).abs();
+                    let a = &five.part[b + 8 + hj * 128..b + 8 + hj * 128 + 128];
+                    let refa = &other.part[b + 8 + hj * 128..b + 8 + hj * 128 + 128];
+                    let num: f32 = a.iter().zip(refa.iter()).map(|(x, y)| (x - y) * (x - y)).sum();
+                    let den: f32 = refa.iter().map(|x| x * x).sum();
+                    let rel_l2 = (num / den.max(1e-12)).sqrt();
+                    let scale = if kfix.is_some() { five.part[b + hj].abs().max(five.part[b + 3 + hj].abs()).max(1.0) } else { 1.0 };
+                    if dm > 2e-2 * scale || dl > 8e-2 * scale || rel_l2 > 2e-2 {
+                        bad += 1;
+                        if bad < 12 {
+                            eprintln!("  {label} r{r} g{gidx} h{hj} vs {name}: dm {dm:.2e} dl {dl:.2e} rel_l2 {rel_l2:.2e}");
+                        }
+                    }
+                };
+                check("arm1", &one);
+                check("arm2", &two);
+            }
+        }
+    }
+    eprintln!("{:15} fmt {}/{} src32 {} kfix {} mismatches {bad} {}", label, f.kf, f.vf, src32,
+              kfix.map_or(0.0, |x| x), if bad == 0 { "ok" } else { "FAIL" });
+    Ok(bad)
+}
+
 /// kv_commit: the batch cells of a pass land byte-exact in the pool cells of their positions.
 /// `src32` = ROI #7: the f32 rows are the source (the batch cells are deliberately zeroed).
 fn commit_check(g: &Gpu, arena: &mut Arena, f: &Fix, pool_s: &crate::gpu::Slice, bkv_s: &crate::gpu::Slice, fmts: (u32, u32), src32: bool) -> Result<usize> {
@@ -6967,6 +7019,7 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         if (kf, vf) == (1, 1) {
             fails += pf_pkfma_case(g, arena, &f, &pool_s, &tail_s, &bkv_s, false, None, "pkfma")?;
             fails += pf_pkfma_case(g, arena, &f, &pool_s, &tail_s, &bkv_s, true, Some(4096.0), "pkfma-overflow")?;
+            fails += pf_pv16_case(g, arena, &f, &pool_s, &tail_s, &bkv_s, false, None, "pv16")?;
         }
         for (label, s32) in [("legacy", false), ("src32", true)] {
             let bad = commit_check(g, arena, &f, &pool_s, &bkv_s, (kf, vf), s32)?;
@@ -7098,6 +7151,7 @@ fn kv_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         eprintln!("{:5} kvarn fmt {nf} prefill mismatches {} {}", "attn_pf", bad, if bad == 0 { "ok" } else { "FAIL" });
         if nf == 16 {
             fails += pf_pkfma_case(g, arena, &f, &pool_s, &tail_s, &bkv_s, false, None, "pkfma")?;
+            fails += pf_pv16_case(g, arena, &f, &pool_s, &tail_s, &bkv_s, false, None, "pv16")?;
         }
         let bad = attn_verify_case(g, arena, &f, &pool_s, &tail_s, &bkv_s)?;
         fails += (bad > 0) as usize;

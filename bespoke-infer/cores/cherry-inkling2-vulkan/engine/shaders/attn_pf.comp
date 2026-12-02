@@ -29,7 +29,7 @@ layout(push_constant, scalar) uniform P {
 // 8-term f16 accumulator within range; the f32 promote multiplies back by an exact power of two.
 #define PKFMA_QSCALE 1.0
 #define PKFMA_RSCALE 1.0
-layout(constant_id = 4) const uint FP16 = 0u;   // 0=f32, 1=f32-acc dots, 2=packed-f16 QK (L-020a5)
+layout(constant_id = 4) const uint FP16 = 0u;   // 0=f32, 1=f32-acc dots, 2=packed-f16 QK, 5=packed-f16 QK + PV (L-041)
 // ROI #7: read the f32 k/v rows for in-batch keys instead of the f16 batch cells (only armed on plain
 // prefill; verify keeps the fmt-7 batch cells). id 5 does not collide with FP16 (id 4).
 layout(constant_id = 5) const uint SRC32 = 0u;
@@ -114,7 +114,7 @@ void main() {
         for (uint e = 0u; e < 8u; ++e) qv[e] = live ? V4(p.q + (uint64_t(r) * 3072u + (g * 3u + hj) * 128u + sl * 32u) * 4u).v[e] : vec4(0.0);
         // L-020a5: f16 mirror of q for the packed score dots (q is only in registers anyway)
         f16vec4 q16[8];
-        if (FP16 == 2u) for (uint e = 0u; e < 8u; ++e) q16[e] = f16vec4(qv[e] * PKFMA_QSCALE);
+        if (FP16 == 2u || FP16 == 5u) for (uint e = 0u; e < 8u; ++e) q16[e] = f16vec4(qv[e] * PKFMA_QSCALE);
         else if (FP16 != 0u) for (uint e = 0u; e < 8u; ++e) q16[e] = f16vec4(qv[e]);
         vec4 acc[8];
         for (uint e = 0u; e < 8u; ++e) acc[e] = vec4(0.0);
@@ -256,7 +256,7 @@ void main() {
                     float d = 0.0;
                     // Keys with kpos >= khi are staged as zeros, so the causal guard can stay outside
                     // the score dot without breaking the subgroup-uniform dot / shuffle sequence.
-                    if (FP16 == 2u) {
+                    if (FP16 == 2u || FP16 == 5u) {
                         f16vec4 d4 = f16vec4(0.0);
                         [[unroll]] for (uint e = 0u; e < 8u; ++e) d4 = fma(q16[e], Ks16[key][sl * 9u + e], d4);
                         d = (float(d4.x) + float(d4.y) + float(d4.z) + float(d4.w)) * PKFMA_RSCALE;
@@ -279,13 +279,38 @@ void main() {
                     l *= corr;
                     for (uint e = 0u; e < 8u; ++e) acc[e] *= corr;
                     m = m_blk;
-                    [[unroll]] for (uint key = 0u; key < KB; ++key) {
-                        uint kpos = kb + key;
-                        if (live && kpos >= lo && kpos <= pos) {
-                            float pp = exp2((sc[key] - m) * LOG2E);
-                            l += pp;
-                            if (FP16 != 0u) { for (uint e = 0u; e < 8u; ++e) acc[e] = fma(vec4(pp), vec4(Vs16[key][sl * 9u + e]), acc[e]); }
-                            else { for (uint e = 0u; e < 8u; ++e) acc[e] = fma(vec4(pp), Vs[key][sl * 9u + e], acc[e]); }
+                    if (FP16 == 5u) {
+                        // L-041: an f16 PV accumulator per 16-key block, promoted to the f32 acc
+                        // once (exact online-softmax rescale happens on acc, before this block).
+                        f16vec4 pa[8];
+                        for (uint e = 0u; e < 8u; ++e) pa[e] = f16vec4(0.0);
+                        [[unroll]] for (uint key = 0u; key < KB; ++key) {
+                            uint kpos = kb + key;
+                            if (live && kpos >= lo && kpos <= pos) {
+                                float pp = exp2((sc[key] - m) * LOG2E);
+                                l += pp;
+                                f16vec4 pf = f16vec4(pp);
+                                for (uint e = 0u; e < 8u; ++e) pa[e] = fma(pf, Vs16[key][sl * 9u + e], pa[e]);
+                            }
+                        }
+                        for (uint e = 0u; e < 8u; ++e) acc[e] += vec4(pa[e]);
+                    } else if (FP16 != 0u) {
+                        [[unroll]] for (uint key = 0u; key < KB; ++key) {
+                            uint kpos = kb + key;
+                            if (live && kpos >= lo && kpos <= pos) {
+                                float pp = exp2((sc[key] - m) * LOG2E);
+                                l += pp;
+                                for (uint e = 0u; e < 8u; ++e) acc[e] = fma(vec4(pp), vec4(Vs16[key][sl * 9u + e]), acc[e]);
+                            }
+                        }
+                    } else {
+                        [[unroll]] for (uint key = 0u; key < KB; ++key) {
+                            uint kpos = kb + key;
+                            if (live && kpos >= lo && kpos <= pos) {
+                                float pp = exp2((sc[key] - m) * LOG2E);
+                                l += pp;
+                                for (uint e = 0u; e < 8u; ++e) acc[e] = fma(vec4(pp), Vs[key][sl * 9u + e], acc[e]);
+                            }
                         }
                     }
                 }
