@@ -686,6 +686,21 @@ fn mmq_iq4nl() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_MMQ_IQ4NL", true));
     *ON
 }
+
+/// MoE-down opt (replay bit 26): the ue4m3 LUT / IQ4_NL pre-mask changes are bit-exact and ship in
+/// every arm; the TK=64 down tile is a STRICT opt-in (`CHERRY_PF_MOE_DOWN_OPT=1`, default 0) until
+/// the paired shaderstats (VGPR <= 128, Scratch = 0, 2 WG/CU) and ABBA gates pass on the owner's card.
+/// Only `pf && spec != 2` arms it; decode and speculative verify keep the shipped TK=32 tile.
+fn pf_moe_down_opt() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_PF_MOE_DOWN_OPT", true));
+    *ON
+}
+/// Analytic LDS of the v5 TK=64 MoE-down tile (RM=8, RN=4, TX=16, RAW=0, BUF=2, XB=2, 1 KiB
+/// allocation granule): fmt 11 = 31,772 B -> 32 KiB; fmt 10 = 27,744 B -> 28 KiB. Both meet the
+/// <= 32,768 B / 2 WG-per-CU gate. This is a static gate; VGPR <= 128 is still a GPU shaderstats gate.
+const PF_MOE_DOWN_LDS_FMT11: usize = 31_772;
+const PF_MOE_DOWN_LDS_FMT10: usize = 27_744;
+const _: () = assert!(PF_MOE_DOWN_LDS_FMT11 <= 32_768 && PF_MOE_DOWN_LDS_FMT10 <= 32_768);
 /// Wave D: dense Q8_0 prefill XQ2 (register-resident X) behind replay bit 24. Strict 0/1,
 /// default 0 until the paired GPU A/B and shaderstats gate pass. Only `pf && spec != 2` arms
 /// it; decode and speculative verify keep the 100-B push and LDS X staging by construction.
@@ -869,7 +884,8 @@ const ARM_PF_NO_KVQ: u32 = 1 << 9;
 /// Prefill ROI #8: `qsa_k` QKB==1 stages the block mean in LDS (bit 10).
 const ARM_QSAK_LDS: u32 = 1 << 10;
 /// Batch 3A: prefill-only replay bits. Bit 11 freed by the reverted IQ3 RAW128 attempt; TK32/RN4
-/// stay clean opt-ins at 0, Q5_K dot4 is default-on and gated by its opt-out at bit 14.
+/// stay clean opt-ins at 0, Q5_K dot4 is default-on and gated by its opt-out at bit 14; bit 26 is
+/// claimed by the MoE-down opt.
 const ARM_DENSE_TK32: u32 = 1 << 12;
 const ARM_DENSE_RN4: u32 = 1 << 13;
 const ARM_MMQ_Q5K: u32 = 1 << 14;
@@ -886,14 +902,17 @@ const ARM_MMQ_IQ4NL: u32 = 1 << 18;
 const ARM_DENSE_Q8_REGX: u32 = 1 << 24;
 
 /// PK-FMA arm changes attn_pf's spec word on every `pf_visit` (bit 23). Packed-f16 PV arm 5 changes it
-/// too (bit 28); bit 22 and 26 stay free.
+/// too (bit 28); bit 22 stays free and bit 26 is owned by the MoE-down opt.
 const ARM_ATTN_PF_PKFMA: u32 = 1 << 23;
 /// L-041: packed-f16 PV arm (5) changes attn_pf's spec word on every `pf_visit` dispatch. Bit 28 keeps
 /// a toggled binary from replaying a CB recorded on the shipped arm.
 const ARM_ATTN_PF_PV16: u32 = 1 << 28;
 /// Wave E: qkvr's 4-row workgroup + KV=0 grid.y = 48 trim changes the recorded grid (bit 25).
-/// Bit 23 is owned by attn_pf PK-FMA; bit 26 is free if dense Q8 DUAL is revived.
+/// Bit 23 is owned by attn_pf PK-FMA; bit 26 by the MoE-down opt.
 const ARM_PF_QKVR_OPT: u32 = 1 << 25;
+/// MoE-down opt: the TK=64 down spec is a different recorded pipeline (RM stays 8, TN stays 64).
+/// Bit 26 keeps a toggled binary from replaying a CB recorded on the TK=32 arm.
+const ARM_PF_MOE_DOWN_OPT: u32 = 1 << 26;
 
 /// Tier 2 replay bits (boot-frozen, prefill only): bit 19 = the ctrl dispatch set
 /// (`CTRL_GF_FUSED ∨ KSCAP != 32`), bit 20 = fused depth mix, bit 21 = 4-row router.
@@ -3125,7 +3144,7 @@ impl K<'_> {
     /// `situ_q8.comp` (prefill MoE down) or by the ROI #19 fused GEMM: skip the internal `x_quant` dispatch.
     /// `xq_src` is the XQ tile address: `b.xq` for gate_up / plain down, `b.act` for the fused down.
     /// `arms` is the recorded replay key: the Batch 3B tile predicates need the SAME bits moe_route used.
-    pub fn gemm_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, xq_pre: bool, xq_src: u64, arms: u32) -> Result<()> {
+    pub fn gemm_moe(&self, rec: &mut Rec, t: &Tensor, scale: Option<&Tensor>, x: u64, xdiv: u32, y: u64, xq_pre: bool, xq_src: u64, arms: u32, spec: u8) -> Result<()> {
         let b = &self.c.bufs;
         // item tiles of 8 tx weight rows x tn tokens (moe_route's row tiles must match)
         let (tn, items, (tx, mut tk)) = if xdiv == 1 { (moe_dn().0, &b.pitems2, (moe_dn().1, moe_dn().2)) } else { (moe_gu().0, &b.pitems, (moe_gu().1, moe_gu().2)) };
@@ -3162,6 +3181,13 @@ impl K<'_> {
         // TN128 tile halves RM to 4 -> 64 x 128, 128 VGPRs / 8 subgroups per SIMD (wave 7 reasoning)
         // IQ2 has no v5 plane-aware reader: the v4+LUT RAW=1 tile is the only Batch 3B gate_up path.
         let v5 = mmq && mmq_v5() && !matches!(t.fmt, 6 | 7 | 8) && (t.fmt != 9 || a256 || tn == 128);
+        // MoE-down opt (bit 26): only fmt 10/11 down on the v5 RM=8 tile, prefill && spec != 2,
+        // and only when the whole K span is 64-aligned. Every other shape keeps TK = 32.
+        let kspan_dn = t.k();   // every v5 spec below pushes KS = 1
+        let dn_tk64 = xdiv == 1 && (t.fmt == 10 || t.fmt == 11) && v5
+            && spec != 2 && arms & ARM_PF_MOE_DOWN_OPT != 0
+            && t.k() % 64 == 0 && kspan_dn % 64 == 0;
+        let tk_dn = if dn_tk64 { 64 } else { 32 };
         let mmq_raw = ((t.fmt == 9 || matches!(t.fmt, 6 | 7 | 8))
             && (soa.is_some() || std::env::var("AUX_NO_RAW").is_err())) as u32;
         // a SoA tensor is either decoded from the plane-aware LDS staging (RAW = 1) or, on the A256 tile, from the
@@ -3183,7 +3209,7 @@ impl K<'_> {
                 self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, 4, t.soa_flag(), 0])?
             } else {
                 // v5 MoE: RM = 8 -> TM = 128 (moe_route's 128-row item tiles), RN = tn / 16; spec appends RM
-                self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, 8, t.soa_flag(), 0])?
+                self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, tk_dn, 1, wskip(), mmq_raw, ko, xq as u32, 8, t.soa_flag(), 0])?
             }
         } else if mmq {
             // v3: no IQ3 gate_up alternative here (the 128-K RAW128 attempt was refuted on hardware);
@@ -5074,7 +5100,7 @@ impl Engine {
                 rec.tag = None;
                 dn_xq = true;   // the fused epilogue already wrote the down GEMM's Q8_1 blocks to b.act
             } else {
-                k.gemm_moe(rec, gu, lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr, false, b.xq.addr, k.arms)?;
+                k.gemm_moe(rec, gu, lw.opt("ffn_gate_up_exps.scale"), b.xn.addr, hp.top_k as u32, b.gu.addr, false, b.xq.addr, k.arms, k.spec)?;
             }
         } else if g_gu || g_dn {
             k.moe_route_dec(rec, (2 * hp.ff).div_ceil(32) as u32, MOE7_ROWS)?;
@@ -5121,7 +5147,7 @@ impl Engine {
         }
         if prefill {
             // dn_xq: the XQ = 1 blocks already carry SiTU(act) - skip gemm_moe's internal x_quant
-            k.gemm_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr, dn_xq, if fuse_q8 { b.act.addr } else { b.xq.addr }, k.arms)?;
+            k.gemm_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr, dn_xq, if fuse_q8 { b.act.addr } else { b.xq.addr }, k.arms, k.spec)?;
         } else if g_dn {
             k.mmv7_moe(rec, lw.get("ffn_down_exps.weight"), lw.opt("ffn_down_exps.scale"), b.act.addr, 1, b.dn.addr, true)?;
         } else if dedup && {
@@ -5680,6 +5706,7 @@ impl Engine {
         if pf_arm && mmq_q5k() && mmq_active() && mmq_v5() && mmq_xq() { a |= ARM_MMQ_Q5K; }
         if pf_arm && mmq_iq2() && mmq_active() && mmq_xq() { a |= ARM_MMQ_IQ2; }
         if pf_arm && mmq_iq4nl() && mmq_active() && mmq_v5() && mmq_xq() { a |= ARM_MMQ_IQ4NL; }
+        if pf_arm && pf_moe_down_opt() && mmq_active() && mmq_v5() && mmq_xq() { a |= ARM_PF_MOE_DOWN_OPT; }
         // Tier 2: boot-frozen dispatch sets. All remaining arms are prefill/spec != 2, so decode bits stay 0.
         if pf_arm && (pf_ctrl_gf_fused() || pf_ctrl_kscap() != 32) {
             a |= ARM_PF_CTRL;

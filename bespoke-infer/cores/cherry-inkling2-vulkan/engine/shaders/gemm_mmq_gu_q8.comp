@@ -308,6 +308,9 @@ void stage(uint k0, uint b) {
             bool soa8 = RAW != 0u && SOA != 0u && FMT == FMT_IQ2_S;
             uint base = RAW != 0u ? (SOA != 0u ? 4u : o + 2u) : 2u;
             float d = RAW != 0u ? unpackHalf2x16(rb16(r, SOA != 0u ? 0u : o)).x : f16_at(blk);
+            // IQ2_XXS reads the SAME aux word for every sign group l and for the scale: hoist it
+            // out of both loops instead of re-reading it once per l2 and once more after the loop.
+            uint aux1 = FMT == FMT_IQ2_XXS ? iq2_rd32(blk, r, base + 8u * ib + 4u) : 0u;
             [[unroll]] for (uint l2 = 0u; l2 < 2u; ++l2) {
                 uint l = 2u * h + l2;
                 uint g0, g1, sg;
@@ -327,7 +330,6 @@ void stage(uint k0, uint b) {
                     g1 = U32(p.tabs).v[T_IQ2XS + 2u * gi + 1u];
                 } else {
                     uint aoff = base + 8u * ib;
-                    uint aux1 = iq2_rd32(blk, r, aoff + 4u);
                     sg = U32(p.tabs).v[T_KSIGNS + ((aux1 >> (7u * l)) & 127u)];
                     uint gi = iq2_rd8(blk, r, aoff + l);
                     g0 = U32(p.tabs).v[T_IQ2XXS + 2u * gi];
@@ -337,7 +339,6 @@ void stage(uint k0, uint b) {
                 wp[2u * l2 + 1u] = apply_sign_mask4_z(g1, SM[sg >> 4u]);
             }
             if (FMT == FMT_IQ2_XXS) {
-                uint aux1 = iq2_rd32(blk, r, base + 8u * ib + 4u);
                 wsc = d * (0.5 + float(aux1 >> 28u)) * 0.25;   // ONE scale per 32 weights
             } else {
                 uint sc = FMT == FMT_IQ2_S

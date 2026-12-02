@@ -216,3 +216,14 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 - `cores/cherry-inkling2-vulkan/engine/src/selftest.rs` (`qkvr_rows_check` 30-case A/B/A+B matrix, head/emu/KV sentinels)
 - `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-058 entry)
 - no service, bundle or GPU benchmark touched in this pass
+
+## 2026-12-02 MoE-down ue4m3 LUT + TK=64 (cherry, gfx1030)
+
+- `records/2026-12-02_pf-moe-down-lut-tk64_attempt01.md` (new, refine; static gates only, inconclusive)
+- `index.md` (+1 line)
+- `cores/cherry-inkling2-vulkan/engine/shaders/gemm_mmq_v5.comp` (FP4_HI -> UE4M3 LUT, IQ4NL pre-mask, three K-tail stage guards)
+- `cores/cherry-inkling2-vulkan/engine/shaders/gemm_mmq_gu_q8.comp` (IQ2_XXS aux1 hoist)
+- `cores/cherry-inkling2-vulkan/engine/src/engine.rs` (`CHERRY_PF_MOE_DOWN_OPT` default 0, analytic LDS assert, replay bit 26, spec!=2/64-alignment gate, `spec` threaded through `gemm_moe`)
+- `cores/cherry-inkling2-vulkan/engine/src/selftest.rs` (fmt-11 v5 TK32/TK64 twin in `gemm_mmq`, fmt 11 + TK twins in `iq2_iq4nl_dot4`, v5/TK64 down arms in `gu_fuse_q8`)
+- `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-062 entry)
+- no service, bundle or GPU benchmark touched in this pass

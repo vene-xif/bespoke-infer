@@ -199,6 +199,8 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
     let mut tk32_seen = false;
     let mut rn4_seen = false;
     let mut regx_dense_name: Option<String> = None;
+    let mut moe_tk32_control: std::collections::HashMap<u32, Vec<f32>> = std::collections::HashMap::new();
+    let mut moe_tk64_seen = false;
     let regx_o_name = model.gguf.tensors.iter()
         .find(|(n, i)| fmt_of(i.ty).is_ok_and(|f| f == 2) && i.dims.len() == 2 && i.dims[0] == 3072 && !n.contains("token_embd"))
         .map(|(n, _)| n.clone());
@@ -226,10 +228,10 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
         (4, false, 0, 8, 64, 4), (4, false, 0, 8, 32, 4),
         (4, false, 0, 4, 64, 4), (4, false, 0, 4, 32, 4),
         (9, true, 1, 4, 32, 0), (9, true, 0, 4, 32, 0),
-        (9, true, 0, 4, 32, 4), (11, true, 0, 4, 32, 8), (9, true, 1, 8, 32, 0),
+        (9, true, 0, 4, 32, 4), (11, true, 0, 4, 32, 8), (11, true, 0, 4, 64, 8), (9, true, 1, 8, 32, 0),
     ] {
-        // v5: dense RM=4, all four TK/RN tiles; MoE RM=8 RN=4 on NVFP4, RM=4 RN=4 A256 (TK=64,
-        // RAW=0), and the IQ3 RAW=1 v4+LUT tiles. fmt 4 has no v4 arm: only gemm2 + v5 are dispatched.
+        // v5: dense RM=4, all four TK/RN tiles; MoE RM=8 RN=4 on NVFP4 (TK=32/64 twins), RM=4 RN=4
+        // A256 (TK=64, RAW=0), and the IQ3 RAW=1 v4+LUT tiles. fmt 4 has no v4 arm: only gemm2 + v5.
         let v5 = rm_v5 != 0;
         let a256 = expert && rm_v5 == 4;
         let tn = (rn * 16) as usize;   // tile width: the MoE item split
@@ -403,6 +405,8 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
         }
         if v5 {
             let got = y_v5.read::<f32>(0, yr);
+            if fmt == 11 && expert && rm_v5 == 8 && tk == 32 { moe_tk32_control.insert(fmt, got.clone()); }
+            if fmt == 11 && expert && rm_v5 == 8 && tk == 64 { moe_tk64_seen = true; }
             if !expert {
                 tk32_seen |= tk == 32;
                 rn4_seen |= rn == 4;
@@ -412,6 +416,11 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
             let (rel, bad) = rel_l2(&got, &want);
             let tile_diffs = if !expert && !(tk == 64 && rn == 8) {
                 let ctrl = v5_control.get(&fmt).expect("dense v5 control TK64/RN8 must run first");
+                got.iter().zip(ctrl).filter(|(a, b)| a.to_bits() != b.to_bits()).count()
+            } else if fmt == 11 && expert && rm_v5 == 8 && tk == 64 {
+                // Non-vacuous fmt-11 v5 gate: the shipped TK=64 down tile must be bit-identical to
+                // the TK=32 control on the SAME weights/activations, not just relL2-close to gemm2.
+                let ctrl = moe_tk32_control.get(&fmt).expect("fmt 11 MoE v5 TK32 control must run first");
                 got.iter().zip(ctrl).filter(|(a, b)| a.to_bits() != b.to_bits()).count()
             } else { 0 };
             let ok = bad == 0 && rel <= 1.0e-2 && tile_diffs == 0;
@@ -470,6 +479,7 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
     }
     ensure!(regx_seen, "gemm_mmq REGX matrix collapsed: no dense Q8_0 twin ran");
     ensure!(tk32_seen && rn4_seen, "gemm_mmq dense v5 matrix collapsed: TK32 seen {tk32_seen}, RN4 seen {rn4_seen}");
+    ensure!(moe_tk64_seen, "gemm_mmq fmt 11 MoE v5 TK=64 case collapsed: no bit-exact twin ran");
     Ok(fails)
 }
 
@@ -1538,11 +1548,12 @@ fn q5k_dot4_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice) -> Result<usize
     Ok(fails)
 }
 
-/// Batch 3B byte-level dot4 oracle (`--filter iq2_iq4nl_dot4`). Real GGUF expert tensors are decoded by
-/// FP32 `gemm2` (dq.glsl's dequant math) and by the dot4 pipelines: IQ2 fmt 6/7/8 on gemm_mmq's RAW=1
-/// v4+LUT tile (canonical GGUF bytes and `model::soa_repack` planes), IQ4_NL fmt 10 on gemm_mmq_v5's
-/// 16-entry LUT. Every arm is checked at relL2 <= 1e-2 with 0 nonfinite; the wave32 twins of the same
-/// pipeline must be bit-identical to wave64. No engine toggle is needed: the pipelines are dispatched
+/// Batch 3B / MoE-down byte-level dot4 oracle (`--filter iq2_iq4nl_dot4`). Real GGUF expert tensors
+/// are decoded by FP32 `gemm2` (dq.glsl's dequant math) and by the dot4 pipelines: IQ2 fmt 6/7/8 on
+/// gemm_mmq's RAW=1 v4+LUT tile (canonical GGUF bytes and `model::soa_repack` planes) and IQ4_NL fmt 10 /
+/// NVFP4 fmt 11 on gemm_mmq_v5's 16-entry / ue4m3 LUT tiles. Every arm is checked at relL2 <= 1e-2 with
+/// 0 nonfinite; the v5 down formats additionally require the TK=64 twin to be bit-identical to TK=32,
+/// and wave32 twins must be bit-identical to wave64. No engine toggle is needed: pipelines are dispatched
 /// directly with XQ = 1 activations from x_quant.comp.
 fn iq2_iq4nl_dot4_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Result<usize> {
     let mut seed = 0x2B3B_5EED_A17E_D0B4u64;
@@ -1557,8 +1568,8 @@ fn iq2_iq4nl_dot4_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &M
         }
         ((num / den.max(1e-12)).sqrt(), bad)
     };
-    for fmt in [6u32, 7, 8, 10] {
-        let suffix = if fmt == 10 { "ffn_down_exps.weight" } else { "ffn_gate_up_exps.weight" };
+    for fmt in [6u32, 7, 8, 10, 11] {
+        let suffix = if fmt == 10 || fmt == 11 { "ffn_down_exps.weight" } else { "ffn_gate_up_exps.weight" };
         let mut names: Vec<String> = model.gguf.tensors.keys()
             .filter(|n| n.ends_with(suffix) && fmt_of(model.gguf.info(n).unwrap().ty).is_ok_and(|f| f == fmt))
             .cloned().collect();
@@ -1568,7 +1579,7 @@ fn iq2_iq4nl_dot4_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &M
         let info = model.gguf.info(name)?.clone();
         let (k, total_rows) = (info.dims[0], info.dims[1]);
         ensure!(info.dims.len() == 3 && k % 32 == 0, "iq2_iq4nl_dot4: {name} is not a 32-aligned expert tensor");
-        if fmt != 10 { ensure!(k % 256 == 0, "iq2_iq4nl_dot4: IQ2 {name} needs K % 256 == 0"); }
+        if fmt != 10 && fmt != 11 { ensure!(k % 256 == 0, "iq2_iq4nl_dot4: IQ2 {name} needs K % 256 == 0"); }
         let rows = total_rows.min(128);
         let rb = info.row_bytes();
         let eb = rb * rows;
@@ -1578,8 +1589,8 @@ fn iq2_iq4nl_dot4_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &M
         let wc = arena.alloc(g, nex * eb + 64)?;
         wc.write(0, &all[..nex * eb]);
 
-        // SoA is a property of the gate_up IQ2 tensors only (model::soa_layout); IQ4_NL has no planes.
-        let soa_p = if fmt != 10 {
+        // SoA is a property of the gate_up IQ2 tensors only (model::soa_layout); down fmts 10/11 have no planes.
+        let soa_p = if fmt != 10 && fmt != 11 {
             crate::model::soa_repack(fmt, &[k, rows, nex], &all[..nex * eb])
         } else { None };
         let (ws, sp) = if let Some((sp, bytes, per)) = soa_p {
@@ -1588,7 +1599,7 @@ fn iq2_iq4nl_dot4_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &M
             ws.write(0, &bytes);
             (Some(ws), Some(sp))
         } else {
-            if fmt != 10 { eprintln!("iq2_iq4nl_dot4 fmt {fmt} {name}: not exactly repackable (SoA arm skipped)"); }
+            if fmt != 10 && fmt != 11 { eprintln!("iq2_iq4nl_dot4 fmt {fmt} {name}: not exactly repackable (SoA arm skipped)"); }
             (None, None)
         };
 
@@ -1638,6 +1649,8 @@ fn iq2_iq4nl_dot4_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &M
         let y_s = mk_out()?;
         let y_cw = mk_out()?;
         let y_sw = mk_out()?;
+        let y_t64 = mk_out()?;
+        let y_t64w = mk_out()?;
         let w32 = g.supports_w32();
 
         let mut rec = Rec::new(g, false)?;
@@ -1650,14 +1663,22 @@ fn iq2_iq4nl_dot4_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &M
         // (label, kernel, spec, weight address, SoA, activation address, output address, wave32)
         let mut arms: Vec<(&'static str, &'static str, Vec<u32>, u64, Option<crate::model::Soa>, u64, u64, bool)> = Vec::new();
         arms.push(("gemm2", "gemm2", vec![fmt, 1, 16, 4, 16, 1, 0, 0, 8, 1, 0, 1], wc.addr, None, x.addr, y_ref.addr, false));
-        let kern = if fmt == 10 { "gemm_mmq_v5" } else { "gemm_mmq" };
-        let mut spec = if fmt == 10 {
+        let v5 = fmt == 10 || fmt == 11;
+        let kern = if v5 { "gemm_mmq_v5" } else { "gemm_mmq" };
+        let mut spec = if v5 {
             vec![fmt, 1, 16, 4, 32, 1, 1, 0, 0, 1, 8, 0]
         } else {
             vec![fmt, 1, 16, 4, 32, 1, 1, 1, 0, 1]
         };
         arms.push((kern, kern, spec.clone(), wc.addr, None, xq.addr, y_c.addr, false));
         if w32 { arms.push((kern, kern, spec.clone(), wc.addr, None, xq.addr, y_cw.addr, true)); }
+        // MoE-down opt: the TK=64 twin of the shipped v5 down tile must be bit-exact to TK=32.
+        if v5 {
+            let mut spec64 = spec.clone();
+            spec64[4] = 64;
+            arms.push(("mmq v5 tk64", kern, spec64.clone(), wc.addr, None, xq.addr, y_t64.addr, false));
+            if w32 { arms.push(("mmq v5 tk64 w32", kern, spec64, wc.addr, None, xq.addr, y_t64w.addr, true)); }
+        }
         if let (Some(ws), Some(sp)) = (&ws, sp) {
             spec.push(1);   // constant_id 10: SOA (v4's 11th word)
             arms.push(("mmq SoA", kern, spec.clone(), ws.addr, Some(sp), xq.addr, y_s.addr, false));
@@ -1703,6 +1724,23 @@ fn iq2_iq4nl_dot4_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &M
                 let ok = diffs == 0 && bad == 0;
                 fails += !ok as usize;
                 eprintln!("iq2_iq4nl_dot4 fmt {fmt:2} {name:34} {label:8}:           {diffs} bit-diffs {bad} nonfinite {}", if ok { "ok" } else { "FAIL" });
+            }
+        }
+        if v5 {
+            let a = y_t64.read::<f32>(0, yr);
+            let b = y_c.read::<f32>(0, yr);
+            let diffs = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            let bad = a.iter().chain(&b).filter(|v| !v.is_finite()).count();
+            let ok = diffs == 0 && bad == 0;
+            fails += !ok as usize;
+            eprintln!("iq2_iq4nl_dot4 fmt {fmt:2} {name:34} v5 TK64:       {diffs} bit-diffs vs TK32, {bad} nonfinite {}", if ok { "ok" } else { "FAIL" });
+            if w32 {
+                let a = y_t64w.read::<f32>(0, yr);
+                let diffs = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                let bad = a.iter().chain(&b).filter(|v| !v.is_finite()).count();
+                let ok = diffs == 0 && bad == 0;
+                fails += !ok as usize;
+                eprintln!("iq2_iq4nl_dot4 fmt {fmt:2} {name:34} v5 TK64 w32:   {diffs} bit-diffs vs TK64, {bad} nonfinite {}", if ok { "ok" } else { "FAIL" });
             }
         }
     }
@@ -8917,8 +8955,8 @@ fn qkvr_rows_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
 /// byte, the whole `gemm_mmq(gate_up) -> situ_q8` chain over the SAME XQ input. IQ3_XXS (fmt 9) and IQ2_S
 /// (fmt 8, `blk.1`) both run: two experts x (one full 64-token item + one 32-token partial) exercise the
 /// full and partial list items; canonical and SoA gate_up weights and wave64/wave32 pipes run the same
-/// comparison. Both Q8_1 byte streams then feed the shipped down GEMM (NVFP4 v4 / IQ4_NL v5), whose f32
-/// outputs must be bit-identical.
+/// comparison. Both Q8_1 byte streams then feed the shipped down GEMM (NVFP4 / IQ4_NL on v5 RM=8),
+/// whose f32 outputs must be bit-identical; the v5 TK=64 down twin must also match the TK=32 bits.
 fn gu_fuse_q8_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Result<usize> {
     let mut fails = 0usize;
     for fmt_gu in [9u32, 8] {
@@ -9024,12 +9062,15 @@ fn gu_fuse_q8_one(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model, 
             let pipe = |name, spec: &[u32]| if w32 { g.pipe_w32(name, spec) } else { g.pipe(name, spec) };
             let mut spec = vec![fmt_gu, 1, 16, 4, 32, 1, 1, 1, 0, 1];
             spec.push(soa.is_some() as u32);
-            // IQ4_NL down has no v4 tile: it rides gemm_mmq_v5's RM = 8 dot4 record.
-            let (dn_kernel, spec_dn) = if fmt_dn == 10 {
+            // fmt 10 (IQ4_NL) and fmt 11 (NVFP4) down ride gemm_mmq_v5's RM = 8 dot4 record - the
+            // shipped tile. The TK=64 twin uses the same push/grid (RM and TN are unchanged).
+            let (dn_kernel, spec_dn32) = if fmt_dn == 10 || fmt_dn == 11 {
                 ("gemm_mmq_v5", vec![fmt_dn, 1, 16, 4, 32, 1, 1, 0, 0, 1, 8, 0u32, 0])
             } else {
                 ("gemm_mmq", vec![fmt_dn, 1, 16, 4, 32, 1, 1, (fmt_dn == 9) as u32, 0, 1, 0u32])
             };
+            let mut spec_dn64 = spec_dn32.clone();
+            spec_dn64[4] = 64;
             let gu_ref = arena.alloc(g, NPAIR * rows * 4 + 64)?;
             gu_ref.write(0, &vec![0f32; NPAIR * rows]);
             let xq_ref = arena.alloc(g, gu_bytes + 64)?;
@@ -9040,6 +9081,10 @@ fn gu_fuse_q8_one(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model, 
             dn_ref.write(0, &vec![0f32; dn_words]);
             let dn_fused = arena.alloc(g, dn_words * 4 + 64)?;
             dn_fused.write(0, &vec![0f32; dn_words]);
+            let dn_t64 = arena.alloc(g, dn_words * 4 + 64)?;
+            dn_t64.write(0, &vec![0f32; dn_words]);
+            let dn_t64f = arena.alloc(g, dn_words * 4 + 64)?;
+            dn_t64f.write(0, &vec![0f32; dn_words]);
 
             let mut rec = Rec::new(g, false)?;
             rec.begin(g, false)?;
@@ -9071,14 +9116,17 @@ fn gu_fuse_q8_one(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model, 
             assert_eq!(push.0.len(), 124, "gu_fuse_q8 push layout");
             rec.dispatch_indirect(g, &pf, &push, &ib.sub(4, 12));
             // Both byte streams must drive the shipped down GEMM identically.
-            let pd = pipe(dn_kernel, &spec_dn)?;
+            let pd32 = pipe(dn_kernel, &spec_dn32)?;
+            let pd64 = pipe(dn_kernel, &spec_dn64)?;
             let down_push = |xq: u64, out: u64| Push::new()
                 .p(dw.addr).p(xq).p(out).p(tick.addr).p(idn.addr).p(ibd.addr)
                 .p(scale.addr).p(tabs.addr)
                 .u(drb as u32).u(ff as u32).u(D as u32).u(0)
                 .u(ff as u32).u(D as u32).u(deb as u32).u(1).u(0).soa(None);
-            rec.dispatch_indirect(g, &pd, &down_push(xq_ref.addr, dn_ref.addr), &ibd.sub(4, 12));
-            rec.dispatch_indirect(g, &pd, &down_push(xq_fused.addr, dn_fused.addr), &ibd.sub(4, 12));
+            rec.dispatch_indirect(g, &pd32, &down_push(xq_ref.addr, dn_ref.addr), &ibd.sub(4, 12));
+            rec.dispatch_indirect(g, &pd32, &down_push(xq_fused.addr, dn_fused.addr), &ibd.sub(4, 12));
+            rec.dispatch_indirect(g, &pd64, &down_push(xq_ref.addr, dn_t64.addr), &ibd.sub(4, 12));
+            rec.dispatch_indirect(g, &pd64, &down_push(xq_fused.addr, dn_t64f.addr), &ibd.sub(4, 12));
             rec.end(g)?;
             let f = g.fence()?;
             gpu::submit(g, g.cq, rec.cb, f)?;
@@ -9102,6 +9150,17 @@ fn gu_fuse_q8_one(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model, 
             fails += !ok_d as usize;
             eprintln!("gu_fuse_q8 fmt {fmt_gu} down {layout} w32={w32}: {bad} bit diffs, {nz_d}/{dn_words} nonzero {}",
                 if ok_d { "ok" } else { "FAIL" });
+            // MoE-down opt: both TK=64 outputs must match the TK=32 reference bit for bit.
+            for (label, out) in [("ref", &dn_t64), ("fused", &dn_t64f)] {
+                let a = dn_ref.read::<f32>(0, dn_words);
+                let b = out.read::<f32>(0, dn_words);
+                let diffs = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                let nz = b.iter().filter(|&&x| x != 0.0).count();
+                let ok = diffs == 0 && nz >= dn_words / 4;
+                fails += !ok as usize;
+                eprintln!("gu_fuse_q8 fmt {fmt_gu} down TK64 {label} {layout} w32={w32}: {diffs} bit diffs, {nz}/{dn_words} nonzero {}",
+                    if ok { "ok" } else { "FAIL" });
+            }
         }
     }
     ensure!(cases >= 2, "gu_fuse_q8: both canonical and SoA cases must run");

@@ -49,12 +49,13 @@ shared float Xsum[MIN_TERM ? BUF : 1u][MIN_TERM ? NK * TN : 1u];
 shared uint  WT[FMT == FMT_IQ3_XXS ? 384u : 1u];
 // Two pre-expanded byte masks per 8-weight IQ3 sign group.
 shared uint  SM[FMT == FMT_IQ3_XXS ? 256u : 1u];
-// Each table maps byte b to {low-nibble value, high-nibble value} in the low 16 bits.
-// LO indexes the first byte of a pair; HI indexes the second.
+// FP4_LO indexes a byte and packs {low-nibble value, high-nibble value} in its low 16 bits.
+// UE4M3 is the GPU-evaluated ue4m3 scale table; it replaces the byte-identical FP4_HI mirror
+// at zero net LDS so the hot scale decode has no exp2/branch (RADV may not match host powi).
 shared int   FP4_LO[FMT == FMT_NVFP4 ? 256u : 1u];
-shared int   FP4_HI[FMT == FMT_NVFP4 ? 256u : 1u];
+shared float UE4M3[FMT == FMT_NVFP4 ? 256u : 1u];
 // IQ4_NL: exact signed-i8 codebook from p.tabs (T_IQ4NL, 16 f32 words), never a GLSL const array.
-shared int   IQ4NL[FMT == FMT_IQ4_NL ? 16u : 1u];
+shared uint  IQ4NL[FMT == FMT_IQ4_NL ? 16u : 1u];
 
 const uint SBB = 98u;
 const uint RWW = ((SBB + 2u + 3u) / 4u) | 1u;
@@ -110,7 +111,7 @@ int fp4_value(uint x) {
 int fp4_packed4(uint q, uint pair) {
     uint sh = 16u * pair;
     uint b0 = (q >> sh) & 255u, b1 = (q >> (sh + 8u)) & 255u;
-    return FP4_LO[b0] | (FP4_HI[b1] << 16);
+    return FP4_LO[b0] | (FP4_LO[b1] << 16);
 }
 
 uvec2 permute_fp4_x(uint q0, uint q1) {
@@ -284,7 +285,7 @@ void stage32(uint k0, uint b, uint blk32) {
             uint h = t & 1u;
             uint s = 2u * (kb & 1u) + h;
             uint64_t blk = blk_row + uint64_t(g_m0 + r) * p.row_bytes + uint64_t(kb >> 1u) * 36u;
-            Ws[b][2u * blk32 + h][r] = ue4m3(b8(blk + s));
+            Ws[b][2u * blk32 + h][r] = UE4M3[b8(blk + s)];
             uint64_t q = blk + 4u + uint64_t(s) * 8u;
             uint q0 = U32(q).v[0], q1 = U32(q + 4u).v[0];
             Wi[b][8u * blk32 + 4u * h][r] = fp4_packed4(q0, 0u);
@@ -312,10 +313,10 @@ void stage32(uint k0, uint b, uint blk32) {
                         // Mask each signed i8 to a byte BEFORE packing: sign-extended ints would OR
                         // their 0xFF high bytes into their neighbours (e.g. -127 | (-104 << 8)).
                         uint sh = hh == 0u ? 0u : 4u;
-                        uint b0 = uint(IQ4NL[(v >> sh) & 15u]) & 255u;
-                        uint b1 = uint(IQ4NL[(v >> (8u + sh)) & 15u]) & 255u;
-                        uint b2 = uint(IQ4NL[(v >> (16u + sh)) & 15u]) & 255u;
-                        uint b3 = uint(IQ4NL[(v >> (24u + sh)) & 15u]) & 255u;
+                        uint b0 = IQ4NL[(v >> sh) & 15u];
+                        uint b1 = IQ4NL[(v >> (8u + sh)) & 15u];
+                        uint b2 = IQ4NL[(v >> (16u + sh)) & 15u];
+                        uint b3 = IQ4NL[(v >> (24u + sh)) & 15u];
                         wp[k4] = int(b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
                     }
                 } else if (FMT == FMT_Q4_K) {
@@ -597,10 +598,10 @@ void main() {
     if (FMT == FMT_NVFP4 && t < 256u) {
         uint lo = fp4_value(t & 15u), hi = fp4_value(t >> 4u);
         FP4_LO[t] = int((uint(lo) & 255u) | ((uint(hi) & 255u) << 8u));
-        FP4_HI[t] = FP4_LO[t];
+        UE4M3[t] = ue4m3(t);
     }
     if (FMT == FMT_IQ4_NL && t < 16u)
-        IQ4NL[t] = int(uintBitsToFloat(U32(p.tabs).v[T_IQ4NL + t]));
+        IQ4NL[t] = uint(int(uintBitsToFloat(U32(p.tabs).v[T_IQ4NL + t]))) & 255u;
     if (RAW != 0u) raw_load(kb >> 8u);
     for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < RN; ++j) g_acc[i][j] = 0.0;
     uint end = kb + kspan;
