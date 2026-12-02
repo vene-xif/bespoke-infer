@@ -1140,4 +1140,16 @@ mod push_layout {
         assert_eq!(pre.0.len(), 112, "prefill push: acc then soa_a/b/c");
         assert_eq!((at(&pre, 100), at(&pre, 104), at(&pre, 108)), (0x1111, 0x2222, 0x3333));
     }
+
+    /// Wave D: gemm_mmq_v5's REGX push puts xq2 immediately after soa_c; a shift would turn the
+    /// register-X path into a GPUVM fault rather than a wrong answer.
+    #[test]
+    fn regx_xq2_sits_after_soa_c() {
+        let s = Some(Soa { a: 0x1111, b: 0x2222, c: 0x3333 });
+        let p = Push::new().p(0).p(0).p(0).p(0).p(0).p(0).p(0).p(0)
+            .u(0).u(0).u(0).u(0).u(0).u(0).u(0).u(0).u(0)
+            .soa(s).p(0x1122334455667788);
+        assert_eq!(p.0.len(), 120, "REGX push: soa_a/b/c then xq2");
+        assert_eq!(u64::from_le_bytes(p.0[112..120].try_into().unwrap()), 0x1122334455667788);
+    }
 }

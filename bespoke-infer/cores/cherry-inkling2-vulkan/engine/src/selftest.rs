@@ -26,12 +26,182 @@ fn mmv6_dense_ok(fmt: u32, k: usize) -> bool {
 /// gate is rel L2 + 0 nonfinite - bit equality is impossible there; bit-diffs == 0 is reserved for
 /// TK32 vs the TK64/RN8 control and wave32 vs wave64 twins of the same pipeline. MoE keeps RAW=1/0,
 /// RN=4/8. Dispatched directly, independent of CHERRY_MMQ and the Batch 3A toggles.
+
+/// Wave D fixtures: canonical Q8_1 blocks (x_quant layout) -> XQ2 records. `n` may be a tail
+/// bucket (32/80): the slot is NMAX-sized so every group stays inside the arena.
+fn xq2_fixture(g: &Gpu, arena: &mut Arena, xq: &gpu::Slice, n: usize, k: usize) -> Result<gpu::Slice> {
+    ensure!(k % 32 == 0 && n % 4 == 0, "xq2 fixture: k {k} n {n}");
+    let groups = n / 4;
+    let bytes = groups * (k / 32) * crate::engine::XQ2_RECORD + 64;
+    let out = arena.alloc(g, bytes)?;
+    out.write(0, &vec![0u8; bytes]);
+    let p = g.pipe("xq2_transpose", &[])?;
+    let push = Push::new().p(xq.addr).p(out.addr).u(k as u32).u(n as u32).u((k / 32) as u32);
+    ensure!(push.0.len() == 28, "xq2_transpose push layout");
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    rec.tag = Some("xq2_transpose");
+    rec.dispatch(g, &p, &push, (groups.div_ceil(32) as u32, (k / 32) as u32, 1));
+    rec.end(g)?;
+    let f = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, f)?;
+    gpu::wait(g, f, 0)?;
+    unsafe { g.device.destroy_fence(f, None) };
+    Ok(out)
+}
+
+/// One v5 dispatch with REGX = `regx`; the 120-B push includes soa_a/b/c even for canonical
+/// dense tensors so xq2 sits at byte 112 exactly as in Engine::gemm_inner.
+fn regx_v5_run(g: &Gpu, p: &gpu::Pipe, w: u64, xq: u64, xq2: u64, out: u64, tick: u64,
+               ones: u64, tabs: u64, rb: usize, k: usize, rows: usize, nb: usize, regx: bool) -> Result<()> {
+    let mut push = Push::new()
+        .p(w).p(xq).p(out).p(tick).p(0).p(0).p(ones).p(tabs)
+        .u(rb as u32).u(k as u32).u(rows as u32).u(nb as u32)
+        .u(k as u32).u(rows as u32).u(0).u(1).u(0);
+    if regx {
+        crate::engine::ensure_xq2(xq2)?;
+        push = push.soa(None).p(xq2);
+        assert_eq!(push.0.len(), 120, "REGX push layout");
+    } else {
+        assert_eq!(push.0.len(), 100, "control push layout");
+    }
+    let mut rec = Rec::new(g, false)?;
+    rec.begin(g, false)?;
+    rec.tag = Some(if regx { "gemm_mmq_v5 REGX" } else { "gemm_mmq_v5 control" });
+    rec.dispatch(g, p, &push, (rows.div_ceil(64) as u32, nb.div_ceil(128) as u32, 1));
+    rec.end(g)?;
+    let f = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, f)?;
+    gpu::wait(g, f, 0)?;
+    unsafe { g.device.destroy_fence(f, None) };
+    Ok(())
+}
+
+/// Independent layout oracle: canonical q/dx are read at the x_quant addresses
+/// `r*(K/32)*40 + kb*40 + 4*kk` / `+32`; XQ2's record is `tg*(K/32)+kb` with
+/// `XD[kk][j]` at `16*kk + 4*j` and `DX[j]` at 128. No producer formula is reused.
+fn regx_layout_oracle(xq: &gpu::Slice, xq2: &gpu::Slice, n: usize, k: usize, label: &str) -> (usize, usize) {
+    let blocks = k / 32;
+    let canon = xq.read::<u32>(0, n * blocks * 10);
+    let got = xq2.read::<u32>(0, (n / 4) * blocks * 36);
+    let (mut checked, mut diffs) = (0usize, 0usize);
+    for tg in 0..n / 4 {
+        for kb in 0..blocks {
+            let rec = (tg * blocks + kb) * 36;
+            for kk in 0..8 {
+                for j in 0..4 {
+                    let want = canon[(4 * tg + j) * blocks * 10 + kb * 10 + kk];
+                    checked += 1;
+                    diffs += (got[rec + 4 * kk + j] != want) as usize;
+                }
+            }
+            for j in 0..4 {
+                let want = canon[(4 * tg + j) * blocks * 10 + kb * 10 + 8];
+                checked += 1;
+                diffs += (got[rec + 32 + j] != want) as usize;
+            }
+        }
+    }
+    eprintln!("gemm_mmq REGX layout {label}: {checked} words, {diffs} diffs {}", if diffs == 0 { "ok" } else { "FAIL" });
+    (checked, diffs)
+}
+
+/// REGX twin + poison + layout + tail buckets for one dense Q8_0 tensor. Runs directly,
+/// independent of CHERRY_DENSE_Q8_REGX; REGX=1 is only legal on a wave32 device.
+fn regx_pair_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model, name: &str, nb: usize) -> Result<usize> {
+    let mut fails = 0usize;
+    if !g.supports_w32() {
+        eprintln!("gemm_mmq REGX {name}: SKIPPED (device has no 32-lane subgroup)");
+        return Ok(fails);
+    }
+    let info = model.gguf.info(name)?.clone();
+    ensure!(fmt_of(info.ty)? == 2, "REGX fixture needs Q8_0: {name}");
+    let k = info.dims[0];
+    let rows = info.dims[1].min(256);
+    let rb = info.row_bytes();
+    ensure!(k % 64 == 0 && nb % 4 == 0 && nb <= 128, "REGX fixture: k {k} nb {nb}");
+    let all = model.gguf.bytes(name)?;
+    let w = arena.alloc(g, rows * rb + 64)?;
+    w.write(0, &all[..rows * rb]);
+    let max_rows = nb.max(128);   // rt3 M4: layout oracle must cover the 128-token tail bucket
+    let mut seed = 0x52454758u64 ^ k as u64 ^ rows as u64;
+    let xs: Vec<f32> = (0..max_rows * k).map(|_| lcg(&mut seed)).collect();
+    let x = arena.alloc(g, xs.len() * 4)?;
+    x.write(0, &xs);
+    let xq = arena.alloc(g, max_rows * (k / 32) * 40 + 64)?;
+    let yr = rows * nb;
+    let y0 = arena.alloc(g, yr * 4)?;
+    let y1 = arena.alloc(g, yr * 4)?;
+    let y2 = arena.alloc(g, yr * 4)?;
+    for y in [&y0, &y1, &y2] { y.write(0, &vec![0f32; yr]); }
+    let tick = arena.alloc(g, 256)?;   // GEMM sees nb rows
+    tick.write(0, &[nb as u32, 1, nb as u32, 0]);
+    let tick_q = arena.alloc(g, 256)?;  // quantization fixture covers all 128 rows
+    tick_q.write(0, &[max_rows as u32, 1, max_rows as u32, 0]);
+    let ones = arena.alloc(g, 128)?;
+    ones.write(0, &vec![1f32; 32]);
+    // Canonical x_quant fixture (one dispatch, wave64 pipe is fine: same bytes on both arms).
+    let px = g.pipe("x_quant", &[])?;
+    let push = Push::new().p(x.addr).p(xq.addr).p(tick_q.addr).u(k as u32).u(k as u32).u(max_rows as u32).u(1);
+    let mut rec = Rec::new(g, false)?;
+    rec.dispatch(g, &px, &push, ((k / 32).div_ceil(64) as u32, max_rows as u32, 1));
+    rec.end(g)?;
+    let f = g.fence()?;
+    gpu::submit(g, g.cq, rec.cb, f)?;
+    gpu::wait(g, f, 0)?;
+    unsafe { g.device.destroy_fence(f, None) };
+    let canonical = xq.read::<u8>(0, max_rows * (k / 32) * 40);
+    let xq2 = xq2_fixture(g, arena, &xq, nb, k)?;
+    let unchanged = xq.read::<u8>(0, canonical.len()) == canonical;
+    fails += !unchanged as usize;
+    eprintln!("gemm_mmq REGX {name} canonical unchanged: {} ({} B)", if unchanged { "ok" } else { "FAIL" }, canonical.len());
+
+    let spec0 = [2u32, 0, 16, 8, 64, 1, 1, 0, 0, 1, 4, 0, 0];
+    let spec1 = [2u32, 0, 16, 8, 64, 1, 1, 0, 0, 1, 4, 0, 1];
+    let p0 = g.pipe_w32("gemm_mmq_v5", &spec0)?;
+    let p1 = g.pipe_w32("gemm_mmq_v5", &spec1)?;
+    regx_v5_run(g, &p0, w.addr, xq.addr, 0, y0.addr, tick.addr, ones.addr, tabs.addr, rb, k, rows, nb, false)?;
+    regx_v5_run(g, &p1, w.addr, xq.addr, xq2.addr, y1.addr, tick.addr, ones.addr, tabs.addr, rb, k, rows, nb, true)?;
+    let want = y0.read::<f32>(0, yr);
+    let got = y1.read::<f32>(0, yr);
+    let diffs = want.iter().zip(&got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let bad = got.iter().filter(|v| !v.is_finite()).count();
+    let ok = diffs == 0 && bad == 0;
+    fails += !ok as usize;
+    eprintln!("gemm_mmq REGX {name} fmt 2 K {k}: bit-diffs {diffs} / {yr}, nonfinite {bad} {}", if ok { "ok" } else { "FAIL" });
+
+    // Poison one XD dword of token 0: only that token's output may change.
+    let old = xq2.read::<u32>(0, 1)[0];
+    xq2.write(0, &[old ^ 0x01010101]);
+    regx_v5_run(g, &p1, w.addr, xq.addr, xq2.addr, y2.addr, tick.addr, ones.addr, tabs.addr, rb, k, rows, nb, true)?;
+    let poisoned = y2.read::<f32>(0, yr);
+    let inside = (0..rows).filter(|&r| want[r].to_bits() != poisoned[r].to_bits()).count();
+    let outside = (rows..yr).filter(|&i| want[i].to_bits() != poisoned[i].to_bits()).count();
+    let poison_ok = inside >= 1 && outside == 0;
+    fails += !poison_ok as usize;
+    eprintln!("gemm_mmq REGX {name} poison: changed {inside}/4 rows in token 0, outside {outside} {}", if poison_ok { "ok" } else { "FAIL" });
+    xq2.write(0, &[old]);
+
+    for n in [nb, 32, 80, 128] {
+        let fixture = xq2_fixture(g, arena, &xq, n, k)?;
+        let (checked, diffs) = regx_layout_oracle(&xq, &fixture, n, k, &format!("{name} n={n}"));
+        fails += (checked == 0 || diffs != 0) as usize;
+    }
+    let guard = crate::engine::ensure_xq2(0).is_err();
+    fails += !guard as usize;
+    eprintln!("gemm_mmq REGX {name} xq2=0 guard: {}", if guard { "ok" } else { "FAIL" });
+    Ok(fails)
+}
 fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) -> Result<usize> {
     let mut seed = 991u64;
     let mut fails = 0;
     let mut v5_control: std::collections::HashMap<u32, Vec<f32>> = std::collections::HashMap::new();
     let mut tk32_seen = false;
     let mut rn4_seen = false;
+    let mut regx_dense_name: Option<String> = None;
+    let regx_o_name = model.gguf.tensors.iter()
+        .find(|(n, i)| fmt_of(i.ty).is_ok_and(|f| f == 2) && i.dims.len() == 2 && i.dims[0] == 3072 && !n.contains("token_embd"))
+        .map(|(n, _)| n.clone());
     // One input per tensor: all four dense (tk, rn) tiles must read identical xs/xq bytes when
     // compared against the (64, 8) control, not freshly drawn random activations.
     let mut x_cache: std::collections::HashMap<(u32, String), Vec<f32>> = std::collections::HashMap::new();
@@ -80,6 +250,9 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
         }
         ensure!(!candidates.is_empty(), "gemm_mmq: no {} tensor in the model", fmt);
         let name = &candidates[0].0;
+        if fmt == 2 && !expert && tk == 64 && rn == 8 && regx_dense_name.is_none() {
+            regx_dense_name = Some(name.clone());
+        }
         let total_rows = candidates[0].1;
         let info = model.gguf.info(name)?.clone();
         let k = info.dims[0];
@@ -185,8 +358,9 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
             // gemm_mmq: [fmt, moe, tx, rn, tk, ks, wskip, raw, ko, xq] (dense RN = 8; MoE RN = 4 / 8);
             // gemm_mmq_v5: the same + RM (constant_id 10): dense RM = 4 (64 x 128), MoE RM = 8 (128 x TN); gemm2: the shipped spec
             let spec = if pipe == "gemm_mmq_v5" {
-                if expert { vec![fmt, 1, 16, rn, tk, 1, 1, raw, 0, 1, rm_v5] }
-                else { vec![fmt, 0, 16, rn, tk, 1, 1, raw, 0, 1, rm_v5] }
+                // SOA (id 11) then REGX (id 12) are pinned to 0 for every control twin.
+                if expert { vec![fmt, 1, 16, rn, tk, 1, 1, raw, 0, 1, rm_v5, 0, 0] }
+                else { vec![fmt, 0, 16, rn, tk, 1, 1, raw, 0, 1, rm_v5, 0, 0] }
             } else if pipe == "gemm_mmq" {
                 vec![fmt, if expert { 1 } else { 0 }, 16, rn, tk, 1, 1, raw, 0, 1]
             } else if expert {
@@ -281,6 +455,20 @@ fn gemm_mmq_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model) 
             }
         }
     }
+    // Wave D: REGX twin on the dense K=2304 control and on the K=3072 `o` shape. The guard is
+    // true only when the wave32 device actually ran at least one REGX pair (no vacuous PASS).
+    let mut regx_seen = false;
+    if g.supports_w32() {
+        if let Some(name) = regx_dense_name.as_deref() {
+            fails += regx_pair_check(g, arena, tabs, model, name, nb)?;
+            regx_seen = true;
+        }
+        if let Some(name) = regx_o_name.as_deref() {
+            fails += regx_pair_check(g, arena, tabs, model, name, nb)?;
+            regx_seen = true;
+        }
+    }
+    ensure!(regx_seen, "gemm_mmq REGX matrix collapsed: no dense Q8_0 twin ran");
     ensure!(tk32_seen && rn4_seen, "gemm_mmq dense v5 matrix collapsed: TK32 seen {tk32_seen}, RN4 seen {rn4_seen}");
     Ok(fails)
 }
@@ -1306,7 +1494,7 @@ fn q5k_dot4_check(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice) -> Result<usize
         let check_rows: Vec<usize> = if m > 64 { (0..32).chain(m - 32..m).collect() } else { (0..m).collect() };
         let mut got64: Vec<f32> = Vec::new();
         for (tk, out) in [(64u32, &y64), (32u32, &y32)] {
-            let spec = vec![4u32, 0, 16, 8, tk, 1, 1, 0, 0, 1, 4];
+            let spec = vec![4u32, 0, 16, 8, tk, 1, 1, 0, 0, 1, 4, 0, 0];
             let p = g.pipe("gemm_mmq_v5", &spec)?;
             let push = Push::new()
                 .p(ws.addr).p(xqs.addr).p(out.addr).p(tick.addr).p(plist.addr).p(items.addr)
@@ -8643,7 +8831,7 @@ fn gu_fuse_q8_one(g: &Gpu, arena: &mut Arena, tabs: &gpu::Slice, model: &Model, 
             spec.push(soa.is_some() as u32);
             // IQ4_NL down has no v4 tile: it rides gemm_mmq_v5's RM = 8 dot4 record.
             let (dn_kernel, spec_dn) = if fmt_dn == 10 {
-                ("gemm_mmq_v5", vec![fmt_dn, 1, 16, 4, 32, 1, 1, 0, 0, 1, 8, 0u32])
+                ("gemm_mmq_v5", vec![fmt_dn, 1, 16, 4, 32, 1, 1, 0, 0, 1, 8, 0u32, 0])
             } else {
                 ("gemm_mmq", vec![fmt_dn, 1, 16, 4, 32, 1, 1, (fmt_dn == 9) as u32, 0, 1, 0u32])
             };

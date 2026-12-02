@@ -686,6 +686,19 @@ fn mmq_iq4nl() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_MMQ_IQ4NL", true));
     *ON
 }
+/// Wave D: dense Q8_0 prefill XQ2 (register-resident X) behind replay bit 24. Strict 0/1,
+/// default 0 until the paired GPU A/B and shaderstats gate pass. Only `pf && spec != 2` arms
+/// it; decode and speculative verify keep the 100-B push and LDS X staging by construction.
+fn dense_q8_regx() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_DENSE_Q8_REGX", true));
+    *ON
+}
+/// Single guard for the REGX push field: a zero `xq2` under REGX=1 is a GPUVM fault (the shader
+/// dereferences the record base unconditionally), never a benign wrong answer.
+pub(crate) fn ensure_xq2(xq2: u64) -> Result<()> {
+    ensure!(xq2 != 0, "CHERRY_DENSE_Q8_REGX: xq2 push must be non-zero");
+    Ok(())
+}
 /// Dense v5: force TK=32 where K and the split slice allow it, replay bit 12.
 fn dense_tk32() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01("CHERRY_DENSE_TK32"));
@@ -799,6 +812,11 @@ pub fn attn_pf_f16() -> u32 {
 fn pf_fam(f: &str) -> bool {
     std::env::var("AUX_PF_FAM").is_ok_and(|v| v.split(',').any(|x| x == f))
 }
+/// Pure form of the mmv_l -> GEMM routing condition. Factored out so a unit test can prove that
+/// prefill `o` (K=3072) reaches gemm_inner (and therefore REGX bit 24), not the decode dot4 path.
+pub(crate) fn pf_gemm_route(pf: bool, n: usize, acc: bool, emu: bool, k: usize) -> bool {
+    (pf || n >= 2 && pf_fam("dense")) && !acc && !emu && k % 64 == 0
+}
 
 /// L-027 Card B: fused router GEMV + top-k (`router_fused`). Bit-exact but measured ~+1.4 ms/step
 /// at 300/W=3 on cherry, so OPT-IN (`CHERRY_ROUTER_FUSED=1`); the old pair is the default.
@@ -843,8 +861,11 @@ const ARM_GU_FUSE_Q8: u32 = 1 << 16;
 const ARM_MMQ_IQ2: u32 = 1 << 17;
 const ARM_MMQ_IQ4NL: u32 = 1 << 18;
 
+/// Wave D: XQ2 transpose dispatches and the 120-B REGX push change the recorded GEMM set (bit 24).
+const ARM_DENSE_Q8_REGX: u32 = 1 << 24;
+
 /// Wave E: qkvr's 4-row workgroup + KV=0 grid.y = 48 trim changes the recorded grid (bit 25).
-/// Bits 23 (attn_pf LOWREG) and 24 (dense Q8 REGX) stay unclaimed; 26 is free if dense Q8 DUAL returns.
+/// Bit 23 is free again (LOWREG reverted); bit 26 is free if dense Q8 DUAL is revived.
 const ARM_PF_QKVR_OPT: u32 = 1 << 25;
 
 /// Tier 2 replay bits (boot-frozen, prefill only): bit 19 = the ctrl dispatch set
@@ -942,6 +963,15 @@ fn topk_on() -> bool {
 }
 /// rows per microbatch
 pub const NMAX: usize = 2048;
+/// Wave D XQ2 arena: one 144-B record per (4-token group, 32-K block); three D-wide planes
+/// (q/gate/k/v) plus the K=3072 `o` plane, sized by NMAX/4 groups so every bucket (incl. nb=32/80/128)
+/// fits, +64 B tail slack. (rt3 M1: 512 groups, not 2048 tokens, per plane.)
+const _: () = assert!(NMAX % 4 == 0);
+pub(crate) const XQ2_RECORD: usize = 144;
+pub(crate) const XQ2_D_PLANE: usize = (NMAX / 4) * (D / 32) * XQ2_RECORD;
+pub(crate) const XQ2_O_PLANE: usize = (NMAX / 4) * (3072 / 32) * XQ2_RECORD;
+pub(crate) const XQ2_BYTES: usize = 3 * XQ2_D_PLANE + XQ2_O_PLANE + 64;
+const _: () = assert!(XQ2_BYTES == 23_003_200);
 /// tokens per prefill expert work item (gemm2 tile width: 8 threads x TN / 8 tokens): gate_up is bound by the IQ
 /// decode (one per item: wider items), down by the FMAs (narrow items waste fewer on partly filled tiles)
 const MOE_TN_GU: u32 = 64;
@@ -1593,6 +1623,8 @@ pub struct Bufs {
     pub gsplit: Slice,
     /// gemm_mmq XQ = 1: Q8_1 activations pre-quantized by x_quant.comp, [rows][K / 32] blocks of 40 bytes
     pub xq: Slice,
+    /// REGX: XQ2 transposed Q8_1 records, four fixed NMAX-sized regions (q/gate/k/v + o).
+    pub xq2: Slice,
     /// topk.comp stage-1 partials: values then ids, [NOUT][TOPK_WGS][TOPK]
     pub topk_p: Slice,
     /// 1.0 x 4096: the per-expert scale of layers that have none (kernels never see a null pointer)
@@ -1719,6 +1751,8 @@ pub struct Card {
     pub tap_dump: Option<(Slice, Slice)>,
     /// adds the tap-copy dispatches to the recorded pass; part of the replay key
     pub tap_dump_on: std::cell::Cell<bool>,
+    /// Wave D: the boot fill of `bufs.xq2` happens once, on the first REGX transpose dispatch.
+    pub xq2_zeroed: std::cell::Cell<bool>,
     pub dcache: std::cell::RefCell<std::collections::HashMap<(usize, u8), Rec>>,
     pub tune: std::cell::RefCell<crate::tune::Tune>,
     pub fences: Vec<vk::Fence>,
@@ -2030,6 +2064,9 @@ impl Card {
             // the widest pre-quantized X: MoE down (NMAX * top_k rows x ff) vs dense / gate_up (NMAX rows,
             // K up to the attention output 3072); x_quant() asserts every dispatch against these bytes
             xq: s.alloc(&g, (NMAX * D.div_ceil(32)).max(NMAX * 3072 / 32).max(NMAX * hp.top_k * hp.ff.div_ceil(32)) * 40)?,
+            // Boot-fixed, NMAX-sized; zeroed on the first REGX transpose dispatch (GPU fill) so no
+            // tail record can ever be read from uninitialized VRAM.
+            xq2: s.alloc(&g, XQ2_BYTES)?,
             topk_p: s.alloc(&g, NOUT * TOPK_WGS as usize * TOPK * 8)?,
             tabs: {
                 let t = crate::tables::words();
@@ -2314,7 +2351,7 @@ impl Card {
         // L-041: epochs count from 1 with the cache on (a 0 epoch matches nothing: tag words are
         // zero-invalid at boot); absent = off, RowDesc word 8 stays a declared-unused 0.
         let qepoch = qsa.as_ref().and_then(|q| q.qcache.as_ref()).map(|_| std::rc::Rc::new(QsaEpoch { v: (0..nres).map(|_| std::cell::Cell::new(1)).collect(), wrap: std::cell::Cell::new(false), clock: std::cell::Cell::new(0) }));
-        Ok(Card { kvf, page_bytes, slot_off, tail, tail_cap, sealed, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default(), draft, tap_dump: None, tap_dump_on: std::cell::Cell::new(false), dcache: Default::default(), sparse, sparse_on: std::cell::Cell::new(sp_on), sparse_ctx,
+        Ok(Card { kvf, page_bytes, slot_off, tail, tail_cap, sealed, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default(), draft, tap_dump: None, tap_dump_on: std::cell::Cell::new(false), xq2_zeroed: std::cell::Cell::new(false), dcache: Default::default(), sparse, sparse_on: std::cell::Cell::new(sp_on), sparse_ctx,
             qsa, qsa_on: std::cell::Cell::new(true), ram: std::cell::Cell::new(if ram_kv { pool.addr } else { 0 }), ram_host: Default::default(), qsa_frontier: (0..nres).map(|_| std::cell::Cell::new(0)).collect(), qsa_disarmed: (0..nres).map(|_| std::cell::Cell::new(false)).collect(), qepoch,
             vision, emb_tab: None, embarena: None, cb_retire: vec![], emb_row_bytes: 0 })
 }
@@ -2365,8 +2402,8 @@ pub struct K<'a> {
     /// bit4 ROI #16 n=1 fused router GEMV (wins over bit 0 when both toggles are set), bits 5..10 the
     /// conv/attn fusion and prefill ROI #4-#8 arms, bits 12..14 Batch 3A, bit 16 ROI #19 Q8_1 fusion,
     /// bits 17/18 Batch 3B IQ2 gate_up / IQ4_NL down, bits 19..21 Tier 2 PF ctrl/mix/router.
-    /// Bit 22 is free (rejected conv pre-fuse), bit 25 is the prefill qkvr geometry opt; bits 23/24
-    /// stay unclaimed and bit 26 is free if dense Q8 DUAL is revived.
+    /// Bit 22 is free (rejected conv pre-fuse), bit 23 is free again (reverted LOWREG), bit 24 is
+    /// dense Q8 REGX, bit 25 is the prefill qkvr geometry opt; bit 26 is free if DUAL is revived.
     pub arms: u32,
     /// L-027 Card B: every verify row belongs to one sequence run (conv mode 2's `i == 0` rule).
     pub runs1: bool,
@@ -2407,6 +2444,44 @@ impl K<'_> {
         } else {
             self.g().pipe(name, spec)
         }
+    }
+    /// Wave D arm, mirrored byte-for-byte in gemm_inner's v5 predicate: bit 24 is only set on
+    /// prefill / spec != 2, and REGX=1 is only ever pushed through the wave32 pipeline.
+    fn regx_on(&self) -> bool {
+        self.arms & ARM_DENSE_Q8_REGX != 0 && dense_q8_regx() && self.spec != 2
+            && mmq_active() && mmq_v5() && mmq_xq() && mmq_w32() && self.g().supports_w32()
+    }
+
+    /// Map an already-quantized D-wide xq region to its fixed XQ2 region; the canonical regions
+    /// are `b.xq.addr + i * n*(D/32)*40`, so the offset is enough (and independent of the norm).
+    fn regx_region(&self, xq: u64) -> Result<u64> {
+        ensure!(self.n > 0 && self.n <= NMAX, "regx: live n {} outside 1..={}", self.n, NMAX);
+        let b = &self.c.bufs;
+        let stride = self.n.checked_mul(D / 32).and_then(|v| v.checked_mul(40)).ok_or_else(|| anyhow::anyhow!("regx region overflow"))?;
+        let off = xq.checked_sub(b.xq.addr).ok_or_else(|| anyhow::anyhow!("regx: xq {xq:#x} before b.xq {:#x}", b.xq.addr))?;
+        ensure!(off % stride as u64 == 0, "regx: xq offset {off} is not a D-wide region boundary");
+        let i = off / stride as u64;
+        ensure!(i < 3, "regx: xq region {i} out of range");
+        Ok(b.xq2.at((i as usize) * XQ2_D_PLANE))
+    }
+
+    /// xq2_transpose.comp: canonical Q8_1 blocks -> 144-B XQ2 records. Grid is
+    /// (ceil(ceil(n/4)/32), K/32, 1); 256 threads = 32 token groups x 8 q words, so the 128-B
+    /// XD plane of each record is written by one fully coalesced wave. The one boot fill makes
+    /// tail records deterministic even for buckets smaller than the NMAX-sized arena.
+    fn xq2_transpose(&self, rec: &mut Rec, xq: u64, xq2: u64, k: usize, label: &'static str) -> Result<()> {
+        ensure_xq2(xq2)?;
+        ensure!(k % 32 == 0, "xq2_transpose: K {k} not a multiple of 32");
+        let p = self.g().pipe("xq2_transpose", &[])?;
+        let push = Push::new().p(xq).p(xq2).u(k as u32).u(self.n as u32).u((k / 32) as u32);
+        ensure!(push.0.len() == 28, "xq2_transpose push layout");
+        if !self.c.xq2_zeroed.replace(true) {
+            rec.fill(self.g(), &self.c.bufs.xq2, self.c.bufs.xq2.bytes, 0);
+        }
+        rec.tag = Some(label);
+        rec.dispatch(self.g(), &p, &push, (self.n.div_ceil(4).div_ceil(32) as u32, (k / 32) as u32, 1));
+        rec.tag = None;
+        Ok(())
     }
 
     /// Only these two dense roles get their own tune key: every other projection shares one shape key
@@ -2522,7 +2597,7 @@ impl K<'_> {
     /// it, so in-group dispatches without a hoisted region stay on the tuned path. Zero b.xq aliasing
     /// either way: every write is an x_quant barrier-bracketed dispatch and every reader follows it.
     pub fn mmv_l_q4(&self, rec: &mut Rec, t: &Tensor, x: u64, y: u64, acc: bool, label: &'static str, xq_pre: u64) -> Result<()> {
-        if (self.pf() || self.n >= 2 && pf_fam("dense")) && !acc && !self.emu && t.k() % 64 == 0 {
+        if pf_gemm_route(self.pf(), self.n, acc, self.emu, t.k()) {
             return self.gemm(rec, t, x, y, label);
         }
         // L-037 / ROI #18: dense projections with enough rows to fill the dot4 grid (q 3072, o 2304,
@@ -2719,23 +2794,42 @@ impl K<'_> {
         if !(self.pf() || self.n >= 2 && pf_fam("dense")) || self.emu || !mmq_active() || !mmq_xq() {
             return Ok([0u64; 3]);
         }
-        if let Some(regions) = fused {
+        let regions = if let Some(regions) = fused {
             // rmsnorm emitted these bytes; expand shared [base, 0, 0] to [base; 3] for all three readers.
-            return Ok(if regions[1] == 0 { [regions[0]; 3] } else { regions });
+            if regions[1] == 0 { [regions[0]; 3] } else { regions }
+        } else {
+            let shared = nrm[1] == nrm[0] && nrm[2] == nrm[0];
+            let stride = self.n * (D / 32) * 40; // one region: n rows x K/32 blocks x 40 bytes
+            if (if shared { stride } else { 3 * stride }) > self.c.bufs.xq.bytes {
+                return Ok([0u64; 3]);
+            }
+            let base = self.c.bufs.xq.addr;
+            self.x_quant(rec, nrm[0], base, D, D, 0, 1, "x_quant")?;
+            if shared {
+                [base; 3]
+            } else {
+                self.x_quant(rec, nrm[1], base + stride as u64, D, D, 0, 1, "x_quant")?;
+                self.x_quant(rec, nrm[2], base + 2 * stride as u64, D, D, 0, 1, "x_quant")?;
+                [base, base + stride as u64, base + 2 * stride as u64]
+            }
+        };
+        // Wave D: one transpose per DISTINCT canonical region, outside the L1071 group. The
+        // producer's implicit post-barrier is the single RAW epoch before the REGX GEMMs read it.
+        // rt3 M3 invariant: this helper is called BEFORE group_begin_t("L1071"); the hoisted
+        // gemm_inner branch only selects a region and adds no barrier. debug builds catch drift.
+        debug_assert!(!rec.grouped, "REGX transposes must be emitted before the L1071 group opens");
+        if self.regx_on() {
+            let mut done = [0u64; 3];
+            let mut ndone = 0usize;
+            for &r in &regions {
+                if r == 0 || done[..ndone].contains(&r) { continue; }
+                let dst = self.regx_region(r)?;
+                self.xq2_transpose(rec, r, dst, D, "xq2_transpose")?;
+                done[ndone] = r;
+                ndone += 1;
+            }
         }
-        let shared = nrm[1] == nrm[0] && nrm[2] == nrm[0];
-        let stride = self.n * (D / 32) * 40; // one region: n rows x K/32 blocks x 40 bytes
-        if (if shared { stride } else { 3 * stride }) > self.c.bufs.xq.bytes {
-            return Ok([0u64; 3]);
-        }
-        let base = self.c.bufs.xq.addr;
-        self.x_quant(rec, nrm[0], base, D, D, 0, 1, "x_quant")?;
-        if shared {
-            return Ok([base; 3]);
-        }
-        self.x_quant(rec, nrm[1], base + stride as u64, D, D, 0, 1, "x_quant")?;
-        self.x_quant(rec, nrm[2], base + 2 * stride as u64, D, D, 0, 1, "x_quant")?;
-        Ok([base, base + stride as u64, base + 2 * stride as u64])
+        Ok(regions)
     }
 
 
@@ -2804,6 +2898,10 @@ impl K<'_> {
         let mmq = mmq_on(t.fmt) || q5k;
         let xq = mmq && mmq_xq();
         let v5 = mmq && mmq_v5();
+        // Wave D: the only REGX recipe is canonical dense Q8_0 on the v5 TK=64/RN=8 tile, wave32.
+        // Every other shape (MoE, spec=2, decode, TK32/RN4 opt-outs) keeps the LDS X path and 100-B push.
+        let regx = self.regx_on() && t.fmt == 2 && t.soa.is_none() && mmq && v5 && xq
+            && ks >= 1 && t.k() % 64 == 0 && !dense_tk32() && !dense_rn4();
         let ko: u32 = std::env::var("AUX_GEMM_KO").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let xaddr = if !xq {
             x
@@ -2814,6 +2912,32 @@ impl K<'_> {
             self.x_quant(rec, x, self.c.bufs.xq.addr, t.k(), t.k(), self.n as u32, 1, "x_quant")?;
             self.c.bufs.xq.addr
         };
+        let xq2 = if !regx {
+            0
+        } else if t.k() == 3072 {
+            // o has its own K=3072 plane. Its canonical xq lives at `xaddr` (hoisted xq_pre when the
+            // caller pre-quantized, else b.xq.addr just written by x_quant above); transpose it into
+            // plane 3 here, mirroring the in-group branch for D-wide tensors, otherwise the GEMM
+            // reads the boot-zeroed plane (root cause of the full-forward KL).
+            let dst = self.c.bufs.xq2.at(3 * XQ2_D_PLANE);
+            self.xq2_transpose(rec, xaddr, dst, t.k(), "xq2_transpose")?;
+            rec.barrier(self.g());
+            dst
+        } else if let Some(a) = xq_pre {
+            // rt3 M3: x_quant_pf already emitted the producer for this region before
+            // group_begin_t("L1071"), and Rec::dispatch's outside-group post barrier orders it
+            // ahead of every reader. No second barrier here; only the region selection is needed.
+            self.regx_region(a)?
+        } else {
+            // In-group input (including prefill o): canonical xq was just written at b.xq.addr.
+            let dst = self.c.bufs.xq2.addr;
+            self.xq2_transpose(rec, self.c.bufs.xq.addr, dst, t.k(), "xq2_transpose")?;
+            // x_quant's post-barrier covers the canonical write; this one covers producer -> GEMM
+            // while the L1071 group suppresses implicit per-dispatch barriers.
+            rec.barrier(self.g());
+            dst
+        };
+        if regx { ensure_xq2(xq2)?; }
         let rn: u32 = if dense_rn4() { 4 } else { 8 };
         let tn: u32 = rn * 16;   // TY = 256 / TX = 16: RN=8 -> TN=128, RN=4 -> TN=64
         let p = if v5 {
@@ -2829,7 +2953,7 @@ impl K<'_> {
             }
             let tk: u32 = if want32 && div32 { 32 }
                           else if t.k() % 64 == 0 && (t.k() / ks) % 64 == 0 { 64 } else { 32 };
-            self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 0, 16, rn, tk, ks as u32, wskip(), 0, ko, xq as u32, 4])?
+            self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 0, 16, rn, tk, ks as u32, wskip(), 0, ko, xq as u32, 4, 0, regx as u32])?
         } else if mmq {
             // v3: RN = 8 (TM=128 x TN=128, the gemm2 tile); spec: [fmt, moe, tx, rn, tk, ks, wskip, raw, ko, xq]
             self.mmq_pipe("gemm_mmq", &[t.fmt, 0, 16, 8, 32, ks as u32, wskip(), 0, ko, xq as u32])?
@@ -2840,7 +2964,7 @@ impl K<'_> {
             let rm = if t.rows() <= 64 { 4 } else { 8 };
             self.g().pipe("gemm2", &[t.fmt, 0, 16, 8, 16, ks as u32, 0, 0, rm, wskip(), gemm2_f16(), gemm2_swizzle(false)])?
         };
-        let push = Push::new()
+        let mut push = Push::new()
             .p(t.addr)
             .p(xaddr)
             .p(if ks > 1 { self.c.bufs.gsplit.addr } else { y })
@@ -2858,9 +2982,13 @@ impl K<'_> {
             .u((self.n * t.rows()) as u32)
             .u(1)
             .u(0);
-        // gemm2's push block is 112 B on the shader side (8 u64 + 12 u32); Rust sends 100 B and
-        // the driver zero-pads the three trailing `soa_*` words. Pin the build order here.
-        if !mmq {
+        if regx {
+            // 8 u64 (64) + 9 u32 (100) + soa_a/b/c (112) + xq2 (120).
+            push = push.soa(t.soa).p(xq2);
+            assert_eq!(push.0.len(), 120, "REGX push layout (xq2 after soa_c)");
+        } else if !mmq {
+            // gemm2's push block is 112 B on the shader side (8 u64 + 12 u32); Rust sends 100 B and
+            // the driver zero-pads the three trailing `soa_*` words. Pin the build order here.
             assert_eq!(push.0.len(), 100, "gemm2 push layout (112 B shader block, 3 trailing soa_* zero-padded)");
         }
         rec.tag = Some(label);
@@ -3020,15 +3148,15 @@ impl K<'_> {
         let p = if v5 {
             if a256 {
                 // A256: RM = 4 -> TM = 64 (moe_route's 64-row gate_up tiles), RN = 4, TK = 64, RAW = 0
-                self.mmq_pipe("gemm_mmq_v5", &[9, 1, 16, 4, 64, 1, wskip(), 0, ko, xq as u32, 4, t.soa_flag()])?
+                self.mmq_pipe("gemm_mmq_v5", &[9, 1, 16, 4, 64, 1, wskip(), 0, ko, xq as u32, 4, t.soa_flag(), 0])?
             } else if tn == 128 {
                 // TN128 (NMAX 2048 wave): RM = 4 -> TM = 64, RN = 8 -> TN = 128; 128 VGPRs /
                 // 8 subgroups per SIMD; moe_route splits both lists into 128-token items over
                 // 64-row tiles (moe_gu_rows / moe_dn_rows)
-                self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, 4, t.soa_flag()])?
+                self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, 4, t.soa_flag(), 0])?
             } else {
                 // v5 MoE: RM = 8 -> TM = 128 (moe_route's 128-row item tiles), RN = tn / 16; spec appends RM
-                self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, 8, t.soa_flag()])?
+                self.mmq_pipe("gemm_mmq_v5", &[t.fmt, 1, 16, tn / 16, 32, 1, wskip(), mmq_raw, ko, xq as u32, 8, t.soa_flag(), 0])?
             }
         } else if mmq {
             // v3: no IQ3 gate_up alternative here (the 128-K RAW128 attempt was refuted on hardware);
@@ -4669,6 +4797,8 @@ impl Engine {
         }
         // output projection (the gate is applied in attn_merge); post-attention convolution into the residual: the
         // first layer of a block starts a new stream (its input joins the blocks), the others add to it
+        // rt3 M4: on prefill visits mmv_l/_prexq delegate through pf_gemm_route to gemm_inner, so
+        // the K=3072 XQ2 plane and REGX bit 24 really fire here; only decode uses the dot4 body.
         if xq_o != 0 {
             k.mmv_l_prexq(rec, lw.get("attn_output.weight"), b.att.addr, b.opre.addr, false, "o", xq_o)?;
         } else {
@@ -5507,6 +5637,7 @@ impl Engine {
         // replay across a toggle flip. Decode and spec=2 verify stay untouched.
         let pf_arm = k.pf() && k.spec != 2;
         if pf_arm && dense_tk32() { a |= ARM_DENSE_TK32; }
+        if pf_arm && dense_q8_regx() { a |= ARM_DENSE_Q8_REGX; }
         if pf_arm && dense_rn4() { a |= ARM_DENSE_RN4; }
         if pf_arm && mmq_q5k() && mmq_active() && mmq_v5() && mmq_xq() { a |= ARM_MMQ_Q5K; }
         if pf_arm && mmq_iq2() && mmq_active() && mmq_xq() { a |= ARM_MMQ_IQ2; }
@@ -8410,5 +8541,21 @@ mod handoff_toggle_tests {
         for off in ["", "0", "false", "OFF", "yes please", "junk", "2"] {
             assert!(!spec_handoff_enabled(off), "{off:?} must NOT enable");
         }
+    }
+}
+
+#[cfg(test)]
+mod regx_route_tests {
+    use super::pf_gemm_route;
+
+    /// rt3 M4: `o` is called through mmv_l, but prefill visits must reach gemm_inner so the
+    /// K=3072 XQ2 plane and replay bit 24 are actually exercised in production.
+    #[test]
+    fn prefill_o_k3072_reaches_gemm_inner() {
+        assert!(pf_gemm_route(true, 2048, false, false, 3072));
+        assert!(pf_gemm_route(true, 80, false, false, 3072));
+        assert!(!pf_gemm_route(false, 1, false, false, 3072));
+        assert!(!pf_gemm_route(true, 2048, true, false, 3072));
+        assert!(!pf_gemm_route(true, 2048, false, true, 3072));
     }
 }

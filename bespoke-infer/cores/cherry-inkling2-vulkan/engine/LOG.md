@@ -3244,3 +3244,54 @@ build 0 warnings, `cargo test -p bespoke-cherry-inkling2` 16/16. No GPU command 
 - **Wave E (new, default 0):** `qkvr.comp` remaps KV=0 heads 24..47 onto R heads 40..63 only when `gl_NumWorkGroups.y == 48`; `barrier()` stays workgroup-uniform and the emu body is guarded by `if (live)` *after* the barrier. Engine adds `CHERRY_PF_QKVR_OPT` (strict 0/1, unset=0), replay bit 25, `qkvr_rows` OR-term for `spec != 2`, `qkvr_trim_arm` (plain prefill + conv_kv_fused owns K/V), and `gy = 48` at dispatch; spec 2 and opt=0 stay byte-identical. ABI frozen: 88 B push, two spec words.
 - **Selftest:** `qkvr_rows` now runs n 2/4/5 x KV 1/0 x rot 0/1/2/4/6 x emu 0/1 (30 cases) over reference/A/B/A+B/grid-guard geometries with raw-u32 compares, per-head Q/R clip sentinels, distinct-head inputs, K/V-untouched checks under KV=0, and the n=5 emu=1 4-row tail. Manual negative control (remap removed => B fails) is documented in the KB record, not committed.
 - **Verification performed (no GPU binary run):** `glslc -O --target-env=vulkan1.3 -Iengine/shaders` + `spirv-val --target-env vulkan1.3 --scalar-block-layout` on **98/98** `.comp` files; `cargo build --release --bin cherry-inkling2-vulkan` clean; `cargo test --release -p bespoke-cherry-inkling2` **34/34 PASS**. Shaderstats, selftest on device, spec-check and paired ABBA remain the owner's gate; no default was flipped for Wave E and `inkling2-bespoke.service` was not touched.
+
+## L-059 · Wave D dense Q8_0 prefill GEMM: register-resident X via XQ2 (static only, opt-in)
+
+- **Date:** 2026-12-02
+- **New arm:** `CHERRY_DENSE_Q8_REGX` (strict 0/1, default 0) / replay bit 24 (`ARM_DENSE_Q8_REGX`).
+  Set only for `k.pf() && k.spec != 2`; decode and speculative verify keep the old dispatch set.
+  `gemm_inner` additionally requires fmt 2, no SoA, mmq + v5 + XQ, `ks >= 1`, `K % 64 == 0`,
+  wave32 (`mmq_w32() && Gpu::supports_w32()`), and neither TK32 nor RN4 opt-outs. The shader gate
+  `REGX_ON` repeats those recipe checks; a wave64 fallback can never set REGX=1.
+- **Shader:** `gemm_mmq_v5.comp` gains `REGX` at constant_id 12 (SOA stays 11). The dense v5 spec
+  is now 13 words (trailing `0, regx`) at every v5 call site; MoE pins the 13th word to 0.
+  `Xi`/`Xs` sizes are `REGX_ON ? 1 : ...` and `stage_x_q` returns early, so the LDS drop is
+  structural, not inferred from dead writers; `g_xa`/`g_xok` prefetch arrays degenerate to one slot.
+  `dots_jg` preloads all eight `uvec4` q words plus the four dx values of one 128-B XQ2 record into
+  registers at the top of each (jg, q); the dot loop and reduction order are unchanged.
+- **Producer:** new `xq2_transpose.comp`, 28-B push (`xq, xq2, K, n, blocks`), writes 144-B records
+  (128 B `XD[kk][j]` + 16 B `DX[j]`) with coalesced 16-B stores. One workgroup covers 32 token
+  groups x 8 q words (256 threads), so a record's 128-B plane is one fully active wave; this is a
+  deliberate coalescing correction to the plan's one-group-per-workgroup sketch (which would launch
+  ~295k workgroups per 2048-token pass). Producer dispatches are emitted per distinct canonical
+  region in `x_quant_pf` (outside the L1071 group) and in `gemm_inner` for in-group inputs including
+  prefill `o`; the latter adds an explicit producer->GEMM barrier inside the group.
+- **Arena:** `Bufs::xq2` is allocated once before `ours0` and sized by NMAX/4 four-token groups per
+  plane: `3*(NMAX/4)*(D/32)*144 + (NMAX/4)*(3072/32)*144 + 64 = 23,003,200 B` (plan §4.1).
+  rt3 M1 corrected the initial implementation's 4x overallocation (it had counted 2048 tokens,
+  not 512 groups, per plane). A one-time `vkCmdFillBuffer` on the first transpose makes tail
+  records deterministic.
+- **Push / guard:** 120 B (8 u64 + 9 u32 + soa_a/b/c + xq2 at byte 112); `ensure_xq2` is the single
+  host guard, used in both the engine and the negative selftest. A `gpu::push_layout` unit test pins
+  the offset. Selftest filter `gemm_mmq` now runs a REGX twin (bit-exact vs the REGX=0 v5 control)
+  on a dense K=2304 tensor and on the K=3072 `o` shape, plus an XOR poison test that isolates one
+  4-token group, an independent CPU layout oracle over n=80/128/32 buckets, canonical-unchanged bytes
+  and the xq2=0 guard. `regx_seen` makes a skipped matrix fail loudly.
+- **Pass 3 diff red-team fixes (rt3, NO-GO -> static-ready):** B1 `xq2_transpose.comp` now steps
+  canonical xq by `p.blocks*40` per token (was 40: wrong rows); B2 `LOAD_XV` now sources the
+  initial X load through `XIP`/`xrec` under REGX (was the degenerate `Xi[1][1][1]`); M1 arena
+  corrected to the plan's 23,003,200 B; M2 `regx_region` guards n in 1..=NMAX; M3 documents and
+  debug-asserts that hoisted transposes precede `group_begin_t("L1071")`; M4 adds the 128-token
+  layout bucket and a unit test proving prefill `o` (K=3072) reaches gemm_inner via mmv_l.
+- **Verification performed (no GPU binary):** `glslc -O --target-env=vulkan1.3 -Iengine/shaders` +
+  `spirv-val --target-env vulkan1.3 --scalar-block-layout` on **99/99** `.comp` files (98 + the new
+  producer); one GPU-less specialization dump has **2,304 `OpSDot`** both before and after forcing
+  `REGX=1`, so no dot is lost or scalarized. `cargo build --release --bin cherry-inkling2-vulkan`
+  finished with 0 warnings; `cargo test --release -p bespoke-cherry-inkling2` **36/36 PASS**
+  (including the new prefill-o routing proof).
+  `selftest --filter gemm_mmq`, shaderstats, spec-check and paired ABBA remain the owner's gate;
+  no latency, KL or speedup is claimed here.
+- **Owner gate (unchanged):** REGX LDS <= 9,248 B / VGPR <= 160 / 0 spills / 0 scratch / >=6
+  subgroups, control unchanged at 128 VGPR / 27,648 B LDS, ABBA median >=10 ms over the five GEMM
+  walls with no k/v regression at both chunk sizes. Keep the default 0 until all pass.
+  Kernel-kb record: `records/2026-12-02_dense-q8-regx_attempt01.md`.

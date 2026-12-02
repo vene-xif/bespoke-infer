@@ -19,6 +19,7 @@ layout(constant_id = 8) const uint KO = 0u;
 layout(constant_id = 9) const uint XQ = 1u;
 layout(constant_id = 10) const uint RM = 8u;
 layout(constant_id = 11) const uint SOA = 0u;  // 1: ffn_gate_up_exps in expert-local SoA planes (fmt 9)
+layout(constant_id = 12) const uint REGX = 0u;   // 1: dense Q8_0 register-resident X (XQ2 records)
 const uint TY = 256u / TX;
 const uint TM = RM * TX;
 const uint TN = RN * TY;
@@ -29,12 +30,21 @@ const uint NK = TK / 32u;
 const uint K4 = 8u * NK;
 // TK=64 RAW needs one buffer to stay below 32 KiB; dense formats keep stage/dot overlap.
 const uint BUF = RAW != 0u ? (RN > 4u ? 1u : (TK > 32u ? 1u : 2u)) : 2u;
+// Dense Q8_0 / wave32 / canonical XQ only. Every other recipe (including spec == 2 and decode)
+// keeps the LDS X staging and the 100-B push with the driver-zeroed SoA tail. Wave size is enforced
+// on the host: REGX=1 is only pushed through Gpu::pipe_w32 (CHERRY_MMQ_W64=0 + wave32 device).
+const bool REGX_ON = (REGX == 1u) && (FMT == FMT_Q8_0) && (MOE == 0u) && (XQ == 1u)
+                  && (RN == 8u) && (RM == 4u) && (TK == 64u) && (KS >= 1u) && (RAW == 0u)
+                  && (SOA == 0u);
+const uint XB = REGX_ON ? 1u : BUF;
 
 shared int   Wi[BUF][K4][TM];
 shared float Ws[BUF][HALF_SCALE ? 2u * NK : NK][TM];
 shared float Wm[MIN_TERM ? BUF : 1u][MIN_TERM ? NK * TM : 1u];
-shared int   Xi[BUF][K4][TN];
-shared float Xs[BUF][NK * TN];
+// REGX drops the two X staging planes structurally: the arrays degenerate to one dead element
+// and stage_x_q returns before touching them (LDS report must shrink, not just lose writers).
+shared int   Xi[XB][REGX_ON ? 1u : K4][REGX_ON ? 1u : TN];
+shared float Xs[XB][REGX_ON ? 1u : NK * TN];
 shared float Xsum[MIN_TERM ? BUF : 1u][MIN_TERM ? NK * TN : 1u];
 shared uint  WT[FMT == FMT_IQ3_XXS ? 384u : 1u];
 // Two pre-expanded byte masks per 8-weight IQ3 sign group.
@@ -62,12 +72,13 @@ layout(push_constant, scalar) uniform P {
     uint row_bytes, K, M, n, ldx, ldy, expert_bytes;
     uint xdiv, acc;
     uint soa_a, soa_b, soa_c;   // SOA = 1: expert-local plane offsets (d is 0); 0 for canonical tensors
+    uint64_t xq2;               // REGX: XQ2 record base (120-B push, after the three SoA words)
 } p;
 
 uint g_n_tok, g_off, g_m0, g_t;
 uint64_t g_wbase;
-uint64_t g_xa[TN / 64u];
-bool g_xok[TN / 64u];
+uint64_t g_xa[REGX_ON ? 1u : TN / 64u];
+bool g_xok[REGX_ON ? 1u : TN / 64u];
 float g_acc[RM][RN];
 
 uint x_row(uint tok) {
@@ -154,6 +165,7 @@ void raw_commit() {
 }
 
 void stage_x_q(uint k0, uint b, uint q) {
+    if (REGX_ON) return;   // X lives in registers for the whole 128-B record; no LDS X writes
     uint t = gl_LocalInvocationID.x;
     uint kb = k0 >> 5u;
     uint xo = q * TN;
@@ -404,12 +416,15 @@ uint tile_row(uint tx, uint i) { return (i >> 2u) * 4u * TX + tx * 4u + (i & 3u)
         v##6 = Wi[b][8u * blk32 + kk][rbase1 + 2u]; \
         v##7 = Wi[b][8u * blk32 + kk][rbase1 + 3u]; \
     }
+// REGX: XQ2's 8 dwords for one 32-K block are all in registers (one uvec4 per q word).
+// Every X read in the dot block goes through XIP, including the INITIAL load (rt3 B2):
+// the REGX specialization has no LDS Xi to read.
+#define XIP(kk, j) (REGX_ON ? int(xrec[(kk)][(j)]) : Xi[b][8u * blk32 + (kk)][tbase + (j)])
 #define LOAD_XV(v, kk) \
-    int v##0 = Xi[b][8u * blk32 + kk][tbase]; \
-    int v##1 = Xi[b][8u * blk32 + kk][tbase + 1u]; \
-    int v##2 = Xi[b][8u * blk32 + kk][tbase + 2u]; \
-    int v##3 = Xi[b][8u * blk32 + kk][tbase + 3u];
-#define XIP(kk, j) Xi[b][8u * blk32 + kk][tbase + j]
+    int v##0 = XIP(kk, 0u); \
+    int v##1 = XIP(kk, 1u); \
+    int v##2 = XIP(kk, 2u); \
+    int v##3 = XIP(kk, 3u);
 #define ADVANCE_WV(v, n) \
     v##0 = n##0; v##1 = n##1; v##2 = n##2; v##3 = n##3; \
     if (RM > 4u) { v##4 = n##4; v##5 = n##5; v##6 = n##6; v##7 = n##7; }
@@ -424,16 +439,27 @@ uint tile_row(uint tx, uint i) { return (i >> 2u) * 4u * TX + tx * 4u + (i & 3u)
     DOT_ROW(v, x, 0) DOT_ROW(v, x, 1) DOT_ROW(v, x, 2) DOT_ROW(v, x, 3) \
     if (RM > 4u) { DOT_ROW(v, x, 4) DOT_ROW(v, x, 5) DOT_ROW(v, x, 6) DOT_ROW(v, x, 7) }
 
-void dots_jg(uint b, uint jg, uint blk32) {
+void dots_jg(uint b, uint jg, uint blk32, uint xkb) {
     uint t = gl_LocalInvocationID.x;
     uint tx = t % TX, ty = t / TX;
     uint rbase0 = tx * 4u, rbase1 = RM > 4u ? 4u * TX + tx * 4u : 0u;
     {
         uint tbase = jg * 4u * TY + ty * 4u;
         uint xo = blk32 * TN;
+        uvec4 xrec[8];
+        vec4 xsc = vec4(0.0);
+        if (REGX_ON) {
+            // g_off is a multiple of TN and tbase a multiple of 4: XQ2's 4-token group is exact.
+            uint tg = (g_off + tbase) >> 2u;
+            uint xb = (tg * (p.K >> 5u) + (xkb + blk32)) * 144u;
+            uint64_t xr2 = p.xq2 + uint64_t(xb);
+            [[unroll]] for (uint kk = 0u; kk < 8u; ++kk)
+                xrec[kk] = UV4(xr2 + 16ul * uint64_t(kk)).v[0];
+            xsc = V4(xr2 + 128ul).v[0];
+        }
         float xs[4], xsum[4];
         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-            xs[j] = Xs[b][xo + tbase + j];
+            xs[j] = REGX_ON ? xsc[j] : Xs[b][xo + tbase + j];
             if (MIN_TERM) xsum[j] = Xsum[b][xo + tbase + j];
         }
         if (HALF_SCALE) {
@@ -517,10 +543,10 @@ void dots_jg(uint b, uint jg, uint blk32) {
     }
 }
 
-void dots(uint b) {
+void dots(uint b, uint xkb) {
     [[unroll]] for (uint q = 0u; q < NK; ++q) {
-        dots_jg(b, 0u, q);
-        if (RN > 4u) dots_jg(b, 1u, q);
+        dots_jg(b, 0u, q, xkb);
+        if (RN > 4u) dots_jg(b, 1u, q, xkb);
     }
 }
 
@@ -552,7 +578,8 @@ void main() {
     g_wbase = wbase;
     g_m0 = m0;
     g_t = t;
-    [[unroll]] for (uint pass = 0u; pass < TN / 64u; ++pass) {
+    // REGX has no per-token X addresses to prefetch: the whole XQ2 record is loaded in dots_jg.
+    [[unroll]] for (uint pass = 0u; pass < (REGX_ON ? 0u : TN / 64u); ++pass) {
         uint tok = pass * 64u + (t >> 2u);
         g_xok[pass] = tok < g_n_tok;
         uint xr = g_xok[pass] ? x_row(tok) : 0u;
@@ -585,7 +612,7 @@ void main() {
         if (BUF == 1u) {
             for (uint k0 = kb; k0 < end; k0 += TK) {
                 if ((k0 & 255u) == 0u && k0 + 256u < end) raw_load((k0 >> 8u) + 1u);
-                if (KO != 2u && (WSKIP == 0u || wave_tok0 < g_n_tok)) dots(0u);
+                if (KO != 2u && (WSKIP == 0u || wave_tok0 < g_n_tok)) dots(0u, k0 >> 5u);
                 barrier();
                 if ((k0 & 255u) == 256u - TK && k0 + TK < end) {
                     raw_commit();
@@ -599,7 +626,7 @@ void main() {
                 uint b = uint(((k0 - kb) / TK) & 1u), nb = b ^ 1u;
                 if ((k0 & 255u) == 0u && k0 + 256u < end) raw_load((k0 >> 8u) + 1u);
                 if (k0 + TK < end && (k0 & 255u) != 256u - TK) stage(k0 + TK, nb);
-                if (KO != 2u && (WSKIP == 0u || wave_tok0 < g_n_tok)) dots(b);
+                if (KO != 2u && (WSKIP == 0u || wave_tok0 < g_n_tok)) dots(b, k0 >> 5u);
                 barrier();
                 if ((k0 & 255u) == 256u - TK && k0 + TK < end) {
                     raw_commit();
@@ -616,7 +643,7 @@ void main() {
         for (uint k0 = kb; k0 < end; k0 += TK) {
             uint b = uint(((k0 - kb) / TK) & 1u), nb = b ^ 1u;
             if (k0 + TK < end) stage(k0 + TK, nb);
-            if (KO != 2u && (WSKIP == 0u || wave_tok0 < g_n_tok)) dots(b);
+            if (KO != 2u && (WSKIP == 0u || wave_tok0 < g_n_tok)) dots(b, k0 >> 5u);
             barrier();
         }
     }

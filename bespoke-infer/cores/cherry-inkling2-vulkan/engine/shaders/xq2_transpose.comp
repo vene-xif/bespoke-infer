@@ -1,0 +1,42 @@
+#version 460
+// Dense Q8_0 prefill GEMM (REGX): transpose canonical Q8_1 activations into XQ2 records.
+// Canonical xq row r, 32-K block kb is 40 B: u32[0..7] = eight 4-byte q8 packs,
+// u32[8] = dx (f32), u32[9] = sum. One XQ2 record is 144 B per (4-token group, 32-K block):
+//   [0..127] XD[8][4]: for each q8 word kk, the four tokens' packed u32 at byte 16*kk + 4*j
+//   [128..143] DX[4]:   the four tokens' dx at byte 128 + 4*j
+// Record address: p.xq2 + (tg * p.blocks + kb) * 144. 256 threads = 32 token groups x 8 q words,
+// so each wave writes 32 whole 128-B records (two 32-B sectors per record) with no partial sectors.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t xq, xq2;
+    uint K, n, blocks;   // blocks = K / 32
+} p;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint tg = gl_WorkGroupID.x * 32u + (t >> 3u);
+    uint kk = t & 7u;
+    uint kb = gl_WorkGroupID.y;
+    if (tg * 4u >= p.n || kb >= p.blocks) return;
+    // Canonical xq row r = 4*tg+j: ((r * blocks) + kb) * 40. The per-TOKEN stride is
+    // p.blocks*40, not 40 (rt3 B1): 40 would read the same block of four different rows.
+    uint64_t src = p.xq + (uint64_t(4u * tg) * uint64_t(p.blocks) + uint64_t(kb)) * 40ul;
+    uint64_t ts = 40ul * uint64_t(p.blocks);
+    uvec4 q4 = uvec4(
+        U32(src + 0ul * ts + 4ul * kk).v[0],
+        U32(src + 1ul * ts + 4ul * kk).v[0],
+        U32(src + 2ul * ts + 4ul * kk).v[0],
+        U32(src + 3ul * ts + 4ul * kk).v[0]);
+    uint64_t rec = p.xq2 + (uint64_t(tg) * uint64_t(p.blocks) + uint64_t(kb)) * 144ul;
+    UV4(rec + 16ul * uint64_t(kk)).v[0] = q4;
+    if (kk == 0u) {
+        V4(rec + 128ul).v[0] = vec4(
+            F32(src + 0ul * ts + 32ul).v[0],
+            F32(src + 1ul * ts + 32ul).v[0],
+            F32(src + 2ul * ts + 32ul).v[0],
+            F32(src + 3ul * ts + 32ul).v[0]);
+    }
+}
