@@ -7768,6 +7768,16 @@ impl Engine {
         }
     }
 
+    /// Phase 3: advance the mirror's committed length without inventing a tap row. Used by the
+    /// batched branch only; batched slots' frow is written in serve.rs::spec_round_commit and the
+    /// plain-tick commit path, then passed explicitly through spec_draft_for -> write_draft_ctl.
+    pub fn spec_note_pass_dlen(&mut self, total_rows: usize) {
+        if let Some(sp) = &mut self.spec {
+            sp.dlen += total_rows;
+            self.ddlen = sp.dlen;
+        }
+    }
+
     /// After a verify round of `rows` (= 1 + drafts) rows that accepted a prefix of `accepted` drafts: the last
     /// committed row is `accepted`; `accepted + 1` positions commit. A partial round leaves a pending conv
     /// rewind to row `accepted + 1` of the verify batch (applied by the next speculative pass).

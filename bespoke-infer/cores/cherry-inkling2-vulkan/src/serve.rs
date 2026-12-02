@@ -487,6 +487,21 @@ fn detach_batched(e: &mut Engine, active: &mut Vec<Active>, i: usize) {
     active[i].spec_batched = false;
 }
 
+/// Flush a pending partial-round conv rewind for every batched slot. Must run BEFORE a spec=1
+/// tick rewrites conv_hist (engine.rs conv mode 2) and commits that row's K/V: `conv_rewind.comp`
+/// restores into the owning slot only, and the next plain pass would otherwise read poisoned taps.
+fn flush_batched_rewinds(e: &mut Engine, active: &mut [Active]) {
+    if e.spec_batch() < 2 { return; }
+    for a in active.iter_mut() {
+        let Some(sp) = a.spec_state.as_mut() else { continue };
+        if !sp.rewind { continue; }
+        match e.spec_flush_rewind_for(sp.res, sp.keep) {
+            Ok(()) => sp.rewind = false,
+            Err(err) => eprintln!("[serve] batched spec pre-tick rewind flush failed: {err:#}"),
+        }
+    }
+}
+
         // L-006: speculation bookkeeping. Solo keeps the original global teardown; Phase 3
         // detaches only the stale slot so a finishing job cannot wipe its siblings' ctl state.
         if e.borrow().spec.is_some() {
@@ -503,7 +518,16 @@ fn detach_batched(e: &mut Engine, active: &mut Vec<Active>, i: usize) {
                     .filter(|(_, a)| a.spec_batched && (!cands_ok(a) || kv.seq(a.seq).res.is_none()))
                     .map(|(i, _)| i).collect();
                 for i in bad { detach_batched(&mut e.borrow_mut(), &mut active, i); }
-                if !active.iter().any(|a| a.spec && a.spec_batched) {
+                if !active.iter().any(|a| a.spec_batched) {
+                    // No batched slot at all (a single job, or every batched slot just finished):
+                    // fall back to the solo keep/drop rule. Killing Engine.spec here would leave
+                    // `a.spec` set with no mirror, so the slot would never draft again.
+                    let keep_on = active.len() == 1 && active[0].spec && cands_ok(&active[0]);
+                    if !keep_on {
+                        e.borrow_mut().spec_off()?;
+                        for a in active.iter_mut() { a.spec = false; }
+                    }
+                } else if !active.iter().any(|a| a.spec && a.spec_batched) {
                     e.borrow_mut().spec_off()?;
                 }
             }
@@ -515,7 +539,7 @@ fn detach_batched(e: &mut Engine, active: &mut Vec<Active>, i: usize) {
         // still hot for exactly this sequence at the reuse depth (same conversation, nothing drafted since),
         // or a host snapshot of it is kept for that position (end-of-turn snapshot or checkpoint-carried one).
         // No snapshot matching the reuse depth (or an image job / logit-constraint job): plain decode as before.
-        if e.borrow().has_draft() && e.borrow().spec.is_none() && o.spec_w > 0 && active.len() == 1 && e.borrow().topk {
+        if e.borrow().spec_batch() < 2 && e.borrow().has_draft() && e.borrow().spec.is_none() && o.spec_w > 0 && active.len() == 1 && e.borrow().topk {
             let a = &active[0];
             // L-039c: the L-010 image veto is lifted - attach is safe for image turns. The drafter is fed
             // purely by the target's tap planes (dspark.rs inject reads d.taps + the tick, never token
@@ -564,7 +588,7 @@ fn detach_batched(e: &mut Engine, active: &mut Vec<Active>, i: usize) {
         // Phase 3: attach up to SPEC_B4_MAX slots when the opt-in is on and the drafter is DFly2-KV.
         // Zero draft KV / conv state means four attached slots cost no extra VRAM; ctl is rewritten
         // per slot before each draft, so one drafter instance serves all of them sequentially.
-        if e.borrow().spec_batch() >= 2 && e.borrow().has_draft() && o.spec_w > 0 && e.borrow().topk && active.len() >= 2 {
+        if e.borrow().spec_batch() >= 2 && e.borrow().has_draft() && o.spec_w > 0 && e.borrow().topk && !active.is_empty() {
             let mut attached = active.iter().filter(|a| a.spec_batched).count();
             for i in 0..active.len() {
                 if attached >= SPEC_B4_MAX { break; }
@@ -748,17 +772,20 @@ fn detach_batched(e: &mut Engine, active: &mut Vec<Active>, i: usize) {
         // fallthroughs): apply a pending conv rewind first, else the row's conv taps still hold the rejected
         // draft rows of the last partial verify batch (see engine spec_flush_rewind).
         if e.borrow().spec.is_some() {
-            e.borrow_mut().spec_flush_rewind()?;
+            e.borrow_mut().spec_flush_rewind()?;   // solo / primary mirror (DFlash-2 path unchanged)
         }
+        flush_batched_rewinds(&mut e.borrow_mut(), &mut active);
 
         // plan the tick
         let decoding = active.iter().filter(|a| a.pending.is_some()).count();
         let pf_cap = if decoding > 0 { o.prefill_with_decode } else { NMAX };
         let mut works: Vec<Work> = vec![];
+        let mut rows_by_act = vec![0usize; active.len()];
         let mut rows = 0usize;
         for (i, a) in active.iter().enumerate() {
             if let Some(t) = a.pending {
                 works.push(Work { act: i, pos: kv.seq(a.seq).tokens.len(), toks: vec![t], want: true });
+                rows_by_act[i] += 1;
                 rows += 1;
             }
         }
@@ -790,6 +817,7 @@ fn detach_batched(e: &mut Engine, active: &mut Vec<Active>, i: usize) {
                 }
                 let want = pos + n == end;
                 works.push(Work { act: i, pos, toks: a.job.prompt[pos..pos + n].to_vec(), want });
+                rows_by_act[i] += n;
                 budget -= n;
                 pos += n;
                 // the checkpoint is saved after the call: no later chunk of this sequence in it
@@ -854,9 +882,10 @@ fn detach_batched(e: &mut Engine, active: &mut Vec<Active>, i: usize) {
             }
         }
         let mbs: Vec<Vec<usize>> = mbs.into_iter().filter(|v| !v.is_empty()).collect();
+        let mut last_row: Vec<Option<(usize, usize)>> = vec![None; active.len()]; // (microbatch, row index)
         let mut batches = vec![];
         let mut outs_map: Vec<Vec<usize>> = vec![];
-        for mb in &mbs {
+        for (mi, mb) in mbs.iter().enumerate() {
             let mut b = Batch::default();
             let mut om = vec![];
             for &wi in mb {
@@ -874,6 +903,7 @@ fn detach_batched(e: &mut Engine, active: &mut Vec<Active>, i: usize) {
                     }
                     b.rows.push((res, pos as u32, t));
                 }
+                last_row[w.act] = Some((mi, b.rows.len() - 1));
                 if w.want {
                     b.outs.push(b.rows.len() - 1);
                     om.push(wi);
@@ -893,14 +923,38 @@ fn detach_batched(e: &mut Engine, active: &mut Vec<Active>, i: usize) {
         // an attached sequence's committed passes must carry the drafter side passes: run them with spec=1 (the
         // batches hold only the attached res while attached); a full-logits tick cannot (run() has no inject), so
         // detach first (flushes any pending conv rewind).
-        let spec_pass = if e.borrow().spec.is_some() && use_cands { 1u8 } else { 0u8 };
+        let mut spec_pass = if e.borrow().spec.is_some() && use_cands { 1u8 } else { 0u8 };
+        // Phase 3: exact per-slot frow. A slot whose last committed row is in an earlier microbatch
+        // has had its d.taps plane-3 row and QSA sel row overwritten by a later microbatch; no draft
+        // may read it, so fall back to a plain spec=0 tick (reattached next tick).
+        let mut slot_frow: Vec<Option<usize>> = vec![None; active.len()];
+        if spec_pass == 1 && e.borrow().spec_batch() >= 2 {
+            let final_mb = batches.len().saturating_sub(1);
+            let stale = active.iter().enumerate().any(|(i, a)| {
+                a.spec_batched && a.spec && rows_by_act[i] > 0
+                    && last_row[i].is_some_and(|(m, _)| m != final_mb)
+            });
+            if stale {
+                // Correctness first: plain spec=0 tick; reattach next tick.
+                spec_pass = 0;
+            } else {
+                for i in 0..active.len() {
+                    if active[i].spec_batched && active[i].spec && rows_by_act[i] > 0 {
+                        slot_frow[i] = b4_plain_frow(last_row[i], final_mb);
+                    }
+                }
+            }
+        }
         if e.borrow().spec.is_some() && spec_pass == 0 {
+            flush_batched_rewinds(&mut e.borrow_mut(), &mut active);
             e.borrow_mut().spec_off()?;
             for a in active.iter_mut() {
                 a.spec = false;
+                a.spec_batched = false;
+                a.spec_state = None;
             }
         }
-        if spec_pass == 1 {
+        if spec_pass == 1 && e.borrow().spec_batch() < 2 {
             debug_assert!(batches.iter().all(|b| b.rows.iter().all(|r| Some(r.0) == kv.seq(active[works[0].act].seq).res)));
         }
         let t_fwd = timing.then(Instant::now);
@@ -948,20 +1002,23 @@ fn detach_batched(e: &mut Engine, active: &mut Vec<Active>, i: usize) {
             }
         }
         if spec_pass == 1 {
-            // the drafter's context KV covers all committed rows of the pass; the last microbatch's final row
-            // is the f_rnn source in d.taps (each microbatch writes rows 0..batch.len()-1, never summed across microbatches).
             let nrows: usize = batches.iter().map(|b| b.rows.len()).sum();
-            let last_rows = batches.last().map_or(nrows, |b| b.rows.len());
-            e.borrow_mut().spec_note_pass_batch(nrows, last_rows);
-            // Phase 3: the Engine mirrors only its primary slot; keep each batched slot's own
-            // f_rnn row / dlen aligned with the committed rows of this tick.
-            if e.borrow().spec_batch() >= 2 {
-                for a in active.iter_mut().filter(|a| a.spec_batched) {
-                    if let Some(sp) = a.spec_state.as_mut() {
-                        sp.frow = last_rows.saturating_sub(1);
-                        sp.dlen += nrows;
+            if e.borrow().spec_batch() >= 2 && active.iter().any(|a| a.spec_batched && a.spec) {
+                // Each slot owns its own tap/sel row; idle slots are left untouched.
+                for (i, a) in active.iter_mut().enumerate() {
+                    if !a.spec_batched || !a.spec || rows_by_act[i] == 0 { continue; }
+                    if let (Some(sp), Some(frow)) = (a.spec_state.as_mut(), slot_frow[i]) {
+                        sp.frow = frow;
+                        sp.dlen += rows_by_act[i];
                     }
                 }
+                // Mirror length only; its frow is NOT a draft source in batched mode, so never
+                // stamp last_rows-1 onto it (that row belongs to one slot, not the batch).
+                e.borrow_mut().spec_note_pass_dlen(nrows);
+            } else {
+                // Solo / DFlash-2: the last microbatch's final row is the f_rnn source in d.taps.
+                let last_rows = batches.last().map_or(nrows, |b| b.rows.len());
+                e.borrow_mut().spec_note_pass_batch(nrows, last_rows);
             }
         }
         // checkpoints at turn starts and at the end of the prompt (hybrid-cache overhaul): always the cheap
@@ -1107,6 +1164,23 @@ fn sample_next(a: &mut Active, logits: &mut [f32]) -> Result<Option<u32>> {
     Ok(Some(tok))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct B4RowState { frow: usize, rewind: bool, keep: usize }
+
+/// `frow` indexes absolute verify/tap rows; `keep` indexes the per-run 11-row conv history
+/// written by conv.comp mode 2 (`engine/shaders/conv.comp:157-161`). Never mix them.
+fn b4_verify_state(row0: usize, accepted: usize, w: usize) -> B4RowState {
+    debug_assert!(row0 <= 24, "row0 must be a slot offset (0..=24)");
+    debug_assert!(accepted <= w && w < DBLOCK);
+    B4RowState { frow: row0 + accepted, rewind: accepted + 1 < w + 1, keep: accepted + 1 }
+}
+
+/// A committed plain tick is valid only for the slot whose last row is in the FINAL microbatch:
+/// earlier microbatches overwrite d.taps rows 0..n-1 and QSA sel rows 0..n-1.
+fn b4_plain_frow(last: Option<(usize /*mb*/, usize /*row*/)>, final_mb: usize) -> Option<usize> {
+    last.and_then(|(m, r)| (m == final_mb).then_some(r))
+}
+
 /// Phase 3: one ready slot of a batched DFly2-KV round. `sp` is a snapshot of the slot's state
 /// before the round; the Engine keeps only its primary slot's Spec.
 #[derive(Clone, Copy)]
@@ -1189,10 +1263,11 @@ fn spec_round_commit(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, an
         // Zero-state DFly2-KV: keep the worker's per-slot state and the Engine's primary mirror in
         // step, but settle seal / QSA frontier from the explicit positions (no global spec_off).
         if let Some(sp) = a.spec_state.as_mut() {
-            sp.frow = row0 + accepted;
+            let st = b4_verify_state(row0, accepted, w);
+            sp.frow = st.frow;                 // absolute verify row: correct here
             sp.dlen = pos0 + accepted + 1;
-            sp.rewind = accepted + 1 < w + 1;
-            sp.keep = row0 + accepted + 1;
+            sp.rewind = st.rewind;
+            sp.keep = st.keep;                 // per-run conv_hist row: accepted + 1, NOT row0 + accepted + 1
         }
         if let Some(sp) = e.spec.as_mut() {
             if sp.res == res {
@@ -1688,5 +1763,41 @@ fn reserve_or_park(e: &Engine, kv: &mut Kv, s: usize, need: usize) -> Result<()>
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod spec_b4_tests {
+    use super::{b4_plain_frow, b4_verify_state};
+
+    /// Partial round -> pre-tick flush at every combined-batch slot offset. The old
+    /// `sp.keep = row0 + accepted + 1` fails row0=8/16/24 with an OOB conv_rewind history read.
+    #[test]
+    fn partial_round_keep_is_per_run_not_verify_row_offset() {
+        for row0 in [0usize, 8, 16, 24] {
+            for w in [1usize, 3, 7] {
+                for accepted in 0..w { // partial only; full rounds do not rewind
+                    let st = b4_verify_state(row0, accepted, w);
+                    assert_eq!(st.frow, row0 + accepted, "frow must stay an absolute verify row");
+                    assert_eq!(st.keep, accepted + 1, "row0 {row0} leaked into conv keep");
+                    assert!(st.rewind, "partial round must leave a pending rewind");
+                    assert!(st.keep + 2 <= 10, "conv_rewind.comp:34 would read OOB");
+                }
+                let full = b4_verify_state(row0, w, w);
+                assert!(!full.rewind);
+                assert_eq!(full.keep, w + 1);
+                assert!(full.keep + 2 <= 10);
+            }
+        }
+    }
+
+    /// Plain tick: exact per-slot row only from the final microbatch; idle and stale slots stay
+    /// untouched instead of inheriting `last_rows - 1`.
+    #[test]
+    fn plain_tick_frow_is_final_microbatch_only() {
+        assert_eq!(b4_plain_frow(Some((1, 3)), 1), Some(3)); // slot's last row in final mb
+        assert_eq!(b4_plain_frow(Some((0, 3)), 1), None);    // overwritten by mb 1 -> fallback
+        assert_eq!(b4_plain_frow(None, 1), None);            // idle slot
+        assert_eq!(b4_plain_frow(Some((0, 0)), 0), Some(0)); // 4 decode rows, one mb (Gate C)
     }
 }
