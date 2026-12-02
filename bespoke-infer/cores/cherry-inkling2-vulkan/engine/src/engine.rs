@@ -695,12 +695,22 @@ fn pf_moe_down_opt() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_PF_MOE_DOWN_OPT", true));
     *ON
 }
-/// Analytic LDS of the v5 TK=64 MoE-down tile (RM=8, RN=4, TX=16, RAW=0, BUF=2, XB=2, 1 KiB
-/// allocation granule): fmt 11 = 31,772 B -> 32 KiB; fmt 10 = 27,744 B -> 28 KiB. Both meet the
-/// <= 32,768 B / 2 WG-per-CU gate. This is a static gate; VGPR <= 128 is still a GPU shaderstats gate.
-const PF_MOE_DOWN_LDS_FMT11: usize = 31_772;
-const PF_MOE_DOWN_LDS_FMT10: usize = 27_744;
-const _: () = assert!(PF_MOE_DOWN_LDS_FMT11 <= 32_768 && PF_MOE_DOWN_LDS_FMT10 <= 32_768);
+
+/// L-073 Target 1: zero-roundtrip ctrl_down via `gemm2.comp` NORM_PROLOGUE (constant_id 13).
+/// The exact 64x128 / TK=16 / KS=16 tile is kept: ctrl modes 3/4 write only inv_rms into
+/// c.cg's first n*2 floats and gemm2 scales raw cur/msg loads in-register, so the f32 product
+/// and the full split-K sum order are unchanged. Strict 0/1, default 1 after the owner's paired
+/// ABBA (ctrl_down 55.1 -> 47.1 ms, ctrl 18.8 -> 13.6 ms; 1.63 s / 2513 tok/s) and 100% bitwise
+/// identical (KL 0.000000). Replay bit 30 keeps the changed dispatch set frozen.
+/// Like the other zero-IO arm it ignores `AUX_PROF` so the profiler can time the new pipeline.
+fn pf_ctrl_norm_prologue() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_PF_CTRL_NORM_PROLOGUE", true));
+    *ON
+}
+/// Pure form of the NORM_PROLOGUE gate, shared by the dispatch and its replay bit.
+pub(crate) fn pf_ctrl_norm_gate(pf: bool, spec: u8, emu: bool, skipped: bool, enabled: bool) -> bool {
+    pf && spec != 2 && !emu && !skipped && enabled
+}
 /// Wave D: dense Q8_0 prefill XQ2 (register-resident X) behind replay bit 24. Strict 0/1,
 /// default 0 until the paired GPU A/B and shaderstats gate pass. Only `pf && spec != 2` arms
 /// it; decode and speculative verify keep the 100-B push and LDS X staging by construction.
@@ -931,6 +941,9 @@ const ARM_PF_CTRL: u32 = 1 << 19;
 const ARM_PF_MIX_FUSED: u32 = 1 << 20;
 const ARM_PF_ROUTER_MROW: u32 = 1 << 21;
 const ARM_PF_CONV_SLIDE: u32 = 1 << 22;
+/// L-073: the ctrl_down NORM pipeline (bit 30) is a boot-frozen prefill arm.
+/// Decode and spec=2 always keep bit 30 at 0.
+const ARM_PF_CTRL_NORM: u32 = 1 << 30;
 
 /// Tier 2 ROI #9: fused gain+forget F32 prefill GEMM (two `gemm2` calls -> one dispatch).
 /// GPU-verified: bitwise identical (KL 0.000000), ABBA -20 ms / 4096 tok. Default ON;
@@ -1120,7 +1133,7 @@ fn moe_gu_rows(t: &crate::model::Tensor, arms: u32) -> usize {
         gu_rm() as usize * tx as usize
     }
 }
-/// rows per item tile of the prefill down GEMM: 64 on the v5 TN128 tile (RM = 4), else 8 x tx
+/// rows per item tile of the prefill down GEMM: 64 on the v5 RM=4 TN=128 tile, else 8 x tx
 /// (128 rows on the mmq tile tx = 16, 256 on the gemm2 fallback tx = 32). Same contract as
 /// `moe_gu_rows`: moe_route's down row_tiles divide D by this height.
 fn moe_dn_rows(t: &crate::model::Tensor, arms: u32) -> usize {
@@ -3126,6 +3139,57 @@ impl K<'_> {
         if ks > 1 {
             // explicit barriers: inside a group of independent dispatches the partial sums must still land before
             // ksum, and gsplit is reused by the next split GEMM
+            rec.barrier(self.g());
+            let pk = self.g().pipe("ksum", &[])?;
+            let total = self.n * t.rows();
+            let push = Push::new().p(self.c.bufs.gsplit.addr).p(y).u(total as u32).u(ks as u32);
+            rec.dispatch(self.g(), &pk, &push, (total.div_ceil(256) as u32, 1, 1));
+            rec.barrier(self.g());
+        }
+        rec.tag = None;
+        Ok(())
+    }
+
+    /// L-073 Target 1: the shipped ctrl_down GEMM's inputs are replaced by raw cur / msg rows and
+    /// the inv_rms table written into `inv_rms` (c.cg's first n*2 floats). Everything else - the
+    /// FMT=0 / MOE=0 / RM=4 / RN=8 / TK=16 / KS=16 spec, push size, grid, split-K and ksum -
+    /// mirrors `gemm_inner` exactly; only the NORM specialization and the aliased pointers differ.
+    pub fn gemm_ctrl_norm(&self, rec: &mut Rec, t: &Tensor, cur: u64, msg: u64, inv_rms: u64, y: u64, label: &'static str) -> Result<()> {
+        ensure!(t.fmt == 0 && t.rows() == 64 && t.k() == 2 * D && t.row_bytes == t.k() * 4,
+            "NORM_PROLOGUE: expects F32 [64 x 2D] ctrl_down (fmt {}, rows {}, k {})", t.fmt, t.rows(), t.k());
+        let ks = split_k_cap(t.rows(), t.k(), pf_ctrl_kscap());
+        ensure!(ks == 1 || ks * NMAX * t.rows() * 4 <= self.c.bufs.gsplit.bytes, "split-K buffer too small");
+        let p = self.g().pipe("gemm2", &[0, 0, 16, 8, 16, ks as u32, 0, 0, 4, wskip(), 0, gemm2_swizzle(false), 0, 1])?;
+        let dst = if ks > 1 { self.c.bufs.gsplit.addr } else { y };
+        // Shader block: w, x=cur, y, tick, list=msg, items=inv_rms, scale, tabs; dense F32
+        // ignores scale/tabs. ldx = D is the raw cur/msg row stride; K stays 2D, n = 0 (tick).
+        let push = Push::new()
+            .p(t.addr)
+            .p(cur)
+            .p(dst)
+            .p(self.tick)
+            .p(msg)
+            .p(inv_rms)
+            .p(self.c.bufs.ones.addr)
+            .p(self.c.bufs.tabs.addr)
+            .u(t.row_bytes as u32)
+            .u(t.k() as u32)
+            .u(t.rows() as u32)
+            .u(0)
+            .u(D as u32)
+            .u(t.rows() as u32)
+            .u((self.n * t.rows()) as u32)
+            .u(1)
+            .u(0);
+        assert_eq!(push.0.len(), 100, "gemm2 NORM push layout (112 B shader block, 3 trailing soa_* zero-padded)");
+        let s = gemm2_swizzle(false) as usize;
+        rec.tag = Some(label);
+        rec.dispatch(self.g(), &p, &push, (
+            (if s > 1 { t.rows().div_ceil(128 * s) * s } else { t.rows().div_ceil(128) }) as u32,
+            (if s > 1 { self.n.div_ceil(128 * s) * s } else { self.n.div_ceil(128) }) as u32,
+            ks as u32,
+        ));
+        if ks > 1 {
             rec.barrier(self.g());
             let pk = self.g().pipe("ksum", &[])?;
             let total = self.n * t.rows();
@@ -5340,6 +5404,11 @@ impl Engine {
         // omits `!self.prof` so AUX_PROF=1 can time the fused dispatch exactly.
         let pf_io = pf_ctrl_io_gate(k.pf(), k.spec, self.emu, skip("ctrl"), pf_ctrl_fuse_io())
             && cs.iter().all(|c| ks8_shape(c.0));
+        // L-073 Target 1: same prefill-only boundary as Fusion A, but independent (bit 30).
+        // The inv_rms-only ctrl pre-norm (modes 3/4) and the NORM gemm2 ctrl_down replace
+        // the cg write + cg read pair without changing the GEMM tile or split-K order.
+        let pf_norm = pf_ctrl_norm_gate(k.pf(), k.spec, self.emu, skip("ctrl"), pf_ctrl_norm_prologue())
+            && cs.iter().all(|c| ks8_shape(c.0));
         if ks8 {
             for i in 0..nc {
                 ensure!(set(i).cgate.bytes >= k.n * 64 * 8 * 4, "ctrl_ks8: cgate holds the [n][8][64] f32 partials");
@@ -5366,14 +5435,15 @@ impl Engine {
                 .u(D as u32)
                 .u(D as u32)
                 .u(D as u32)
-                .u(2)
+                .u(if pf_norm { 4 } else { 2 })
                 .u(if same { 1 } else { 3 })
                 .f(0.0);
             rec.dispatch(g, &p, &push, (k.n as u32, if same { 4 } else { 6 }, 1));
         } else {
             for (i, &(_, cur, msg, _)) in cs.iter().enumerate() {
                 let c = set(i);
-                let push = Push::new().p(cur).p(msg).p(c.cg.addr).p(c.cgain.addr).p(c.cforget.addr).p(k.tick).p(cur).p(cur).p(0).p(0).p(0).p(0).p(0).p(0).u(D as u32).u(D as u32).u(D as u32).u(0).u(1).f(0.0);
+                let mode = if pf_norm { 3 } else { 0 };
+                let push = Push::new().p(cur).p(msg).p(c.cg.addr).p(c.cgain.addr).p(c.cforget.addr).p(k.tick).p(cur).p(cur).p(0).p(0).p(0).p(0).p(0).p(0).u(D as u32).u(D as u32).u(D as u32).u(mode).u(1).f(0.0);
                 // grid.y = 2: one workgroup per (row, half of the concat norm) — L-004
                 rec.dispatch(g, &p, &push, (k.n as u32, 2, 1));
             }
@@ -5446,6 +5516,13 @@ impl Engine {
                 .u(w(0).k() as u32).u(w(0).rows() as u32).u(0).u(0).f(1.0).u(1);
             assert_eq!(push.0.len(), 128, "ctrl_down_packed push layout");
             rec.dispatch(g, &pd, &push, (w(0).rows() as u32, 1, 3));
+        } else if pf_norm {
+            // L-073: one NORM gemm2 per control; p.x = cur, p.list = msg, p.items = c.cg's
+            // inv_rms table. Same weight, grid, split-K and cgate destination as mmv_l's gemm.
+            for (i, &(j, cur, msg, _)) in cs.iter().enumerate() {
+                let c = set(i);
+                k.gemm_ctrl_norm(rec, lw.get(&format!("loop_{}_ctrl_down.weight", name(j))), cur, msg, c.cg.addr, c.cgate.addr, "ctrl_down")?;
+            }
         } else {
             for (i, &(j, ..)) in cs.iter().enumerate() {
                 let c = set(i);
@@ -5857,6 +5934,9 @@ impl Engine {
         if pf_arm && mmq_iq2() && mmq_active() && mmq_xq() { a |= ARM_MMQ_IQ2; }
         if pf_arm && mmq_iq4nl() && mmq_active() && mmq_v5() && mmq_xq() { a |= ARM_MMQ_IQ4NL; }
         if pf_arm && pf_moe_down_opt() && mmq_active() && mmq_v5() && mmq_xq() { a |= ARM_PF_MOE_DOWN_OPT; }
+        // L-073: independent boot-frozen prefill arm. Bit 30 freezes the NORM gemm2 pipeline;
+        // decode and spec=2 keep it at 0.
+        if pf_arm && pf_ctrl_norm_prologue() { a |= ARM_PF_CTRL_NORM; }
         // Tier 2: boot-frozen dispatch sets. All remaining arms are prefill/spec != 2, so decode bits stay 0.
         if pf_arm && (pf_ctrl_gf_fused() || pf_ctrl_kscap() != 32) {
             a |= ARM_PF_CTRL;
@@ -8860,5 +8940,26 @@ mod pf_conv_slide_tests {
         assert_eq!(ARM_PF_CONV_SLIDE & ARM_PF_CTRL_IO, 0);
         assert_eq!(ARM_PF_CONV_SLIDE & ARM_PF_CTRL, 0);
         assert_eq!(ARM_PF_CONV_SLIDE & ARM_PF_MIX_FUSED, 0);
+    }
+}
+
+#[cfg(test)]
+mod pf_norm_tests {
+    use super::{pf_ctrl_norm_gate, ARM_PF_CTRL_NORM};
+
+    #[test]
+    fn norm_prologue_gate_is_plain_prefill_only() {
+        assert!(pf_ctrl_norm_gate(true, 0, false, false, true));
+        assert!(pf_ctrl_norm_gate(true, 1, false, false, true)); // draft capture
+        assert!(!pf_ctrl_norm_gate(false, 0, false, false, true)); // decode
+        assert!(!pf_ctrl_norm_gate(true, 2, false, false, true)); // speculative verify
+        assert!(!pf_ctrl_norm_gate(true, 0, true, false, true)); // emulation
+        assert!(!pf_ctrl_norm_gate(true, 0, false, true, true)); // AUX_SKIP=ctrl
+        assert!(!pf_ctrl_norm_gate(true, 0, false, false, false)); // toggle off
+    }
+
+    #[test]
+    fn replay_bit_30_is_ctrl_norm() {
+        assert_eq!(ARM_PF_CTRL_NORM, 1 << 30);
     }
 }

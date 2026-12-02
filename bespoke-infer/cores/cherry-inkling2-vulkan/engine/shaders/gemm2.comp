@@ -23,6 +23,9 @@ layout(constant_id = 9) const uint WSKIP = 1u;   // waves whose tokens all lie p
 layout(constant_id = 10) const uint FP16 = 0u;   // L-020a5b
 layout(constant_id = 11) const uint SWIZZLE = 1u;
 layout(constant_id = 12) const uint SOA = 0u;    // 1: ffn_gate_up_exps in expert-local SoA planes (RAW = 1 only)
+// L-073: NORM_PROLOGUE (strict opt-in) - the F32 ctrl_down input is raw [n][2D] (cur || msg);
+// inv_rms[row][half] lives in the first n*2 floats of p.items. FMT/MOE/RM/RN/TK/KS stay unchanged.
+layout(constant_id = 13) const uint NORM = 0u;
 const uint TY = 256u / TX;                      // threads along tokens (TN = RN TY)
 const uint TM = RM * TX;
 const uint TN = RN * TY;
@@ -31,6 +34,8 @@ shared vec4 Wt[F16_MOE ? 1u : TK][F16_MOE ? 1u : TM / 4u];
 shared vec4 Xt[F16_MOE ? 1u : TK][F16_MOE ? 1u : TN / 4u];
 shared f16vec4 Wt16[F16_MOE ? TK : 1u][F16_MOE ? TM / 4u : 1u];
 shared f16vec4 Xt16[F16_MOE ? TK : 1u][F16_MOE ? TN / 4u : 1u];
+// Two RMS scale planes per token (cur / msg), staged once per workgroup; one dead float when NORM = 0.
+shared float SA[NORM != 0u ? 2u * TN : 1u];
 // One TK-step tile accumulates in f16 pairs (fma(f16vec2,...) -> v_pk_fma_f16) and flushes to the FP32
 // accumulator once per step; ACO is expected to keep the f16 pairs packed end to end (ISA gate in L-020a5b).
 const uint DQ16_GRID_ = FMT == 6u ? 512u : FMT == 7u ? 1024u : FMT == 8u ? 2048u : FMT == 9u ? 256u : 288u;
@@ -102,6 +107,14 @@ layout(push_constant, scalar) uniform P {
     uint acc;
     uint soa_a, soa_b, soa_c;   // SOA = 1: expert-local plane offsets (d is 0); 0 for canonical tensors
 } p;
+// Address of X[k] for one staging slot. With NORM = 0 this is the shipped p.x + row*ldx + k.
+// With NORM = 1 the first D values come from p.x (cur) and the rest from p.list (msg),
+// each with its own D-based row offset; the K slice and kq order are untouched.
+uint64_t x_addr_norm(uint row, uint k) {
+    uint h = k < p.K / 2u ? 0u : 1u;
+    uint kk = k - h * (p.K / 2u);
+    return (h == 0u ? p.x : p.list) + uint64_t(row) * p.ldx * 4u + uint64_t(kk) * 4u;
+}
 
 const uint RPS = RAW != 0u ? (TM * RWW + 255u) / 256u : 1u;   // raw words per thread per superblock
 uint rpre[RPS];
@@ -180,12 +193,14 @@ void main() {
     const uint XV = TN * TK / 4u;          // vec4 per step
     const uint XS = (XV + 255u) / 256u;    // per thread
     uint64_t xa[XS];   // a valid address even for tokens past n_tok (never null: llvmpipe speculates loads)
+    uint xrow[XS];     // NORM only: row of this staging slot (cur / msg share the D row stride)
     bool xok[XS];
     for (uint s = 0u; s < XS; ++s) {
         uint tok = (t + 256u * s) % TN;
         xok[s] = tok < n_tok;
         uint xr = xok[s] ? (MOE != 0u ? GU32(p.list).v[off + tok] / p.xdiv : off + tok) : 0u;
         xa[s] = p.x + uint64_t(xr) * p.ldx * 4u;
+        if (NORM != 0u) xrow[s] = xr;
     }
     const uint WS = (TM * TK / 8u + 255u) / 256u;   // 8-value units per thread per step
     uint kspan = p.K / KS, kb = gl_WorkGroupID.z * kspan;
@@ -194,12 +209,25 @@ void main() {
     if (dq16_fmt()) dq16_tables(p.tabs, t, 256u);   // visible after the first loop barrier
     g_wbase = wbase; g_m0 = m0; g_t = t;
     if (RAW != 0u) raw_load(kb >> 8);
+    if (NORM != 0u) {
+        // inv_rms is [n][2] f32, one cur scale and one msg scale per token. One writer per token;
+        // the loop's first barrier publishes it before any X tile is consumed.
+        for (uint s = 0u; s < XS; ++s) {
+            uint tok = t + 256u * s;
+            if (tok < TN && tok < n_tok) {
+                uint64_t ia = p.items + uint64_t((off + tok) * 2u) * 4u;
+                SA[tok] = ldf(ia, 0u);
+                SA[TN + tok] = ldf(ia, 1u);
+            }
+        }
+    }
     // X tile of the first step in registers; each step stores it and loads the next one (in flight during compute)
     vec4 xpre[XS];
     for (uint s = 0u; s < XS; ++s) {
         uint idx = t + 256u * s;
         uint kq = idx / TN;
-        xpre[s] = idx < XV ? V4(xa[s] + uint64_t(kb) * 4u).v[kq] : vec4(0.0);
+        uint64_t xaddr = NORM != 0u ? x_addr_norm(xrow[s], kb) : xa[s] + uint64_t(kb) * 4u;
+        xpre[s] = idx < XV ? V4(xaddr).v[kq] : vec4(0.0);
         if (!xok[s]) xpre[s] = vec4(0.0);
     }
     for (uint k0 = kb; k0 < kb + kspan; k0 += TK) {
@@ -260,6 +288,10 @@ void main() {
             if (idx >= XV) break;
             uint tok = idx % TN, kq = idx / TN;
             vec4 v = xpre[s];
+            if (NORM != 0u) {
+                // Same f32 multiply as ctrl mode 0/2 wrote into cg; store-order and K order unchanged.
+                v *= SA[(k0 < p.K / 2u ? 0u : TN) + tok];
+            }
             if (!F16_MOE) {
                 Xt[4u * kq][tok >> 2][tok & 3u] = v.x;
                 Xt[4u * kq + 1u][tok >> 2][tok & 3u] = v.y;
@@ -273,7 +305,7 @@ void main() {
                 Xt16[4u * kq + 3u][tok >> 2u][tok & 3u] = float16_t((!isnan(v.w) && !isinf(v.w)) ? clamp(v.w, -64.0f, 64.0f) : 0.0);
             }
             if (k0 + TK < kb + kspan) {
-                xpre[s] = V4(xa[s] + uint64_t(k0 + TK) * 4u).v[kq];
+                xpre[s] = NORM != 0u ? V4(x_addr_norm(xrow[s], k0 + TK)).v[kq] : V4(xa[s] + uint64_t(k0 + TK) * 4u).v[kq];
                 if (!xok[s]) xpre[s] = vec4(0.0);
             }
         }

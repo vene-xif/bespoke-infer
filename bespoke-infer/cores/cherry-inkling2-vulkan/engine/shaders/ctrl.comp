@@ -21,6 +21,60 @@ void main() {
     uint r = gl_WorkGroupID.x;
     if (r >= tick_n(p.tick)) return;
     uint t = gl_LocalInvocationID.x;
+    // L-073 NORM_PROLOGUE: modes 3 (single) / 4 (grouped) compute the SAME wg_sum / sa as modes 0 / 2,
+    // but write only inv_rms[r*2 + half] into the first n*2 floats of c.cg (16 KiB at n = 2048).
+    // The down GEMM then scales the raw cur / msg loads itself; the normalized concat is never materialized.
+    if (p.mode == 3u || p.mode == 4u) {
+        bool grouped = p.mode == 4u;
+        uint y = grouped ? gl_WorkGroupID.y : 0u;
+        uint half_ = grouped ? 0u : gl_WorkGroupID.y;
+        uint ncur = grouped ? p.ncur : 1u;
+        bool norm_cur = grouped ? y < ncur : half_ == 0u;
+        uint ci = grouped ? (norm_cur ? y : y - ncur) : 0u;
+        uint64_t src;
+        if (norm_cur) {
+            src = ncur == 3u && y == 1u ? p.cur1 : ncur == 3u && y == 2u ? p.cur2 : p.cur;
+        } else {
+            src = ci == 1u ? p.msg1 : ci == 2u ? p.msg2 : p.msg;
+        }
+        float x[12];
+        float a = 0.0;
+        if (grouped) {
+            F32 srcv = F32(src + uint64_t(r) * p.D * 4u);
+            for (uint j = 0u; j < 12u; ++j) {
+                uint i = t + 256u * j;
+                x[j] = i < p.D ? srcv.v[i] : 0.0;
+                a += x[j] * x[j];
+            }
+        } else {
+            F32 srcv = F32(src + uint64_t(r) * (half_ == 0u ? p.ldc : p.ldm) * 4u);
+            for (uint j = 0u; j < 12u; ++j) {
+                uint i = t + 256u * j;
+                x[j] = i < p.D ? srcv.v[i] : 0.0;
+                a += x[j] * x[j];
+            }
+        }
+        a = wg_sum(a);
+        float sa = 1.0 / sqrt(a / float(p.D) + 1e-6);
+        if (!grouped) {
+            F32(p.g + uint64_t(r * 2u + half_) * 4u).v[0] = sa;
+        } else {
+            for (uint s = 0u; s < 3u; ++s) {
+                uint gi;
+                if (norm_cur) {
+                    if (ncur == 3u && s != y) continue;
+                    gi = s;
+                } else {
+                    if (s != 0u) continue;
+                    gi = ci;
+                }
+                uint64_t ga = gi == 1u ? p.g1 : gi == 2u ? p.g2 : p.g;
+                uint slot = norm_cur ? 0u : 1u;
+                F32(ga + uint64_t(r * 2u + slot) * 4u).v[0] = sa;
+            }
+        }
+        return;
+    }
     if (p.mode == 2u) {
         uint y = gl_WorkGroupID.y;
         uint ncur = p.ncur;                      // 1 (cur shared) or 3

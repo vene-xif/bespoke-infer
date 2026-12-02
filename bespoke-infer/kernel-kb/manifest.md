@@ -259,3 +259,40 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 - `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-072)
 - `cores/cherry-inkling2-vulkan/engine/shaders/gemm_mmq_gu_q8.comp` (IQ2 LDS codebooks, `g_d` hoist, dwordx2 `xpre_load`, call-site guards)
 - no engine, selftest, toggle, replay bit, VRAM or GPU benchmark change in this pass
+
+## 2026-12-02 cherry prefill ctrl_down NORM_PROLOGUE adopted / down RM=4 deleted after regression (gfx1030)
+
+- `records/2026-12-02_pf-ctrl-norm-prologue_attempt01.md` (refine; adopted on owner ABBA, default 1)
+- `records/2026-12-02_pf-down-rm4_attempt01.md` (deleted: owner ABBA regressed gemm_down 290 -> 315 ms; dead-end row retained)
+- `index.md` (down-RM4 line replaced by the dense K-quant REGX record; NORM line records adoption)
+- `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-073 adopted, L-074 replaced by the K-quant REGX landing)
+- `cores/cherry-inkling2-vulkan/README.md` (NORM default 1; down-RM4 row removed; K-quant row added)
+- `cores/cherry-inkling2-vulkan/engine/shaders/gemm2.comp` (NORM constant_id 13, SA scale staging, aliased X source)
+- `cores/cherry-inkling2-vulkan/engine/shaders/ctrl.comp` (modes 3/4, inv_rms-only writes)
+- `cores/cherry-inkling2-vulkan/engine/src/engine.rs` (NORM default 1, down-RM4 removal, dense K-quant flag/bit 31/XQ2 widening/whitelist tests)
+- no GPU dispatch, benchmark, service or bundle change in this pass
+
+## 2026-12-02 cherry dense K-quant REGX + down-RM4 rollback (gfx1030)
+
+- `records/2026-12-02_dense-kquant-regx_attempt01.md` (new, draft; inconclusive, GPU gates pending)
+- `records/2026-12-02_pf-down-rm4_attempt01.md` (deleted; regression 290 -> 315 ms)
+- `deadends.md` (+1 line for the down-RM4 regression)
+- `index.md` (+1 line, +1 amended line)
+- `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-073 owner ABBA/default flip, L-074 replaced)
+- `cores/cherry-inkling2-vulkan/README.md` (NORM_PROLOGUE default 1, DOWN_RM4 removed, DENSE_KQUANT_REGX added)
+- `cores/cherry-inkling2-vulkan/engine/shaders/gemm_mmq_v5.comp` (KQREGX spec 13, REGX_FMT whitelist, Xsum record load, structural Xsum LDS drop)
+- `cores/cherry-inkling2-vulkan/engine/shaders/xq2_transpose.comp` (160-B record, canonical sum at +144)
+- `cores/cherry-inkling2-vulkan/engine/src/engine.rs` (CHERRY_DENSE_KQUANT_REGX default 0, bit 31, 160-B arena, 14-word spec on K-quant REGX, tests; rm4 removal)
+- `cores/cherry-inkling2-vulkan/engine/src/selftest.rs` (160-B XQ2 layout oracle now checks xsum)
+- no GPU dispatch, benchmark, service or bundle change in this pass
+
+## 2026-12-02 cherry dense K-quant REGX reverted after owner GPU regression (gfx1030)
+
+- `records/2026-12-02_dense-kquant-regx_attempt01.md` (deleted; +40 ms on the owner's GPU)
+- `deadends.md` (+1 row for the +40 ms regression; stale bit-31 clause in the RM4 row removed)
+- `index.md` (dense K-quant row removed; NORM_PROLOGUE row kept)
+- `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-074 marked reverted, L-075 added, L-073 bit-31 cross-reference removed)
+- `cores/cherry-inkling2-vulkan/README.md` (DENSE_KQUANT_REGX row removed; NORM_PROLOGUE default 1 kept)
+- `cores/cherry-inkling2-vulkan/engine/shaders/gemm_mmq_v5.comp`, `xq2_transpose.comp`, `engine/src/selftest.rs` (restored to HEAD 003b960)
+- `cores/cherry-inkling2-vulkan/engine/src/engine.rs` (flag, bit 31, 160-B arena, 14-word spec, whitelist and tests removed; NORM/bit 30 kept)
+- verification: 100/100 shaders via glslc + spirv-val, release build clean, 54/54 CPU tests; no GPU run in this pass
