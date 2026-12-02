@@ -147,6 +147,10 @@ enum Cmd {
         /// DSpark drafter GGUF (L-006); --no-draft or CHERRY_NO_SPEC=1 runs without speculation
         #[arg(long, default_value = "/mnt/dura/models/inkling2/dspark-Inkling-2-Mini-Q8_0.gguf")]
         draft: PathBuf,
+        /// Q4_K/Q5_K/Q6_K hot-vocabulary shortlist head for a DFly2-KV drafter (Phase 2B). Also read from
+        /// CHERRY_DRAFT_LM_HEAD when absent.
+        #[arg(long)]
+        draft_lm_head: Option<PathBuf>,
         #[arg(long)]
         no_draft: bool,
         /// draft width for speculative rounds (L-006 engine bench: width 3 dominates 7 on short and long context)
@@ -202,6 +206,10 @@ enum Cmd {
         widths: String,
         #[arg(long, default_value = "/mnt/dura/models/inkling2/dspark-Inkling-2-Mini-Q8_0.gguf")]
         draft: PathBuf,
+        /// Q4_K/Q5_K/Q6_K hot-vocabulary shortlist head for a DFly2-KV drafter (Phase 2B, default on for the
+        /// surgical bundle when CHERRY_DRAFT_LM_HEAD is set)
+        #[arg(long)]
+        draft_lm_head: Option<PathBuf>,
     },
     /// L-014: multi-turn / prefix-cache speculation gate: drive `serve`'s worker with a scripted conversation
     /// set (continuation, interleaved two conversations with drafter snapshot/restore, fork-after-rollback)
@@ -291,6 +299,15 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+}
+
+/// --draft-lm-head wins; CHERRY_DRAFT_LM_HEAD is the scriptable fallback (empty = unset).
+fn draft_lm_head_arg(flag: Option<PathBuf>) -> Option<PathBuf> {
+    flag.or_else(|| {
+        std::env::var_os("CHERRY_DRAFT_LM_HEAD")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
 }
 
 fn main() -> Result<()> {
@@ -629,7 +646,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Serve { addr, name, hf, slots, state_slots, host_pages, max_tokens, ctx, kv, kv_tail, draft, no_draft, draft_max, mmproj, no_mmproj } => {
+        Cmd::Serve { addr, name, hf, slots, state_slots, host_pages, max_tokens, ctx, kv, kv_tail, draft, draft_lm_head, no_draft, draft_max, mmproj, no_mmproj } => {
             std::env::set_var("CHERRY_KV", &kv);
             std::env::set_var("AUX_KV", &kv);
             if kv_tail != 0 {
@@ -640,6 +657,11 @@ fn main() -> Result<()> {
             let spec = if no_draft || draft_max == 0 || std::env::var("CHERRY_NO_SPEC").is_ok() { None } else { Some(draft) };
             let spec_w = spec.as_ref().map_or(0, |_| draft_max);
             let speculation = spec_w > 0;
+            let draft_lm_head = draft_lm_head_arg(draft_lm_head);
+            anyhow::ensure!(draft_lm_head.is_none() || speculation, "--draft-lm-head requires speculation");
+            if let Some(p) = &draft_lm_head {
+                anyhow::ensure!(p.exists(), "draft-lm-head not found: {}", p.display());
+            }
             // L-010: vision tower unless --no-mmproj; default mmproj sits next to the model
             let mmproj = if no_mmproj {
                 None
@@ -677,7 +699,7 @@ fn main() -> Result<()> {
             };
             bespoke_serve::contract::run_with_defaults(&addr, info, defaults, move |jrx, progress, ready| {
                 progress("loading weights", 0.0);
-                let e = Engine::new_for_serve(&model, &device, slots, pool_pages, spec.as_deref(), mmproj.as_deref(), ctx)?;
+                let e = Engine::new_for_serve(&model, &device, slots, pool_pages, spec.as_deref(), draft_lm_head.as_deref(), mmproj.as_deref(), ctx)?;
                 progress("host memory", 0.9);
                 eprintln!("[serve] KV recipe <{}>, qsa {}, ram-kv {}, speculation {}", kv, qsa_on, ram_kv, speculation);
                 // L-011 C1: host slot pools allocate their chunks lazily; the engine is shared with the kv
@@ -747,7 +769,7 @@ fn main() -> Result<()> {
             let m = bespoke_cherry_inkling2::model::Model::open(&cli.model)?;
             bespoke_cherry_inkling2::selftest::run(&m, &cli.model, &device, mmproj.as_deref(), &filter)?;
         }
-        Cmd::SpecCheck { tokens, prompt, steps, widths, draft } => {
+        Cmd::SpecCheck { tokens, prompt, steps, widths, draft, draft_lm_head } => {
             use std::time::Instant;
             use bespoke_cherry_inkling2::dspark::{adaptive_mode, adaptive_w_select, AdaptiveMode};
             let raw = std::fs::read(&tokens).context("tokens")?;
@@ -758,10 +780,15 @@ fn main() -> Result<()> {
                 anyhow::ensure!(w < bespoke_cherry_inkling2::dspark::DBLOCK, "verify width {w} exceeds the drafter block (max drafts {})", bespoke_cherry_inkling2::dspark::DBLOCK - 1);
             }
             let t0 = Instant::now();
+            let draft_lm_head = draft_lm_head_arg(draft_lm_head);
+            anyhow::ensure!(draft_lm_head.is_none() || draft.to_str() != Some("NONE"), "--draft-lm-head requires a drafter");
+            if let Some(p) = &draft_lm_head {
+                anyhow::ensure!(p.exists(), "draft-lm-head not found: {}", p.display());
+            }
             let mut e = if draft.to_str() == Some("NONE") {
                 Engine::new(&cli.model, &cli.device, 2, cli.pool_pages)?
             } else {
-                Engine::new_draft(&cli.model, &cli.device, 2, cli.pool_pages, &draft)?
+                Engine::new_draft(&cli.model, &cli.device, 2, cli.pool_pages, &draft, draft_lm_head.as_deref())?
             };
             eprintln!("loaded in {:.1}s, {} KV pages, draft ctx {} positions", t0.elapsed().as_secs_f64(), e.npages(), e.draft_ctx());
             if draft.to_str() != Some("NONE") {
@@ -1353,7 +1380,7 @@ fn spec_mt(model: &std::path::Path, device: &str, pool_pages: Option<usize>, tok
     let raw = std::fs::read(tokens).context("tokens")?;
     let toks: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     anyhow::ensure!(toks.len() >= 2000, "token file too short for the multi-turn script ({} u32)", toks.len());
-    let e = Engine::new_draft(model, device, 2, pool_pages, draft)?;
+    let e = Engine::new_draft(model, device, 2, pool_pages, draft, None)?;
     eprintln!("loaded, {} KV pages, draft ctx {} positions", e.npages(), e.draft_ctx());
     let e = std::rc::Rc::new(std::cell::RefCell::new(e));
 

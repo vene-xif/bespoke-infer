@@ -3,16 +3,20 @@
 // MODE and SLOT. All three modes have boot-stable pushes and read per-tick data from the BAR table:
 //   MODE 0 (1 WG): double-normed [hidden, embed] concat into d.inp (the correction FFN/attn input).
 //   MODE 1 (1 WG): clip d.kdraw, unit-RMSNorm d.vdraw, append into blk_k/v[SLOT].
-//   MODE 2 (24 WGs, one per query head h = gl_WorkGroupID.x): clip q/r, compute rel_row[h],
-//                 L22 SWA-1024 context attention and causal gated block read into d.ctx[h].
-// Every MODE 2 workgroup owns one head's d.rel / d.ctx row and all staging is per-WG LDS, so the
-// 24 head workgroups are race-free. The target L22 SWA ring is read-only; no KV/conv writes.
+//   MODE 2 (DSPLIT WGs per query head, each owning 128/DSPLIT output dims): clip q/r, compute
+//                 rel_row[h], L22 SWA-1024 context attention and causal gated block read into
+//                 d.ctx[h]. Grid (24,1,1) at DSPLIT=1, (DSPLIT,24,1) at DSPLIT=4 (96 WGs over 80 CUs).
+//                 Scores/softmax are recomputed identically in every WG; only the independent
+//                 per-dim ascending-u V sum is partitioned, so no float association changes.
+// All MODE 2 staging is per-WG LDS and each output dim is written by exactly one WG, so the head
+// workgroups are race-free. The target L22 SWA ring is read-only; no KV/conv writes.
 #include "dfly2kv.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 layout(constant_id = 4) const uint SLOT = 0u;
 layout(constant_id = 5) const uint LAYER_IDX = 19u; // L22 SWA ring cell (visit 22)
 layout(constant_id = 6) const uint MODE = 0u;
+layout(constant_id = 7) const uint DSPLIT = 1u;    // MODE 2 workgroups per head (1 or 4)
 layout(constant_id = 9) const uint RING = 2080u;
 layout(constant_id = 10) const uint NSW = 40u;
 layout(push_constant, scalar) uniform P {
@@ -63,35 +67,16 @@ uint64_t ad(uint i) {
 
 shared float QS[DF_DH];
 shared float PR[DF_RE];
-
-uint64_t ring_data(uint res, uint g, uint key, bool kv) {
-    Cache c = Cache(ad(A_RINGS), 0ul, 0ul, 1u, LAYER_IDX, NSW, RING);
-    uint64_t pl; uint cap, idx;
-    cache_loc(c, 0ul, res, kv ? 1u : 0u, key, pl, cap, idx);
-    return bat_data(pl, cap, kv ? 1u : 0u, g, idx);
-}
-uint64_t ring_scale(uint res, uint g, uint key, bool kv) {
-    Cache c = Cache(ad(A_RINGS), 0ul, 0ul, 1u, LAYER_IDX, NSW, RING);
-    uint64_t pl; uint cap, idx;
-    cache_loc(c, 0ul, res, kv ? 1u : 0u, key, pl, cap, idx);
-    return bat_scale(pl, cap, kv ? 1u : 0u, g, idx);
-}
-void ring_k8(uint res, uint g, uint key, uint l, out float v[8]) {
-    kv_row8(KVB, ring_data(res, g, key, false), ring_scale(res, g, key, false), l, v);
-}
-float ring_vdim(uint res, uint g, uint key, uint l, uint e) {
-    float v[8];
-    kv_row8(VVB, ring_data(res, g, key, true), ring_scale(res, g, key, true), l, v);
-    return v[e];
-}
+shared float RR[DF_DR];   // clipped r row (rel_row reads it here instead of a global round-trip)
 
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint64_t ctl = ad(A_CTL);
 
     if (MODE == 0u) {
-        // embed_normalized(prev_tok) = unit RMSNorm (no token_embd_norm gain) -> corr.embed_norm
-        // (double norm #2), and corr.hidden_norm(h[SLOT]) -> input concat [hn, en].
+        // embed_normalized(prev_tok) = token_embd_norm.weight * unit RMSNorm (the target's input
+        // embedding, engine.rs:6309) -> corr.embed_norm (double norm #2), and
+        // corr.hidden_norm(h[SLOT]) -> input concat [hn, en].
         uint tok = SLOT <= 1u ? GU32(ctl).v[DF_CTL_ANCHOR] : GU32(ad(A_DIDS)).v[(SLOT - 2u) * 32u];
         uint64_t erow = ad(A_EMB_TAB) + uint64_t(tok) * 1296ul; // Q4_K token_embd row
         float se = 0.0, sh = 0.0;
@@ -109,7 +94,7 @@ void main() {
         float se2 = 0.0;
         [[unroll]] for (uint j = 0u; j < 9u; ++j) {
             uint i = t + 256u * j;
-            float en1 = eb[j] * inv_e; // embed_normalized = unit RMSNorm, no embedding gain
+            float en1 = (eb[j] * inv_e) * F32(ad(A_EMB_GAIN) + uint64_t(i) * 4ul).v[0]; // embed_normalized
             eb[j] = en1;
             se2 += en1 * en1;
         }
@@ -156,32 +141,34 @@ void main() {
         return;
     }
 
-    // MODE 2: one workgroup per query head. No loop over heads, no cross-WG LDS or global staging.
-    uint h = gl_WorkGroupID.x;
+    // MODE 2: DSPLIT workgroups per query head, each owning dims [DLO, DHI) of d.ctx[h].
+    uint h = DSPLIT == 1u ? gl_WorkGroupID.x : gl_WorkGroupID.y;
+    uint dq = DSPLIT == 1u ? 0u : gl_WorkGroupID.x;
     if (h >= DF_QH) return;
+    uint DW = DF_DH / DSPLIT, DLO = dq * DW, DHI = DLO + DW;
+    uint g = h / 3u;
     uint res = GU32(ctl).v[DF_CTL_RES];
     uint p0 = GU32(ctl).v[DF_CTL_POS0];
     uint64_t qbase = ad(A_Q) + uint64_t(h) * DF_DH * 4ul;
     uint64_t rbase = ad(A_R) + uint64_t(h) * DF_DR * 4ul;
 
     // q = l2_clip(q_raw * q_scale), r = l2_clip(r_raw * r_scale), exactly as the CPU oracle.
-    // The scales are separate F32 tables, not part of the mmv weights, so apply them here.
+    // The scales are separate F32 tables, not part of the mmv weights, so apply them here. The
+    // clipped rows stay in LDS: nothing reads A_Q / A_R after this dispatch (the next slot's
+    // attn_q_in / attn_r_in GEMVs overwrite them), so the global stores would be dead writes and,
+    // at DSPLIT > 1, a cross-WG write race.
     if (t < DF_DH) QS[t] = ldf(qbase, t) * F32(ad(A_QSCALE) + (uint64_t(h) * DF_DH + t) * 4ul).v[0];
     barrier();
     float ss = 0.0;
     for (uint u = t; u < DF_DH; u += 256u) ss += QS[u] * QS[u];
     float nrm = sqrt(wg_sum(ss));
     precise float qf = min(DF_QCLIP / (nrm + DF_EPS), 1.0);
-    if (t < DF_DH) {
-        float v = QS[t] * qf;
-        QS[t] = v;
-        stf(qbase, t, v);
-    }
+    if (t < DF_DH) QS[t] = QS[t] * qf;
     barrier();
     float rv = t < DF_DR ? ldf(rbase, t) * F32(ad(A_RSCALE) + (uint64_t(h) * DF_DR + t) * 4ul).v[0] : 0.0;
     float rs = wg_sum(rv * rv);
     precise float rf = min(DF_RCLIP / (sqrt(rs) + DF_EPS), 1.0);
-    if (t < DF_DR) stf(rbase, t, rv * rf);
+    if (t < DF_DR) RR[t] = rv * rf;
     barrier();
 
     // rel_row[h,0..1023] = r[h,:] @ corr.attn_rel_proj[:,0..1023], staged in this WG's PR.
@@ -189,26 +176,48 @@ void main() {
         uint d = t + 256u * k;
         precise float rr = 0.0;
         for (uint e = 0u; e < DF_DR; ++e)
-            rr += ldf(rbase, e) * F32(ad(A_RELPROJ) + (uint64_t(e) * DF_RE + d) * 4ul).v[0];
+            rr += RR[e] * F32(ad(A_RELPROJ) + (uint64_t(e) * DF_RE + d) * 4ul).v[0];
         PR[d] = rr;
     }
     barrier();
 
-    // L22 SWA context read: at most 1024 committed keys, plain softmax (no gate/sink).
+    // L22 SWA context read: at most 1024 committed keys, plain softmax (no gate/sink). Ring planes
+    // and the key0 cell index are hoisted once per WG: the range is <= 1024 < RING, so one
+    // conditional subtract replaces a per-key 64-bit modulo.
     uint cstart = p0 + SLOT > DF_WIN - 1u ? p0 + SLOT - (DF_WIN - 1u) : 0u;
     uint nc = p0 > cstart ? p0 - cstart : 0u;
+    uint64_t pair = ad(A_RINGS) + (uint64_t(res) * NSW + LAYER_IDX) * bat_pair_bytes(RING);
+    uint64_t kpl = pair;
+    uint64_t vpl = pair + bat_plane_bytes(RING, 0u);
+    uint idx0 = cstart % RING;
     float mx = -1.0e30, sc[4];
     [[unroll]] for (uint k = 0u; k < 4u; ++k) {
         uint u = t + 256u * k, key = cstart + u;
         float d0 = 0.0;
         if (u < nc) {
+            uint idx = idx0 + u;
+            if (idx >= RING) idx -= RING;
+            uint64_t kd = kpl + (uint64_t(g) * RING + idx) * uint64_t(kv_cell(KVB));
             float vv[8];
-            [[unroll]] for (uint l = 0u; l < 16u; ++l) {
-                ring_k8(res, h / 3u, key, l, vv);
-                vec4 a = vec4(vv[0], vv[1], vv[2], vv[3]);
-                vec4 b = vec4(vv[4], vv[5], vv[6], vv[7]);
-                d0 += dot(a, vec4(QS[8u * l], QS[8u * l + 1u], QS[8u * l + 2u], QS[8u * l + 3u]));
-                d0 += dot(b, vec4(QS[8u * l + 4u], QS[8u * l + 5u], QS[8u * l + 6u], QS[8u * l + 7u]));
+            if (KVB == 7u) {
+                // f16 ring cell: the same 16-B load + unpack as kv_row8's fmt-7 arm, no Cache.
+                [[unroll]] for (uint l = 0u; l < 16u; ++l) {
+                    f16_unpack8(U4(kd + uint64_t(l) * 16ul).v[0], vv);
+                    vec4 a = vec4(vv[0], vv[1], vv[2], vv[3]);
+                    vec4 b = vec4(vv[4], vv[5], vv[6], vv[7]);
+                    d0 += dot(a, vec4(QS[8u * l], QS[8u * l + 1u], QS[8u * l + 2u], QS[8u * l + 3u]));
+                    d0 += dot(b, vec4(QS[8u * l + 4u], QS[8u * l + 5u], QS[8u * l + 6u], QS[8u * l + 7u]));
+                }
+            } else {
+                uint64_t ks = kpl + uint64_t(RING) * 8u * kv_cell(KVB)
+                            + (uint64_t(g) * RING + idx) * uint64_t(kv_sb(KVB));
+                [[unroll]] for (uint l = 0u; l < 16u; ++l) {
+                    kv_row8(KVB, kd, ks, l, vv);
+                    vec4 a = vec4(vv[0], vv[1], vv[2], vv[3]);
+                    vec4 b = vec4(vv[4], vv[5], vv[6], vv[7]);
+                    d0 += dot(a, vec4(QS[8u * l], QS[8u * l + 1u], QS[8u * l + 2u], QS[8u * l + 3u]));
+                    d0 += dot(b, vec4(QS[8u * l + 4u], QS[8u * l + 5u], QS[8u * l + 6u], QS[8u * l + 7u]));
+                }
             }
             uint dist = p0 + SLOT - key;
             sc[k] = d0 * DF_SCALE;
@@ -227,12 +236,46 @@ void main() {
     barrier();
     float z = wg_sum(es);
     barrier();
-    for (uint d = t; d < DF_DH; d += 256u) {
+    // Normalize once per key instead of once per (dim, key); PR[u]/z is the identical f32 division.
+    for (uint u = t; u < nc; u += 256u) PR[u] = z > 0.0 ? PR[u] / z : 0.0;
+    barrier();
+    for (uint d = DLO + t; d < DHI; d += 256u) {
         float acc = 0.0;
-        for (uint u = 0u; u < nc; ++u) {
+        if (VVB == 7u) {
+            // f16 V: one 2-B load per key (f16_unpack8 element e lives at cell + 2*d), index bumped
+            // with one conditional subtract. Four loads issue ahead of the four ascending-u adds.
+            uint64_t vb = vpl + uint64_t(g) * RING * uint64_t(kv_cell(VVB)) + uint64_t(2u * d);
+            uint idx = idx0;
+            uint u = 0u;
+            for (; u + 4u <= nc; u += 4u) {
+                float v0 = f16_at(vb + uint64_t(idx) * uint64_t(kv_cell(VVB)));
+                uint i1 = idx + 1u == RING ? 0u : idx + 1u;
+                float v1 = f16_at(vb + uint64_t(i1) * uint64_t(kv_cell(VVB)));
+                uint i2 = i1 + 1u == RING ? 0u : i1 + 1u;
+                float v2 = f16_at(vb + uint64_t(i2) * uint64_t(kv_cell(VVB)));
+                uint i3 = i2 + 1u == RING ? 0u : i2 + 1u;
+                float v3 = f16_at(vb + uint64_t(i3) * uint64_t(kv_cell(VVB)));
+                idx = i3 + 1u == RING ? 0u : i3 + 1u;
+                acc += PR[u] * v0;
+                acc += PR[u + 1u] * v1;
+                acc += PR[u + 2u] * v2;
+                acc += PR[u + 3u] * v3;
+            }
+            for (; u < nc; ++u) {
+                acc += PR[u] * f16_at(vb + uint64_t(idx) * uint64_t(kv_cell(VVB)));
+                idx = idx + 1u == RING ? 0u : idx + 1u;
+            }
+        } else {
             uint l = d >> 3u, e = d & 7u;
-            acc += (z > 0.0 ? PR[u] / z : 0.0)
-                 * ring_vdim(res, h / 3u, cstart + u, l, e);
+            uint idx = idx0;
+            for (uint u = 0u; u < nc; ++u) {
+                uint64_t cell = vpl + (uint64_t(g) * RING + idx) * uint64_t(kv_cell(VVB));
+                float vv[8];
+                kv_row8(VVB, cell, vpl + uint64_t(RING) * 8u * kv_cell(VVB)
+                                    + (uint64_t(g) * RING + idx) * uint64_t(kv_sb(VVB)), l, vv);
+                acc += PR[u] * vv[e];
+                idx = idx + 1u == RING ? 0u : idx + 1u;
+            }
         }
         stf(ad(A_CTX), uint64_t(h) * DF_DH + d, acc);
     }
@@ -243,7 +286,7 @@ void main() {
     float sink = F32(ad(A_SINK) + uint64_t(h) * 4ul).v[0];
     float s[8], smx = -1.0e30;
     [[unroll]] for (uint u = 0u; u <= SLOT; ++u) {
-        float prod = t < DF_DH ? QS[t] * ldf(ad(A_BLK_K), ((uint64_t(u) * DF_KVH + h / 3u) * DF_DH + t)) : 0.0;
+        float prod = t < DF_DH ? QS[t] * ldf(ad(A_BLK_K), ((uint64_t(u) * DF_KVH + g) * DF_DH + t)) : 0.0;
         float dsum = wg_sum(prod);
         s[u] = dsum * DF_SCALE + F32(ad(A_RELB) + (uint64_t(h) * 16u + SLOT - u) * 4ul).v[0];
         smx = max(smx, s[u]);
@@ -251,11 +294,11 @@ void main() {
     float zsum = 0.0;
     [[unroll]] for (uint u = 0u; u <= SLOT; ++u) zsum += exp(s[u] - smx);
     float tot = smx + log(zsum + exp(sink - smx));
-    if (t < DF_DH) {
+    if (t >= DLO && t < DHI) {
         float acc = 0.0;
         [[unroll]] for (uint u = 0u; u <= SLOT; ++u) {
             float pr = exp(s[u] - tot);
-            acc += pr * ldf(ad(A_BLK_V), ((uint64_t(u) * DF_KVH + h / 3u) * DF_DH + t));
+            acc += pr * ldf(ad(A_BLK_V), ((uint64_t(u) * DF_KVH + g) * DF_DH + t));
         }
         uint64_t a = uint64_t(h) * DF_DH + t;
         stf(ad(A_CTX), a, ldf(ad(A_CTX), a) + acc * ggate);

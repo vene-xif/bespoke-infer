@@ -1,11 +1,14 @@
 #version 460
-// DFly2-KV stage B attention (spec §5.2/5.4). One workgroup per (chunk c, kv head g); 256
-// threads (4 wave64 subgroups). Query pairs pp = 8*row + 3*head-in-group are held in LDS.
+// DFly2-KV stage B attention (spec §5.2/5.4). One workgroup per (chunk c, kv head g, draft-row
+// group rq); 256 threads (4 wave64 subgroups). RWG draft rows per WG (1 for the f16 SWA ring, 4 for
+// the KVarN QSA slot) => NP = 3*RWG query pairs (pairs pp = 3*(row-row0) + head-in-group) in LDS.
+// Grid = (nctx+1, 8, DF_BS/RWG); nctx is ctl[5] (QSA) / ctl[6] (SWA), re-written by the host every
+// round, and the intra-block chunk is c == nctx.
 // MODE_SWA reads the target's SWA ring cell LAYER_IDX (17 for draft L0, 19 for L2), read-only.
-// MODE_QSA reads full slot LAYER_IDX == 3 (the target L23 KVarN slot): row-0 sel[] 4-token
-// blocks below the exact QW boundary plus the committed window [p0-QW, p0). No host-pool dense
-// scan, no KV writes. c == NCTX is the 8-key intra-block partial; grid.x is always NCTX+1.
-// Partial layout: part[((c*8 + row)*24 + pair)*130] = {max, sum, acc[128]}.
+// MODE_QSA reads full slot LAYER_IDX == 3 (the target L23 KVarN slot): row-0 sel[] 4-token blocks
+// below the exact QW boundary plus the committed window [p0-QW, p0). No host-pool dense scan, no
+// KV writes.
+// Partial layout: part[((c*8 + kvh)*24 + row*3 + j)*130] = {max, sum, acc[128]}.
 #include "dfly2kv.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
@@ -23,40 +26,20 @@ layout(constant_id = 13) const uint TRES = 0u;   // ntslots()*2*tail_cap*2048 by
 layout(constant_id = 14) const uint KBLK = 32u;
 layout(constant_id = 15) const uint PAGE_BYTES = 20480u;
 layout(constant_id = 16) const uint SLOT_OFF = 0u;
-layout(constant_id = 17) const uint NCTX = 4u;      // context chunks; grid.x = NCTX + 1
+layout(constant_id = 17) const uint NCTX = 4u;      // per-pipe chunk bound; live nctx from ctl
+layout(constant_id = 19) const uint RWG = 1u;       // draft rows per WG; grid.z = DF_BS/RWG
 layout(push_constant, scalar) uniform P {
     uint64_t q, kd, vd, rel, ibias, part;
     uint64_t ctl, rings, pool, pt, sealed, tail, sel;
 } p;
 
-shared vec4 QS[24][32];
-shared float S[24][256];
-shared float RED[24][8];
-shared float VO[24][DF_DH];  // WHT output staging for rotated full-slot V partials
-shared uint NSEL;
+const uint NP = 3u * RWG;
 
-uint64_t swa_data(uint res, uint g, uint key, bool kv) {
-    Cache c = Cache(p.rings, 0ul, 0ul, 1u, LAYER_IDX, NSW, RING);
-    uint64_t pl; uint cap, idx;
-    cache_loc(c, 0ul, res, kv ? 1u : 0u, key, pl, cap, idx);
-    return bat_data(pl, cap, kv ? 1u : 0u, g, idx);
-}
-uint64_t swa_scale(uint res, uint g, uint key, bool kv) {
-    Cache c = Cache(p.rings, 0ul, 0ul, 1u, LAYER_IDX, NSW, RING);
-    uint64_t pl; uint cap, idx;
-    cache_loc(c, 0ul, res, kv ? 1u : 0u, key, pl, cap, idx);
-    return bat_scale(pl, cap, kv ? 1u : 0u, g, idx);
-}
-// Committed target-key dims 8l..8l+7. Ring layout is f16 in the shipped recipe; all KVB
-// formats are handled by kv_row8 / kv_row32 because the formats are specialization constants.
-void swa_k8(uint res, uint g, uint key, uint l, out float v[8]) {
-    kv_row8(KVB, swa_data(res, g, key, false), swa_scale(res, g, key, false), l, v);
-}
-float swa_vdim(uint res, uint g, uint key, uint l, uint e) {
-    float v[8];
-    kv_row8(VVB, swa_data(res, g, key, true), swa_scale(res, g, key, true), l, v);
-    return v[e];
-}
+shared vec4 QS[NP][32];
+shared float S[NP][256];
+shared float RED[NP][8];
+shared float VO[NP][DF_DH];  // WHT output staging for rotated full-slot V partials
+shared uint NSEL;
 
 uint64_t qsa_tail(uint res, uint g, uint key, bool kv) {
     return p.tail + uint64_t(res) * uint64_t(TRES)
@@ -65,7 +48,7 @@ uint64_t qsa_tail(uint res, uint g, uint key, bool kv) {
          + uint64_t(tail_idx(key, TAIL_CAP)) * 2048ul + uint64_t(g) * 256ul;
 }
 void qsa_kdot(uint res, uint p0, uint sealed, uint key, uint g, uint64_t pg,
-              inout float dv[24]) {
+              inout float dv[NP]) {
     if (key >= p0) return;
     Cache cc = Cache(p.pool, PAGE_BYTES, SLOT_OFF, 0u, LAYER_IDX, 0u, 0u);
     if (kvn_fmt(KQ) && key >= 128u && key < sealed) {
@@ -83,7 +66,7 @@ void qsa_kdot(uint res, uint p0, uint sealed, uint key, uint g, uint64_t pg,
             float v[8];
             kvn_apply8(true, aka, bka, akb, bkb, cs, 0.0, 0.0, qc, v);
             vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
-            for (uint pp = 0u; pp < 24u; ++pp)
+            for (uint pp = 0u; pp < NP; ++pp)
                 dv[pp] += dot(a, QS[pp][2u * l]) + dot(b, QS[pp][2u * l + 1u]);
         }
     } else if (kvn_fmt(KQ) && TAIL_CAP != 0u) {
@@ -92,7 +75,7 @@ void qsa_kdot(uint res, uint p0, uint sealed, uint key, uint g, uint64_t pg,
             float v[8];
             tail_row8(tr, l, v);
             vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
-            for (uint pp = 0u; pp < 24u; ++pp)
+            for (uint pp = 0u; pp < NP; ++pp)
                 dv[pp] += dot(a, QS[pp][2u * l]) + dot(b, QS[pp][2u * l + 1u]);
         }
     } else {
@@ -106,7 +89,7 @@ void qsa_kdot(uint res, uint p0, uint sealed, uint key, uint g, uint64_t pg,
             [[unroll]] for (uint j = 0u; j < 4u; ++j) {
                 vec4 a = vec4(v[8u * j], v[8u * j + 1u], v[8u * j + 2u], v[8u * j + 3u]);
                 vec4 bb = vec4(v[8u * j + 4u], v[8u * j + 5u], v[8u * j + 6u], v[8u * j + 7u]);
-                for (uint pp = 0u; pp < 24u; ++pp)
+                for (uint pp = 0u; pp < NP; ++pp)
                     dv[pp] += dot(a, QS[pp][8u * b + 2u * j]) + dot(bb, QS[pp][8u * b + 2u * j + 1u]);
             }
         }
@@ -144,20 +127,21 @@ float qsa_vdim(uint res, uint p0, uint sealed, uint key, uint g, uint l, uint e,
 
 void main() {
     uint c = gl_WorkGroupID.x, g = gl_WorkGroupID.y;
+    uint row0 = gl_WorkGroupID.z * RWG;
     uint t = gl_LocalInvocationID.x;
-    if (g >= DF_KVH || c > NCTX) return;
+    uint nctx = min(GU32(p.ctl).v[MODE == 0u ? DF_CTL_NCH_SWA : DF_CTL_NCH_QSA], NCTX);
+    if (g >= DF_KVH || c > nctx) return;
     uint p0 = GU32(p.ctl).v[DF_CTL_POS0];
     uint frow = GU32(p.ctl).v[DF_CTL_FROW];
     uint res = GU32(p.ctl).v[DF_CTL_RES];
     // sel is [QSA_ROWS][8 full slots][KBLK] (attn_qsa.comp's p.kstride = cfg.kblk),
     // indexed by the accepted verify-batch row `frow` (where target L23 wrote its QSA selection).
     uint64_t selb = p.sel + (uint64_t(frow) * 8u + LAYER_IDX) * uint64_t(KBLK) * 4ul;
-    bool intra = c == NCTX;
-    // 24 query pairs x 32 vec4s = 768 vec4s; three passes over the 256 threads.
-    for (uint j = 0u; j < 3u; ++j) {
-        uint idx = t + 256u * j;
-        uint pp = idx >> 5u, qi = idx & 31u;
-        uint row = pp / 3u, jh = pp % 3u;
+    bool intra = c == nctx;
+    // NP*32 vec4s: one strided pass over the 256 threads.
+    for (uint u = t; u < NP * 32u; u += 256u) {
+        uint pp = u >> 5u, qi = u & 31u;
+        uint row = row0 + pp / 3u, jh = pp % 3u;
         uint64_t qa = p.q + (uint64_t(row) * DF_QH + 3u * g + jh) * DF_DH * 4ul + uint64_t(qi) * 16ul;
         QS[pp][qi] = V4(qa).v[0];
     }
@@ -166,7 +150,7 @@ void main() {
         // Stored full-slot K is H*k; since H is symmetric and orthonormal,
         // q . k == (H*q) . (H*k). Intra-block keys are our own unrotated KV,
         // so only context workgroups transform their staged Q into that basis.
-        [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) {
+        [[unroll]] for (uint pp = 0u; pp < NP; ++pp) {
             if (t < 64u) {
                 float x0 = QS[pp][t >> 2u][t & 3u];
                 float x1 = QS[pp][(t + 64u) >> 2u][t & 3u];
@@ -196,9 +180,17 @@ void main() {
             kme = p0 > QW ? ((p0 - QW) & ~31u) : 0u;
             if (t == 0u) {
                 uint n = 0u;
-                for (uint i = 0u; i < KBLK; ++i) {
-                    if (GI32(selb + uint64_t(i) * 4ul).v[0] < 0) break;
-                    ++n;
+                // kme == 0 (p0 <= QW, or the short-dense arm) means there is no remote block below
+                // the exact window, so every sel slot would be rejected by `key >= kme` below. sel is
+                // not rewritten when the target pass took the short-dense arm, so a fresh zeroed /
+                // previous-pass list must not inflate the walk: 4*nsel extra slots would push the
+                // window past the host's dfly2kv_nch_qsa(ncand = 0) grid and drop the most recent
+                // keys. Force nsel = 0 so total == p0-kme exactly, matching the host bound.
+                if (kme != 0u) {
+                    for (uint i = 0u; i < KBLK; ++i) {
+                        if (GI32(selb + uint64_t(i) * 4ul).v[0] < 0) break;
+                        ++n;
+                    }
                 }
                 NSEL = min(n, KBLK);
             }
@@ -210,9 +202,25 @@ void main() {
     } else nk = DF_BS;
     barrier();
 
-    // phase 1: one key per thread, dotted with all 24 query pairs of this kv head.
-    float mloc[24];
-    [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) mloc[pp] = -1.0e30;
+    // SWA ring planes hoisted once per WG: K plane, V plane, and the cell index of key0. The key
+    // range is <= 1024 < RING, so one conditional subtract replaces a per-key 64-bit modulo.
+    uint64_t kpl = 0ul, vpl = 0ul;
+    uint idx0 = 0u;
+    if (MODE == 0u && !intra) {
+        uint64_t pair = p.rings + (uint64_t(res) * NSW + LAYER_IDX) * bat_pair_bytes(RING);
+        kpl = pair;
+        vpl = pair + bat_plane_bytes(RING, 0u);
+        idx0 = key0 % RING;
+    }
+    // Only the QSA (MODE 1) pipeline reads the KVarN seal frontier; the SWA push leaves p.sealed = 0.
+    // Keep the load inside the MODE guard so no SWA lane ever forms the null-BDA address.
+    uint sealed = p0;
+    if (MODE == 1u && (kvn_fmt(KQ) || kvn_fmt(VQ)))
+        sealed = GU32(p.sealed).v[res * 8u + LAYER_IDX];
+
+    // phase 1: one key per thread, dotted with this WG's NP query pairs.
+    float mloc[NP];
+    [[unroll]] for (uint pp = 0u; pp < NP; ++pp) mloc[pp] = -1.0e30;
     for (uint u = 0u; u < KMAX / 256u; ++u) {
         uint slot = t + 256u * u;
         bool valid = slot < nk;
@@ -230,34 +238,48 @@ void main() {
                 if (key >= p0) valid = false;             // committed target KV only
             }
         }
-        float dv[24];
-        [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) dv[pp] = 0.0;
+        float dv[NP];
+        [[unroll]] for (uint pp = 0u; pp < NP; ++pp) dv[pp] = 0.0;
         if (valid) {
             if (intra) {
                 uint64_t ka = p.kd + (uint64_t(key) * DF_KVH + g) * DF_DH * 4ul;
                 [[unroll]] for (uint l = 0u; l < 16u; ++l) {
                     vec4 kk = V4(ka + uint64_t(l) * 32ul).v[0];
-                    for (uint pp = 0u; pp < 24u; ++pp) dv[pp] += dot(kk, QS[pp][2u * l]);
+                    for (uint pp = 0u; pp < NP; ++pp) dv[pp] += dot(kk, QS[pp][2u * l]);
                     kk = V4(ka + uint64_t(l) * 32ul + 16ul).v[0];
-                    for (uint pp = 0u; pp < 24u; ++pp) dv[pp] += dot(kk, QS[pp][2u * l + 1u]);
+                    for (uint pp = 0u; pp < NP; ++pp) dv[pp] += dot(kk, QS[pp][2u * l + 1u]);
                 }
             } else if (MODE == 0u) {
+                uint idx = idx0 + c * KMAX + slot;
+                if (idx >= RING) idx -= RING;
+                uint64_t krow = kpl + (uint64_t(g) * RING + idx) * uint64_t(kv_cell(KVB));
                 float vv[8];
-                [[unroll]] for (uint l = 0u; l < 16u; ++l) {
-                    swa_k8(res, g, key, l, vv);
-                    vec4 a = vec4(vv[0], vv[1], vv[2], vv[3]), b = vec4(vv[4], vv[5], vv[6], vv[7]);
-                    for (uint pp = 0u; pp < 24u; ++pp)
-                        dv[pp] += dot(a, QS[pp][2u * l]) + dot(b, QS[pp][2u * l + 1u]);
+                if (KVB == 7u) {
+                    // f16 ring cell: same 16-B load / unpack as kv_row8's fmt-7 arm, no Cache.
+                    [[unroll]] for (uint l = 0u; l < 16u; ++l) {
+                        f16_unpack8(U4(krow + uint64_t(l) * 16ul).v[0], vv);
+                        vec4 a = vec4(vv[0], vv[1], vv[2], vv[3]), b = vec4(vv[4], vv[5], vv[6], vv[7]);
+                        for (uint pp = 0u; pp < NP; ++pp)
+                            dv[pp] += dot(a, QS[pp][2u * l]) + dot(b, QS[pp][2u * l + 1u]);
+                    }
+                } else {
+                    uint64_t ksc = kpl + uint64_t(RING) * 8u * kv_cell(KVB)
+                                 + (uint64_t(g) * RING + idx) * uint64_t(kv_sb(KVB));
+                    [[unroll]] for (uint l = 0u; l < 16u; ++l) {
+                        kv_row8(KVB, krow, ksc, l, vv);
+                        vec4 a = vec4(vv[0], vv[1], vv[2], vv[3]), b = vec4(vv[4], vv[5], vv[6], vv[7]);
+                        for (uint pp = 0u; pp < NP; ++pp)
+                            dv[pp] += dot(a, QS[pp][2u * l]) + dot(b, QS[pp][2u * l + 1u]);
+                    }
                 }
             } else {
-                uint sealed = kvn_fmt(KQ) || kvn_fmt(VQ) ? GU32(p.sealed).v[res * 8u + LAYER_IDX] : p0;
                 qsa_kdot(res, p0, sealed, key, g, pg, dv);
             }
         }
-        [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) {
+        [[unroll]] for (uint pp = 0u; pp < NP; ++pp) {
             float sc = -1.0e30;
             if (valid) {
-                uint row = pp / 3u, j = pp % 3u, h = 3u * g + j;
+                uint row = row0 + pp / 3u, j = pp % 3u, h = 3u * g + j;
                 bool vis = intra || (key < p0); // committed target KV only (anchor position p0 is not in k_ctx)
                 if (vis) {
                     if (intra) {
@@ -282,19 +304,19 @@ void main() {
     // phase 2: exact max / exp / sum, per pair; subgroup reduction + WG fold (wave64-safe).
     uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID.x, nl = gl_SubgroupSize;
     uint nsg = 256u / nl;
-    [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) {
+    [[unroll]] for (uint pp = 0u; pp < NP; ++pp) {
         float mx = subgroupMax(mloc[pp]);
         if (subgroupElect()) RED[pp][sg] = mx;
     }
     barrier();
-    float mm[24];
-    [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) {
+    float mm[NP];
+    [[unroll]] for (uint pp = 0u; pp < NP; ++pp) {
         float m = -1.0e30;
         for (uint i = 0u; i < 8u; ++i) if (i < gl_NumSubgroups) m = max(m, RED[pp][i]);
         mm[pp] = m;
     }
     barrier();
-    [[unroll]] for (uint pp = sg; pp < 24u; pp += nsg) {
+    [[unroll]] for (uint pp = sg; pp < NP; pp += nsg) {
         float es = 0.0;
         for (uint u = lane; u < KMAX; u += nl) {
             float e = u < nk && S[pp][u] > -1.0e29 ? exp(S[pp][u] - mm[pp]) : 0.0;
@@ -303,47 +325,56 @@ void main() {
         }
         es = subgroupAdd(es);
         if (lane == 0u) {
-            uint64_t dst = p.part + ((uint64_t(c) * 8u + g) * 24u + pp) * 130u * 4ul;
+            uint64_t dst = p.part + ((uint64_t(c) * 8u + g) * 24u + uint64_t(row0) * 3u + pp) * 130u * 4ul;
             F32(dst).v[0] = mm[pp];
             F32(dst).v[1] = es;
         }
     }
     barrier();
-    // phase 3: one thread per output dim, 24 accumulators, exact exp-weighted V sum.
+    // phase 3: one thread per output dim, NP accumulators, exact exp-weighted V sum.
     if (t < DF_DH) {
         uint d = t, l = d >> 3u, e = d & 7u;
-        float a[24];
-        [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) a[pp] = 0.0;
+        float a[NP];
+        [[unroll]] for (uint pp = 0u; pp < NP; ++pp) a[pp] = 0.0;
         for (uint u = 0u; u < nk; ++u) {
             float vv;
             if (intra) vv = F32(p.vd + ((uint64_t(u) * DF_KVH + g) * DF_DH + d) * 4ul).v[0];
-            else if (MODE == 0u) vv = swa_vdim(res, g, key0 + c * KMAX + u, l, e);
-            else {
+            else if (MODE == 0u) {
+                uint idx = idx0 + c * KMAX + u;
+                if (idx >= RING) idx -= RING;
+                uint64_t cell = vpl + (uint64_t(g) * RING + idx) * uint64_t(kv_cell(VVB));
+                if (VVB == 7u) vv = f16_at(cell + uint64_t(2u * d));
+                else {
+                    float vrow[8];
+                    kv_row8(VVB, cell, vpl + uint64_t(RING) * 8u * kv_cell(VVB)
+                                        + (uint64_t(g) * RING + idx) * uint64_t(kv_sb(VVB)), l, vrow);
+                    vv = vrow[e];
+                }
+            } else {
                 uint gs = c * KMAX + u, key;
                 if (gs < 4u * nsel) {
                     int bid = GI32(selb + uint64_t(gs >> 2u) * 4ul).v[0];
                     key = bid < 0 ? 0xFFFFFFFFu : 4u * uint(bid) + (gs & 3u);
                 } else key = kme + (gs - 4u * nsel);
-                uint sealed = kvn_fmt(KQ) || kvn_fmt(VQ) ? GU32(p.sealed).v[res * 8u + LAYER_IDX] : p0;
                 vv = key >= p0 ? 0.0 : qsa_vdim(res, p0, sealed, key, g, l, e, pg);
             }
-            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) a[pp] += S[pp][u] * vv;
+            [[unroll]] for (uint pp = 0u; pp < NP; ++pp) a[pp] += S[pp][u] * vv;
         }
-        uint64_t dst = p.part + ((uint64_t(c) * 8u + g) * 24u) * 130u * 4ul;
+        uint64_t dst = p.part + ((uint64_t(c) * 8u + g) * 24u + uint64_t(row0) * 3u) * 130u * 4ul;
         if ((ROT & 4u) != 0u && !intra) {
             // qkvr also rotates full-slot V before quantization: V' = H*V. The weighted
             // context sum must be transformed back (H*sum w V' = sum w V); stage one
             // partial here and apply the normalized FWHT after the key loop.
-            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) VO[pp][d] = a[pp];
+            [[unroll]] for (uint pp = 0u; pp < NP; ++pp) VO[pp][d] = a[pp];
         } else {
-            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp)
+            [[unroll]] for (uint pp = 0u; pp < NP; ++pp)
                 F32(dst + uint64_t(pp) * 130u * 4ul + uint64_t(2u + d) * 4ul).v[0] = a[pp];
         }
     }
     if ((ROT & 4u) != 0u && !intra) {
         barrier();
         // 64 lanes of subgroup 0 own each head's 128 dims as (d, d+64), exactly qkvr::fwht.
-        [[unroll]] for (uint pp = 0u; pp < 24u; ++pp) {
+        [[unroll]] for (uint pp = 0u; pp < NP; ++pp) {
             if (t < 64u) {
                 float x0 = VO[pp][t], x1 = VO[pp][64u + t];
                 float s0 = x0 + x1, s1 = x0 - x1;
@@ -361,8 +392,8 @@ void main() {
         }
         barrier();
         if (t < DF_DH) {
-            uint64_t dst = p.part + ((uint64_t(c) * 8u + g) * 24u) * 130u * 4ul;
-            [[unroll]] for (uint pp = 0u; pp < 24u; ++pp)
+            uint64_t dst = p.part + ((uint64_t(c) * 8u + g) * 24u + uint64_t(row0) * 3u) * 130u * 4ul;
+            [[unroll]] for (uint pp = 0u; pp < NP; ++pp)
                 F32(dst + uint64_t(pp) * 130u * 4ul + uint64_t(2u + t) * 4ul).v[0] = VO[pp][t];
         }
     }

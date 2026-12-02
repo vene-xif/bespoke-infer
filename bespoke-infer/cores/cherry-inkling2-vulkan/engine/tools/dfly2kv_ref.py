@@ -154,6 +154,17 @@ def read_gguf(path):
     return meta, {k: (d, t, data + off) for k, (d, t, off) in infos.items()}, blob
 
 
+def load_gain(path):
+    """token_embd_norm.weight from a target GGUF; embed_normalized applies this gain."""
+    _, infos, blob = read_gguf(path)
+    if 'token_embd_norm.weight' not in infos:
+        raise ValueError(f'{path}: token_embd_norm.weight missing')
+    dims, dt, off = infos['token_embd_norm.weight']
+    if dt != VF32 or int(np.prod(dims)) != D:
+        raise ValueError(f'{path}: token_embd_norm.weight must be F32 [{D}]')
+    return np.frombuffer(blob, dtype='<f4', count=D, offset=off).astype(np.float32)
+
+
 def load_spec():
     """Reuse the converter's tensor map as the single source of truth for names/shapes."""
     path = os.path.join(HERE, 'todfly2kv_gguf.py')
@@ -289,9 +300,10 @@ def make_fixtures(seed=0xDF12A2, ctx_len=7, nvocab=128):
     return head, table, kvs
 
 
-def embed_norm(ids, table):
+def embed_norm(ids, table, gain=None):
+    """Target `embed_normalized`: unit RMSNorm, times token_embd_norm.weight when supplied."""
     e = table[np.asarray(ids, dtype=np.int64)]
-    return rms(e)
+    return rms(e, gain)
 
 
 def kv_rows(kv, lo, hi):
@@ -420,7 +432,9 @@ def correction_slot(w, h_k, e_prev, tau, s, p0, k_last, blk_k, blk_v, stages=Non
         t = np.arange(s + 1, dtype=np.int64)
         sc = np.array([float(np.dot(q[h], blk_k[u, h // 3]) * SCALE) for u in t], dtype=np.float32)
         sc += w['corr.block_rel_bias.weight'][h, s - t].astype(np.float32)
-        lse_blk = np.float32(np.max(sc) + np.log(np.sum(np.exp(sc - np.max(sc)))))
+        # Upstream reference_model.py:595 uses logaddexp(logsumexp(sc), sink) -- the log-sum-exp,
+        # NOT max(sc). Derive lse_blk from softmax_last so the two normalizations cannot drift.
+        _, lse_blk = softmax_last(sc)
         total = logaddexp(lse_blk, w['corr.block_sink.weight'][h].astype(np.float32))
         pr = np.exp(sc - total).astype(np.float32)
         read[h] = ((pr @ blk_v[t, h // 3, :]) * gv[h]).astype(np.float32)
@@ -433,11 +447,12 @@ def correction_slot(w, h_k, e_prev, tau, s, p0, k_last, blk_k, blk_v, stages=Non
     return h_corr, blk_k, blk_v
 
 
-def draft_one_block(w, anchor_id, prev_h, kvs, p0, table, head, greedy=True, draws=None, stages=None):
+def draft_one_block(w, anchor_id, prev_h, kvs, p0, table, head, greedy=True, draws=None, stages=None,
+                    gain=None):
     """Reference serving walk: gamma=7, greedy or fixed uniform draws (0..1)."""
     if stages is None:
         stages = {}
-    anchor_emb = embed_norm(anchor_id, table)
+    anchor_emb = embed_norm(anchor_id, table, gain)
     h = np.tile(w['mask_embedding'][None, :], (BS, 1)).astype(np.float32)
     h[0] = anchor_emb
     en = rms(anchor_emb[None, :], w['mtp.enorm.weight'])[0]
@@ -457,7 +472,7 @@ def draft_one_block(w, anchor_id, prev_h, kvs, p0, table, head, greedy=True, dra
     logits = np.empty((BS - 1, len(head)), dtype=np.float32)
     prev_tok = int(anchor_id)
     for s in range(1, BS):
-        e_prev = embed_norm(prev_tok, table)
+        e_prev = embed_norm(prev_tok, table, gain)
         h_corr, blk_k, blk_v = correction_slot(w, hn_all[s], e_prev, tau, s, p0, kvs[-1], blk_k, blk_v, stages)
         lg = (h_corr @ head.T).astype(np.float32)
         lg = (CAP * np.tanh(lg / CAP)).astype(np.float32)
@@ -491,7 +506,7 @@ def import_upstream(src_dir):
     return kernels, model_mod
 
 
-def torch_forward(w, spec, src_dir, anchor_id, prev_h, kvs, p0, table, head, stages):
+def torch_forward(w, spec, src_dir, anchor_id, prev_h, kvs, p0, table, head, stages, gain=None):
     torch = import_torch()
     kernels, mm = import_upstream(src_dir)
     src_names = {gg: src for gg, src, _, _, _ in spec}
@@ -534,7 +549,7 @@ def torch_forward(w, spec, src_dir, anchor_id, prev_h, kvs, p0, table, head, sta
         return out
     model.hidden_correction.forward_single_slot = corr_tap
 
-    ef_np = lambda ids: torch.from_numpy(embed_norm(np.asarray(ids), table))
+    ef_np = lambda ids: torch.from_numpy(embed_norm(np.asarray(ids), table, gain))
     prev = torch.from_numpy(np.asarray(prev_h, dtype=np.float32)[None, :])
     head_t = torch.from_numpy(head)
     ctx = [(torch.from_numpy(np.ascontiguousarray(kv['k'].transpose(1, 0, 2)))[None],
@@ -605,6 +620,8 @@ def main():
     src.add_argument('--synthetic', action='store_true', help='deterministic synthetic tensors, exact shapes')
     ap.add_argument('--upstream', default='/mnt/dura/models/inkling2/dfly2-src',
                     help='directory with reference_model.py / reference_kernels.py')
+    ap.add_argument('--target-gguf',
+                    help='target GGUF; supplies token_embd_norm.weight for embed_normalized')
     ap.add_argument('--check-upstream', action='store_true')
     ap.add_argument('--ctx', default='0,7,255,1023,1024,8191,8192',
                     help='comma-separated anchor positions (full frozen target KV per position)')
@@ -616,6 +633,7 @@ def main():
     conv, spec = load_spec()
     path = '/synthetic' if a.synthetic else a.st if a.st else a.gguf
     w = Weights(path, spec, synthetic=a.synthetic)
+    gain = load_gain(a.target_gguf) if a.target_gguf else None
     positions = [0, 7, 8191, 8192] if a.quick else [int(x) for x in a.ctx.split(',')]
     if a.check_upstream:
         kernels, _ = import_upstream(a.upstream)
@@ -632,13 +650,15 @@ def main():
         anchor = int(np.array([3, 11, 77], dtype=np.int64)[p0 % 3])
         prev_h = (np.random.default_rng(a.seed + p0 + 1).standard_normal(D) * 0.05).astype(np.float32)
         mine = {}
-        ids, lg, mine = draft_one_block(w, anchor, prev_h, kvs, p0, table, head, stages=mine)
+        ids, lg, mine = draft_one_block(w, anchor, prev_h, kvs, p0, table, head, stages=mine,
+                                        gain=gain)
         finite = all(np.all(np.isfinite(v)) for v in mine['layers'] + mine['corr'] + [mine['norm'], mine['logits']])
         assert finite and np.all(np.isfinite(ids)), f'p0={p0}: NaN/Inf'
         msg = f'ctx={p0}: ids={ids.tolist()}'
         if a.check_upstream:
             theirs = {}
-            ti, tl = torch_forward(w, spec, a.upstream, anchor, prev_h, kvs, p0, table, head, theirs)
+            ti, tl = torch_forward(w, spec, a.upstream, anchor, prev_h, kvs, p0, table, head,
+                                   theirs, gain=gain)
             assert ti.tolist() == ids.tolist(), f'ctx={p0}: ids {ids.tolist()} != upstream {ti.tolist()}'
             err = compare_stages(mine, theirs, f'ctx={p0}', tol=4e-3)
             lge = rel_l2(lg, tl)

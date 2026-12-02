@@ -1,0 +1,17 @@
+#version 460
+// Map one slot's 32 shortlist row indices to real target token ids, in place, BEFORE
+// dfly2kv_sample.comp. topk.comp guarantees 0 <= j < K (its stage-0 push uses vocab = K and
+// stride = K), so every index is a valid vocab_map slot. No clamp: a bad index is a bug and must
+// surface as a candidate/logit mismatch, never be hidden by a fallback.
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(constant_id = 4) const uint SLOT = 1u; // 1..7, same boot-stable spec as dfly2kv_sample
+layout(push_constant, scalar) uniform P {
+    uint64_t cand; // [8][32] u32, row = slot-1 (written by topk stage 1)
+    uint64_t map;  // u32[K] in the I32 draft_lm_head.vocab_map tensor
+} p;
+void main() {
+    uint i = (SLOT - 1u) * 32u + gl_LocalInvocationID.x;
+    uint j = U32(p.cand + uint64_t(i) * 4ul).v[0];
+    U32(p.cand + uint64_t(i) * 4ul).v[0] = U32(p.map + uint64_t(j) * 4ul).v[0];
+}

@@ -4,9 +4,10 @@ use std::process::Command;
 
 /// DFly2-KV Stage 2A shaders, explicitly registered here as well as auto-discovered: a missing or
 /// misspelled stage fails the build instead of silently dropping part of the draft CB.
-const DFLY2KV_SHADERS: [&str; 8] = [
+const DFLY2KV_SHADERS: [&str; 9] = [
     "dfly2kv_prep", "dfly2kv_mtp", "dfly2kv_qk", "dfly2kv_rel",
     "dfly2kv_attn", "dfly2kv_merge", "dfly2kv_corr", "dfly2kv_sample",
+    "draft_lm_head_map",
 ];
 
 fn main() {

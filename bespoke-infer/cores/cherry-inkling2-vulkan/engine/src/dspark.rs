@@ -14,7 +14,7 @@
 use crate::engine::{Card, K, D, NMAX, TOPK};
 use crate::gpu::{Arena, Gpu, Place, Push, Rec, Slice};
 use anyhow::{bail, ensure, Context, Result};
-use bespoke_sdk_weights::gguf::{Gguf, Meta};
+use bespoke_sdk_weights::gguf::{GgmlType, Gguf, Meta};
 use std::cell::Cell;
 use std::collections::HashMap;
 
@@ -35,9 +35,36 @@ pub const DFLY2KV_SCRATCH: usize = 2 * DBLOCK * DBLOCK * 128 * 4; // 64 KiB: k_d
 pub const DFLY2KV_SLOTS: [usize; 3] = [20, 23, 22];
 pub const DFLY2KV_SWA_RINGS: [usize; 2] = [17, 19];
 pub const DFLY2KV_FULL_SLOT: usize = 3;
-/// 256-key context chunks: 4 cover the 1024 SWA window; QSA needs ceil((4*kblk + qw)/256).
+/// 256-key context chunks: 4 cover the 1024 SWA window; QSA needs ceil((4*kblk + qw + 31)/256).
 pub const DFLY2KV_NCTX_SWA: usize = 4;
-pub fn dfly2kv_nctx_qsa(kblk: usize, qw: usize) -> usize { (4 * kblk + qw + 255) / 256 }
+/// `dfly2kv_attn.comp`'s SWA window (DF_WIN): keys are exactly [max(0, p0-1023), p0).
+pub const DFLY2KV_WIN: usize = 1024;
+/// Draft rows per attention workgroup: 1 for the f16 SWA ring (3 pairs, 4 WGs/CU), 4 for the
+/// KVarN QSA slot (12 pairs, 2 WGs/CU - K decode is the expensive side there).
+pub const DFLY2KV_RWG_SWA: usize = 1;
+pub const DFLY2KV_RWG_QSA: usize = 4;
+/// `dfly2kv_corr` MODE 2 workgroups per query head: each owns `128/DSPLIT` output dims and runs the
+/// same ascending-`u` sum, so a split never re-associates a float (24 or 96 WGs over 80 CUs).
+pub const DFLY2KV_CORR_DSPLIT: usize = 4;
+/// Per-pipe chunk bound (`NCTX` spec constant, sizes `part`). The shader aligns the QSA window start
+/// down to a 32-key boundary, so the live range is `4*kblk + qw + (0..31)` keys, not `4*kblk + qw`.
+pub fn dfly2kv_nctx_qsa(kblk: usize, qw: usize) -> usize { (4 * kblk + qw + 31 + 255) / 256 }
+/// Context chunks (intra chunk excluded) the SWA pipeline reads at this `p0`.
+pub fn dfly2kv_nch_swa(pos0: usize) -> usize {
+    let lo = pos0.saturating_sub(DFLY2KV_WIN - 1);
+    (pos0 - lo + 255) / 256
+}
+/// Context chunks the QSA pipeline reads at this `p0`. The shader walks `4*nsel` selected-block
+/// slots (`nsel <= min(kblk, ncand)`, `qsa_sel.comp`'s budget) plus the exact window
+/// `[kme, p0)`, `kme = (p0-qw) & ~31`; `exqw` selects `ncand = kme/4` (window blocks excluded) vs
+/// the legacy full row `p0/4`. Both are upper bounds, so `grid.x = nch+1` never drops a key.
+/// `dfly2kv_attn.comp` forces `nsel = 0` when `kme == 0` (there is no remote block below the exact
+/// window), so `ncand = 0` is exact there even though a shallow target pass never rewrites `sel[]`.
+pub fn dfly2kv_nch_qsa(pos0: usize, kblk: usize, qw: usize, exqw: bool) -> usize {
+    let kme = if pos0 > qw { (pos0 - qw) & !31 } else { 0 };
+    let ncand = if exqw { (kme / 4).min(kblk) } else { (pos0 / 4).min(kblk) };
+    (4 * ncand + (pos0 - kme) + 255) / 256
+}
 
 
 /// Candidate count passed as `p.topk` to `dflash2_select` (1..=32, default 32).
@@ -470,6 +497,71 @@ pub fn dfly2kv_validate_tensors(gguf: &Gguf) -> Result<()> {
     Ok(())
 }
 
+/// Shape gate for the optional shortlist head: `weight [D, K]` and `vocab_map [K]`. Pure so the
+/// unit test covers the K/stride invariants without a GPU or a GGUF fixture.
+fn dfly2kv_lm_head_k(w_dims: &[usize], map_dims: &[usize], vocab: usize) -> Result<usize> {
+    ensure!(w_dims.len() == 2 && w_dims[0] == D, "draft_lm_head.weight dims {w_dims:?}, want [{D}, K]");
+    let k = w_dims[1];
+    ensure!(map_dims.len() == 1 && map_dims[0] == k, "draft_lm_head.vocab_map dims {map_dims:?}, want [{k}]");
+    ensure!(k % 256 == 0, "draft_lm_head K {k} is not a multiple of 256");
+    ensure!(k <= vocab, "draft_lm_head K {k} exceeds the target vocab {vocab}");
+    // topk.comp stage 0 scans 13 x 256 entries per thread over TOPK_WGS slices.
+    ensure!(
+        k.div_ceil(crate::engine::TOPK_WGS as usize) <= 13 * 256,
+        "draft_lm_head K {k} exceeds the topk stage-0 coverage"
+    );
+    Ok(k)
+}
+
+/// Strictly increasing, unique ids below the unpadded vocab. The words are stored as raw u32; the
+/// shipped files use I32 (type 26), and the design's F32 map type is byte-identical.
+fn dfly2kv_vocab_map_check(raw: &[u8], k: usize, vocab_used: usize) -> Result<()> {
+    ensure!(raw.len() == k * 4, "draft_lm_head.vocab_map has {} B, want {}", raw.len(), k * 4);
+    let mut prev = None;
+    for (i, c) in raw.chunks_exact(4).enumerate() {
+        let id = u32::from_le_bytes(c.try_into().unwrap()) as usize;
+        ensure!(id < vocab_used, "draft_lm_head.vocab_map[{i}] = {id} is >= vocab_used {vocab_used}");
+        if let Some(p) = prev {
+            ensure!(id > p, "draft_lm_head.vocab_map[{i}] = {id} is not strictly increasing");
+        }
+        prev = Some(id);
+    }
+    Ok(())
+}
+
+/// GGUF bytes per 256-dim block of the shortlist-head weight types the Q8_1 dot4 kernels decode
+/// (fmt 3/4/5). Any other type falls off `mmv_l_q4`'s gate and loses the fast Stage-C GEMV.
+fn dfly2kv_lm_head_block(ty: GgmlType) -> Option<usize> {
+    match ty {
+        GgmlType::Q4_K => Some(144),
+        GgmlType::Q5_K => Some(176),
+        GgmlType::Q6_K => Some(210),
+        _ => None,
+    }
+}
+
+/// Validate the separate two-tensor `draft_lm_head` GGUF (Q4_K / Q5_K / Q6_K `[D, K]` + I32 `[K]`)
+/// and return K.
+pub fn dfly2kv_validate_lm_head(gguf: &Gguf, vocab: usize, vocab_used: usize) -> Result<usize> {
+    ensure!(
+        gguf.tensors.len() == 2
+            && gguf.tensors.keys().all(|n| n == "draft_lm_head.weight" || n == "draft_lm_head.vocab_map"),
+        "draft_lm_head GGUF has {:?}, want exactly draft_lm_head.weight + draft_lm_head.vocab_map",
+        gguf.tensors.keys().collect::<Vec<_>>()
+    );
+    let w = gguf.info("draft_lm_head.weight")?;
+    let m = gguf.info("draft_lm_head.vocab_map")?;
+    let bb = dfly2kv_lm_head_block(w.ty)
+        .with_context(|| format!("draft_lm_head.weight type {:?}, want Q4_K, Q5_K or Q6_K", w.ty))?;
+    ensure!(matches!(m.ty, GgmlType::I32 | GgmlType::F32), "draft_lm_head.vocab_map type {:?}, want I32", m.ty);
+    let k = dfly2kv_lm_head_k(&w.dims, &m.dims, vocab)?;
+    ensure!(w.row_bytes() == D / 256 * bb, "draft_lm_head.weight row bytes {}, want {}", w.row_bytes(), D / 256 * bb);
+    ensure!(w.nbytes == k * w.row_bytes(), "draft_lm_head.weight bytes {}, want {}", w.nbytes, k * w.row_bytes());
+    ensure!(m.nbytes == 4 * k, "draft_lm_head.vocab_map bytes {}, want {}", m.nbytes, 4 * k);
+    dfly2kv_vocab_map_check(gguf.bytes("draft_lm_head.vocab_map")?, k, vocab_used)?;
+    Ok(k)
+}
+
 /// (draft KV bytes, draft conv bytes, snapshot bytes, ephemeral in-block K/V bytes) — all zero except
 /// the explicitly bounded 64 KiB one-round scratch. The target's 48-layer conv history is engine-owned.
 pub fn dfly2kv_zero_state() -> (usize, usize, usize, usize) {
@@ -488,6 +580,7 @@ impl Draft {
         bar: &mut Arena,
         rb: &mut Arena,
         path: &std::path::Path,
+        lm_head: Option<&std::path::Path>,
         nres: usize,
         non_engine: usize,
         ours: usize,
@@ -516,8 +609,10 @@ impl Draft {
         let kind = draft_kind_from_variant(&variant)?;
         if kind == DraftKind::Dfly2Kv {
             // Separate zero-state path: no KV rings/planes, no conv, no selector, no markov chain.
-            return Self::new_dfly2kv(g, scratch, bar, rb, &gguf, nres);
+            let head = lm_head.map(Gguf::open_path).transpose()?;
+            return Self::new_dfly2kv(g, scratch, bar, rb, &gguf, head.as_ref(), nres);
         }
+        ensure!(lm_head.is_none(), "--draft-lm-head is only supported by a DFly2-KV drafter (kind {kind:?})");
         let dflash2 = kind == DraftKind::Dflash2;
         let two_dsd = kind == DraftKind::TwoDsd;
         let hp = DraftHp {
@@ -764,24 +859,36 @@ impl Draft {
         bar: &mut Arena,
         rb: &mut Arena,
         gguf: &Gguf,
+        lm_head: Option<&Gguf>,
         nres: usize,
     ) -> Result<Draft> {
         let hp = dfly2kv_hp_from_gguf(gguf)?;
         dfly2kv_validate_tensors(gguf)?;
-        let mut names: Vec<String> = gguf.tensors.keys().cloned().collect();
-        names.sort();
+        let head_k = lm_head.map(|h| -> Result<(usize, GgmlType)> {
+            let k = dfly2kv_validate_lm_head(h, hp.vocab, hp.vocab_used)?;
+            Ok((k, h.info("draft_lm_head.weight")?.ty))
+        }).transpose()?;
+        // The optional shortlist head is a separate two-tensor GGUF; upload it into the same weight
+        // arena so `record_dfly2kv` reaches it through the ordinary `self.w` map. I32 tensor words
+        // are opaque bytes here: `fmt_of` has no I32 arm, and the remap shader reads raw u32.
+        let mut sources: Vec<(String, &Gguf)> = gguf.tensors.keys().map(|n| (n.clone(), gguf)).collect();
+        if let Some(h) = lm_head {
+            sources.extend(h.tensors.keys().map(|n| (n.clone(), h)));
+        }
+        sources.sort_by(|a, b| a.0.cmp(&b.0));
         let mut plan = crate::gpu::Plan::new();
-        for n in &names {
-            plan.add(gguf.info(n)?.nbytes + 64);
+        for (n, src) in &sources {
+            plan.add(src.info(n)?.nbytes + 64);
         }
         let mut warena = Arena::new(Place::Device, 0);
         let slices = plan.commit(g, &mut warena)?;
         let mut w = HashMap::new();
-        for (n, s) in names.iter().zip(slices) {
-            let info = gguf.info(n)?.clone();
-            s.write(0, gguf.bytes(n)?);
+        for ((n, src), s) in sources.iter().zip(slices) {
+            let info = src.info(n)?.clone();
+            s.write(0, src.bytes(n)?);
+            let fmt = if info.ty == GgmlType::I32 { 0 } else { fmt_of(info.ty)? };
             w.insert(n.clone(), Tensor {
-                addr: s.addr, ty: info.ty, fmt: fmt_of(info.ty)?, dims: info.dims.clone(),
+                addr: s.addr, ty: info.ty, fmt, dims: info.dims.clone(),
                 row_bytes: info.row_bytes(), expert_bytes: 0, soa: None,
             });
         }
@@ -846,8 +953,12 @@ impl Draft {
         dfly2kv.as_ref().unwrap().mask.write(0, gguf.bytes("mask_embedding")?);
         let (kv_bytes, conv_bytes, snap_bytes, scratch_bytes) = dfly2kv_zero_state();
         assert_eq!((kv_bytes, conv_bytes, snap_bytes), (0, 0, 0));
-        eprintln!("{}: DFly2-KV: 71 tensors {} MiB, 0 B draft KV/conv/snapshot, {} KiB ephemeral scratch",
-            g.name, warena.allocated >> 20, scratch_bytes >> 10);
+        let head = head_k.map_or(String::new(), |(k, ty)| {
+            let rb = dfly2kv_lm_head_block(ty).unwrap_or(144); // validated above
+            format!(" + draft_lm_head K={k} ({ty:?}, {} MiB, u32 map)", (k * (D / 256 * rb)) >> 20)
+        });
+        eprintln!("{}: DFly2-KV: 71 tensors{} {} MiB, 0 B draft KV/conv/snapshot, {} KiB ephemeral scratch",
+            g.name, head, warena.allocated >> 20, scratch_bytes >> 10);
         let mut sel = [0u32; SEL_WORDS];
         sel[SEL_GREEDY] = 1;
         let n_layer = hp.n_layer;
@@ -888,12 +999,17 @@ impl Draft {
 
     /// The selector's up-to-32 (token, q) pairs per slot, for serve's sampled acceptance path.
     pub fn sampled_pairs(&self, w: usize) -> Vec<Vec<(u32, f64)>> {
-        let topk = dflash2_topk();
+        // `dfly2kv_sample.comp` always writes 32 candidates/value rows per slot (`row = slot-1`, stride
+        // 32), independent of CHERRY_DFLASH2_TOPK. Reading it with the DFlash-2 knob's stride would
+        // interleave/crop rows whenever that knob is not 32 and corrupt every T>0 acceptance check.
+        let topk = if self.hp.kind == DraftKind::Dfly2Kv { TOPK } else { dflash2_topk() };
         let ids = self.cand_rb.read::<u32>(0, DBLOCK * TOPK);
         let qs = self.out_q_rb.read::<f32>(0, 7 * topk);
-        // unaliased candidate sets C[e] live in cand_rb row e+1; chosen path ids live in dids row e
+        // DFlash-2's unaliased candidate sets C[e] live in cand_rb row e+1 (row 0 is the anchor);
+        // DFly2-KV's sampler writes candidate row `slot-1 == e` directly (dfly2kv_sample.comp).
+        let off = if self.hp.kind == DraftKind::Dfly2Kv { 0 } else { 1 };
         (0..w.min(7)).map(|e| (0..topk)
-            .map(|c| (ids[(e + 1) * TOPK + c], qs[e * topk + c] as f64)).collect()).collect()
+            .map(|c| (ids[(e + off) * TOPK + c], qs[e * topk + c] as f64)).collect()).collect()
     }
 
     /// DFlash-2 selector's per-slot T=1 confidence of the chosen candidate (out_q words 224..230).
@@ -1064,7 +1180,7 @@ impl Draft {
     /// f_rnn row, chunk counts, rewind) come from spec_ctl / the ticks, written by the host before the submit.
     pub fn record(&self, c: &Card, hp: &crate::model::Hp, emu: bool, rec: &mut Rec, w: usize, dev: bool) -> Result<()> {
         if self.hp.kind == DraftKind::Dfly2Kv {
-            return self.record_dfly2kv(c, hp, emu, rec, dev);
+            return self.record_dfly2kv(c, hp, emu, rec, w, dev);
         }
         if self.hp.kind == DraftKind::Dflash2 {
             return self.record_dflash2(c, hp, emu, rec);
@@ -1220,11 +1336,13 @@ impl Draft {
         Ok(())
     }
 
-    /// One DFly2-KV round (spec §5.3), one cached host/device CB. Every per-tick value is read from
-    /// `ctl` / `dtick` / `sel_ctl` / the descriptor table; pushes hold only boot-stable addresses and
-    /// shape constants. No kv_commit, kv_tail, qsa_*, seal_* or conv writes exist here: the only guarded
-    /// write is the target conv rewind, shared with every other drafter kind.
-    fn record_dfly2kv(&self, c: &Card, hp: &crate::model::Hp, emu: bool, rec: &mut Rec, dev: bool) -> Result<()> {
+    /// One DFly2-KV round (spec §5.3), one cached host/device CB keyed by `w`. Every per-tick value is
+    /// read from `ctl` / `dtick` / `sel_ctl` / the descriptor table; pushes hold only boot-stable
+    /// addresses and shape constants. No kv_commit, kv_tail, qsa_*, seal_* or conv writes exist here:
+    /// the only guarded write is the target conv rewind, shared with every other drafter kind.
+    /// Only correction slots 1..=w are recorded: the sampler emits one draft token per slot and the
+    /// other slots' logits/reads are never consumed, so a W=1 round pays one slot, not seven.
+    fn record_dfly2kv(&self, c: &Card, hp: &crate::model::Hp, emu: bool, rec: &mut Rec, w: usize, dev: bool) -> Result<()> {
         let g = &c.g;
         let d = self.dfly2kv.as_ref().context("DFly2-KV CB: wrong drafter kind")?;
         let qsa = c.qsa.as_ref().context("DFly2-KV needs --qsa on the target (full slot 3 + sel[])")?;
@@ -1234,6 +1352,9 @@ impl Draft {
         let ko = K { emu, prof: false, c, hp, tick: self.otick.addr, n: 1, multi: false, spec: 0,
             maxkeys: (0, 0), sparse: false, qsa: false, qsa_chain: false, qsa_union: false,
             qsa_union8: false, arms: 0, runs1: true, nrun: 1, chunk_keyed: false };
+        // Formats with an mmv7 dot4 kernel (engine.rs::mmv_l_q4): only these gain from leaving a
+        // `group_begin_t` fan, which is the one place mmv_l_q4 disables the Q8_1 x_quant + dot4 path.
+        let dot4 = |t: &Tensor| matches!(t.fmt, 2 | 3 | 4 | 5) && t.rows() >= 512;
 
         self.rewind(c, rec, g)?; // target conv history, guarded by ctl[3]
         if dev {
@@ -1254,13 +1375,12 @@ impl Draft {
             .u(D as u32).u(DRANK as u32).u(0);
         rec.dispatch(g, &pc, &push, (1, 1, 1));
 
-        // Stage A: prep overwrites H0's gain-scaled cur[0] with the draft oracle's unit-norm anchor,
-        // writes the trained mask rows + tau[pos0+s]; MTP fuses the final-norm tap row.
+        // Stage A: cur[0] already holds the target embed_normalized -- H0 above (dev) or the host
+        // path (engine.rs::spec_draft_for, gain * rmsnorm(embed_row)) -- so prep leaves row 0 alone
+        // and writes only the trained mask rows + tau[pos0+s]; MTP fuses the final-norm tap row.
         let pp = g.pipe("dfly2kv_prep", &[])?;
-        let tab = c.emb_tab.as_ref().context("DFly2-KV prep needs the pinned embedding table")?;
-        let push = Push::new().p(self.cur.addr).p(d.mask.addr).p(d.tau.addr).p(self.ctl.addr)
-            .p(tab.addr).u(self.hp.vocab_used as u32).u(c.emb_row_bytes as u32).f(self.hp.eps);
-        assert_eq!(push.0.len(), 52, "dfly2kv_prep push layout");
+        let push = Push::new().p(self.cur.addr).p(d.mask.addr).p(d.tau.addr).p(self.ctl.addr);
+        assert_eq!(push.0.len(), 32, "dfly2kv_prep push layout");
         rec.dispatch(g, &pp, &push, (1, 1, 1));
         // MODE 0 builds the concat; ko.mmv runs the 4608->2304 projection across the CUs; MODE 1
         // folds the result times mtp.gate into cur[0]. One push, two boot-stable specializations.
@@ -1291,12 +1411,13 @@ impl Draft {
         let common = [fs[0], fs[1], ss[2], ss[3]]; // KQ, VQ (full slot), KVB, VVB (SWA rings)
         let rot_full = c.kvf.rot_mask(fs[0], fs[1]); // full slot 3 (KVarN), V/K rotated
         let rot_swa = c.kvf.rot_mask(ss[0], ss[1]);  // SWA rings (f16), never rotated
-        let attn_spec = |mode: u32, layer: u32, nctx: usize| -> Vec<u32> {
+        let attn_spec = |mode: u32, layer: u32, nctx: usize, rwg: usize| -> Vec<u32> {
             let rot = if mode == 0u32 { rot_swa } else { rot_full };
             vec![common[0], common[1], common[2], common[3], mode, layer, 256, qw, 4,
                  crate::engine::RING as u32, 40, tail_cap,
                  if tslot == usize::MAX { 0 } else { tslot as u32 }, tres, kblk,
-                 c.page_bytes as u32, c.slot_off[DFLY2KV_FULL_SLOT] as u32, nctx as u32, rot]
+                 c.page_bytes as u32, c.slot_off[DFLY2KV_FULL_SLOT] as u32, nctx as u32, rot,
+                 rwg as u32]
         };
         for il in 0..self.hp.n_layer {
             // intra_rel_bias is a per-draft-layer table: layer 0's bias must not be reused for
@@ -1337,11 +1458,13 @@ impl Draft {
             assert_eq!(push.0.len(), 24, "dfly2kv_rel push layout");
             rec.dispatch(g, &pr, &push, (4, 24, DBLOCK as u32));
             if global != 0 {
-                let pa = g.pipe("dfly2kv_attn", &attn_spec(1, DFLY2KV_FULL_SLOT as u32, nctx_qsa))?;
+                let pa = g.pipe("dfly2kv_attn", &attn_spec(1, DFLY2KV_FULL_SLOT as u32, nctx_qsa,
+                                                          DFLY2KV_RWG_QSA))?;
                 rec.dispatch_indirect(g, &pa, &qsa_push, &self.dtick.sub(32, 12));
             } else {
                 let ring = if il == 0 { DFLY2KV_SWA_RINGS[0] } else { DFLY2KV_SWA_RINGS[1] };
-                let pa = g.pipe("dfly2kv_attn", &attn_spec(0, ring as u32, DFLY2KV_NCTX_SWA))?;
+                let pa = g.pipe("dfly2kv_attn", &attn_spec(0, ring as u32, DFLY2KV_NCTX_SWA,
+                                                          DFLY2KV_RWG_SWA))?;
                 rec.dispatch_indirect(g, &pa, &swa_push, &self.dtick.sub(48, 12));
             }
             let mut merge_spec = vec![0u32; 18];
@@ -1356,10 +1479,15 @@ impl Draft {
             k8.ew(rec, 1, self.cur.addr, self.opre.addr, self.cur.addr, D, 1.0)?;
             k8.rmsnorm(rec, self.cur.addr, self.xn.addr, Some(self.blk(il, "ffn_norm")), D)?;
             // dfly_gu: both read xn, write disjoint gu/gup; dspark_act after group_end consumes them.
-            rec.group_begin_t("dfly_gu");
+            // engine.rs::mmv_l_q4 only reaches the Q8_1 dot4 kernels OUTSIDE a `group_begin_t` (inside
+            // it falls back to the tuned scalar GEMV), so the fan keeps its barrier-free group only when
+            // the FFN weights have no dot4 kernel. The shipped IQ4_NL backbone does not; a Q8_0 /
+            // K-quant FFN does and is left ungrouped to take x_quant + dot4.
+            let gu_group = !dot4(self.blk(il, "ffn_gate.weight"));
+            if gu_group { rec.group_begin_t("dfly_gu"); }
             k8.mmv(rec, self.blk(il, "ffn_gate.weight"), self.xn.addr, self.gu.addr, false)?;
             k8.mmv(rec, self.blk(il, "ffn_up.weight"), self.xn.addr, self.gup.addr, false)?;
-            rec.group_end(g);
+            if gu_group { rec.group_end(g); }
             let pag = g.pipe("dspark_act", &[])?;
             let push = Push::new().p(self.gu.addr).p(self.gup.addr).p(self.act.addr).u(DFLY2KV_FF as u32);
             rec.dispatch(g, &pag, &push, ((DFLY2KV_FF / 256) as u32, DBLOCK as u32, 1));
@@ -1369,8 +1497,9 @@ impl Draft {
         k8.rmsnorm(rec, self.cur.addr, self.hcorr.addr, Some(self.w("output_norm.weight")), D)?;
 
         // Stage C: slot 0 only seeds the ephemeral blk_k/v rows (its hidden is discarded). Slots
-        // 1..7 run the full correction. All GEMVs go through ko.mmv (n=1, otick) so the 8192-wide
-        // SwiGLU and 3072-wide q/o projections fill the 80 CUs instead of one workgroup.
+        // 1..=w run the full correction (one draft token per slot; a W=1 round must not pay seven).
+        // All GEMVs go through ko.mmv (n=1, otick) so the 8192-wide SwiGLU and 3072-wide q/o
+        // projections fill the 80 CUs instead of one workgroup.
         let cspec = |slot: usize, mode: u32| -> Vec<u32> {
             let mut s = vec![0u32; 11];
             s[0] = common[0];
@@ -1380,36 +1509,46 @@ impl Draft {
             s[4] = slot as u32;
             s[5] = DFLY2KV_SWA_RINGS[1] as u32;
             s[6] = mode;
+            s[7] = DFLY2KV_CORR_DSPLIT as u32;
             s[9] = crate::engine::RING as u32;
             s[10] = 40;
             s
+        };
+        // DSPLIT workgroups per query head (MODE 2): each owns 128/DSPLIT output dims and reproduces
+        // the identical per-dim ascending-u sum, so the split never changes a bit.
+        let corr_grid = if DFLY2KV_CORR_DSPLIT != 1 {
+            (DFLY2KV_CORR_DSPLIT as u32, 24u32, 1u32)
+        } else {
+            (24u32, 1u32, 1u32)
         };
         let cpush = Push::new().p(d.desc.addr);
         assert_eq!(cpush.0.len(), 8, "dfly2kv_corr push layout");
         let pc0 = g.pipe("dfly2kv_corr", &cspec(0, 0))?;
         rec.dispatch(g, &pc0, &cpush, (1, 1, 1));
-        // Slot 0 seeds ephemeral blk_k/v; the two GEMVs read d.inp and write disjoint rows.
-        rec.group_begin_t("dfly_cproj");
+        // Slot 0 seeds ephemeral blk_k/v; the two GEMVs read d.inp and write disjoint rows. They stay
+        // UNGROUPED so mmv_l_q4 takes the Q8_1 dot4 path (correction linears are Q8_0).
         ko.mmv(rec, self.w("corr.attn_k_blk.weight"), d.inp.addr, d.kdraw.addr, false)?;
         ko.mmv(rec, self.w("corr.attn_v_blk.weight"), d.inp.addr, d.vdraw.addr, false)?;
-        rec.group_end(g);
         let pk0 = g.pipe("dfly2kv_corr", &cspec(0, 1))?;
         rec.dispatch(g, &pk0, &cpush, (1, 1, 1));
 
         let vocab = c.w.globals["output.weight"].rows();
+        // Optional hot-vocabulary shortlist head (Q4_K [D, K] + u32[K] map). K stays a namespace
+        // detail: logits_dev rows keep the FULL target stride (`vocab`), only the within-row width
+        // shrinks to K, so rows never overlap. topk sees vocab = stride = K.
+        let short = self.w.get("draft_lm_head.weight");
+        let smap = self.w.get("draft_lm_head.vocab_map").map_or(0, |t| t.addr);
         let pv = c.bufs.topk_p.addr;
         let pi = pv + (crate::engine::NOUT * crate::engine::TOPK_WGS as usize * TOPK * 4) as u64;
         let p0 = g.pipe("topk", &[0])?;
         let p1 = g.pipe("topk", &[1])?;
-        for slot in 1..DBLOCK {
+        for slot in 1..=w.min(DBLOCK - 1) {
             let pre = g.pipe("dfly2kv_corr", &cspec(slot, 0))?;
             rec.dispatch(g, &pre, &cpush, (1, 1, 1));
-            // dfly_cproj: gate/up both read d.inp, write disjoint gu/gup. Close before dspark_act,
-            // which consumes both (in-group dependents would be a RAW hazard).
-            rec.group_begin_t("dfly_cproj");
+            // gate/up both read d.inp, write disjoint gu/gup. Left UNGROUPED for the dot4 path;
+            // dspark_act follows and consumes both (the mmv barrier closes the RAW epoch).
             ko.mmv(rec, self.w("corr.gate_proj.weight"), d.inp.addr, self.gu.addr, false)?;
             ko.mmv(rec, self.w("corr.up_proj.weight"), d.inp.addr, self.gup.addr, false)?;
-            rec.group_end(g);
             let pag = g.pipe("dspark_act", &[])?;
             let push = Push::new().p(self.gu.addr).p(self.gup.addr).p(self.act.addr).u(D as u32);
             rec.dispatch(g, &pag, &push, ((D / 256) as u32, 1, 1));
@@ -1417,18 +1556,16 @@ impl Draft {
             let hc = self.hcorr.addr + (slot * D * 4) as u64;
             ko.ew(rec, 1, hc, self.xn.addr, hc, D, 1.0)?;
             // The five remaining correction projections read d.inp and write disjoint k/v/q/r/gate
-            // rows; measured after down_proj's ew so the grouped GEMVs stay independent.
-            rec.group_begin_t("dfly_cproj");
+            // rows; ungrouped for the Q8_1 dot4 path (Q8_0 weights), after down_proj's ew.
             ko.mmv(rec, self.w("corr.attn_k_blk.weight"), d.inp.addr, d.kdraw.addr, false)?;
             ko.mmv(rec, self.w("corr.attn_v_blk.weight"), d.inp.addr, d.vdraw.addr, false)?;
             ko.mmv(rec, self.w("corr.attn_q_in.weight"), d.inp.addr, d.qraw.addr, false)?;
             ko.mmv(rec, self.w("corr.attn_r_in.weight"), d.inp.addr, d.rraw.addr, false)?;
             ko.mmv(rec, self.w("corr.block_gate.weight"), d.inp.addr, d.gb.addr, false)?;
-            rec.group_end(g);
             let pk = g.pipe("dfly2kv_corr", &cspec(slot, 1))?;
             rec.dispatch(g, &pk, &cpush, (1, 1, 1));
             let pa = g.pipe("dfly2kv_corr", &cspec(slot, 2))?;
-            rec.dispatch(g, &pa, &cpush, (24, 1, 1)); // DF_QH heads, one workgroup each
+            rec.dispatch(g, &pa, &cpush, corr_grid);
             ko.mmv(rec, self.w("corr.attn_o.weight"), d.ctx.addr, self.xn.addr, false)?;
             ko.ew(rec, 1, hc, self.xn.addr, hc, D, 1.0)?;
 
@@ -1436,15 +1573,29 @@ impl Draft {
             let lrow = c.mb[0].logits_dev.addr + (row * vocab) as u64 * 4;
             let vrow = d.vals.addr + (row * TOPK) as u64 * 4;
             let crow = self.cand_dev.addr + (row * TOPK) as u64 * 4;
-            ko.mmv(rec, &c.w.globals["output.weight"], hc, lrow, false)?;
+            let (head, width, stride) = match short {
+                Some(h) => (h, h.rows() as u32, h.rows() as u32),
+                None => (&c.w.globals["output.weight"], self.hp.vocab_used as u32, vocab as u32),
+            };
+            // AUX_PROF tags: the Stage-C lm_head GEMV is one of many `mmv` dispatches, so give the
+            // full and shortlist variants their own names; the dispatch/pipeline path is unchanged.
+            ko.mmv_l(rec, head, hc, lrow, false, if short.is_some() { "draft_lm_head" } else { "output.weight" })?;
             let push0 = Push::new().p(lrow).p(pv).p(pi).p(0).p(0).p(self.otick.addr)
-                .u(self.hp.vocab_used as u32).u(crate::engine::TOPK_WGS).u(vocab as u32);
+                .u(width).u(crate::engine::TOPK_WGS).u(stride);
             rec.dispatch(g, &p0, &push0, (crate::engine::TOPK_WGS, 1, 1));
             let push1 = Push::new().p(0).p(pv).p(pi).p(vrow).p(crow).p(self.otick.addr)
                 .u(0).u(crate::engine::TOPK_WGS);
             rec.dispatch(g, &p1, &push1, (1, 1, 1));
             let mut sample_spec = vec![0u32; 5];
             sample_spec[4] = slot as u32;
+            if short.is_some() {
+                // Shortlist row index -> real target token id, in place, BEFORE the sampler: cand_dev
+                // feeds sampled_pairs() (T > 0 acceptance) and dids_dev (next-slot Stage-C embed),
+                // both of which need target ids. dfly2kv_sample must never remap again.
+                let pm = g.pipe("draft_lm_head_map", &sample_spec)?;
+                let pushm = Push::new().p(self.cand_dev.addr).p(smap);
+                rec.dispatch(g, &pm, &pushm, (1, 1, 1));
+            }
             let ps = g.pipe("dfly2kv_sample", &sample_spec)?;
             let push = Push::new().p(self.cand_dev.addr).p(d.vals.addr).p(self.sel_ctl.addr)
                 .p(self.dids_dev.addr).p(self.out_q.addr).p(self.out_idx.addr);
@@ -1615,7 +1766,23 @@ mod dfly2kv_cpu_tests {
         // loop layers 44/47/46 (which are visits 14/17/16 in the unrolled 8-slot pass).
         assert_eq!(DFLY2KV_SWA_RINGS, [17, 19]);
         assert_eq!(DFLY2KV_FULL_SLOT, 3);
-        assert_eq!(dfly2kv_nctx_qsa(512, 1024), 12);
+        // 4*512 + 1024 = 3072 keys plus the shader's 0..31 window-alignment slack -> 13 chunks.
+        assert_eq!(dfly2kv_nctx_qsa(512, 1024), 13);
+        assert_eq!(dfly2kv_nctx_qsa(2048, 2048), 41);
+        // Dynamic grid: p0=300 -> kme=0, no selected blocks, 300 window keys = 2 chunks.
+        assert_eq!(dfly2kv_nch_swa(300), 2);
+        assert_eq!(dfly2kv_nch_swa(1024), 4);
+        assert_eq!(dfly2kv_nch_qsa(300, 512, 1024, true), 2);
+        assert_eq!(dfly2kv_nch_qsa(1024, 512, 1024, true), 4);
+        // p0=2048: kme=1024, ncand=256 (EXQW) -> 1024 selected + 1024 window = 8 chunks.
+        assert_eq!(dfly2kv_nch_qsa(2048, 512, 1024, true), 8);
+        // Legacy EXQW=0 selects over the whole row: p0/4 = 512 candidates = 8 chunks + window.
+        assert_eq!(dfly2kv_nch_qsa(2048, 512, 1024, false), 12);
+        // Every helper is an upper bound on the shader's own chunk count.
+        for p0 in [0usize, 1, 255, 256, 300, 1000, 1023, 1024, 1025, 2048, 8192] {
+            assert!(dfly2kv_nch_swa(p0) <= DFLY2KV_NCTX_SWA);
+            assert!(dfly2kv_nch_qsa(p0, 512, 1024, true) <= dfly2kv_nctx_qsa(512, 1024));
+        }
     }
 
     #[test]
@@ -1686,5 +1853,45 @@ mod tests {
     #[test]
     fn dflash2_topk_is_clamped() {
         assert!(dflash2_topk() >= 1 && dflash2_topk() <= 32);
+    }
+
+    #[test]
+    fn draft_lm_head_shapes_and_vocab_map() {
+        assert_eq!(dfly2kv_lm_head_k(&[D, 32768], &[32768], 201024).unwrap(), 32768);
+        assert_eq!(dfly2kv_lm_head_k(&[D, 65536], &[65536], 201024).unwrap(), 65536);
+        // K must divide a Q4_K block, match the map length, and stay inside the target vocab.
+        assert!(dfly2kv_lm_head_k(&[D, 32001], &[32001], 201024).is_err());
+        assert!(dfly2kv_lm_head_k(&[D, 32768], &[32767], 201024).is_err());
+        assert!(dfly2kv_lm_head_k(&[D, 32768], &[32768], 30000).is_err());
+        assert!(dfly2kv_lm_head_k(&[2048, 32768], &[32768], 201024).is_err());
+
+        let map = |ids: &[u32]| ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        dfly2kv_vocab_map_check(&map(&[0, 5, 9, 200057]), 4, 200058).unwrap();
+        assert!(dfly2kv_vocab_map_check(&map(&[5, 5, 9, 10]), 4, 200058).is_err()); // duplicate
+        assert!(dfly2kv_vocab_map_check(&map(&[5, 3, 9, 10]), 4, 200058).is_err()); // unsorted
+        assert!(dfly2kv_vocab_map_check(&map(&[0, 1, 2, 200058]), 4, 200058).is_err()); // out of range
+        assert!(dfly2kv_vocab_map_check(&map(&[0, 1, 2]), 4, 200058).is_err()); // short
+
+        // The shortlist head accepts exactly the Q8_1 dot4 weight types; the block size follows.
+        assert_eq!(dfly2kv_lm_head_block(GgmlType::Q4_K), Some(144));
+        assert_eq!(dfly2kv_lm_head_block(GgmlType::Q5_K), Some(176));
+        assert_eq!(dfly2kv_lm_head_block(GgmlType::Q6_K), Some(210));
+        assert_eq!(dfly2kv_lm_head_block(GgmlType::Q8_0), None);
+
+        // Real artifacts (owner machine only): the shipped I32 maps and Q4_K / Q5_K tables validate.
+        for (file, ty, bb) in [
+            ("draft-lm-head-32k-Q4_K.gguf", GgmlType::Q4_K, 144),
+            ("draft-lm-head-32k-Q5_K.gguf", GgmlType::Q5_K, 176),
+        ] {
+            let head = std::path::Path::new("/mnt/dura/models/inkling2").join(file);
+            if !head.exists() {
+                continue;
+            }
+            let gguf = Gguf::open_path(&head).unwrap();
+            assert_eq!(dfly2kv_validate_lm_head(&gguf, 201024, 200058).unwrap(), 32768);
+            let w = gguf.info("draft_lm_head.weight").unwrap();
+            assert_eq!((w.ty, w.row_bytes()), (ty, D / 256 * bb));
+            assert_eq!(gguf.info("draft_lm_head.vocab_map").unwrap().ty, GgmlType::I32);
+        }
     }
 }

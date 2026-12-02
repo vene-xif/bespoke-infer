@@ -24,10 +24,14 @@ const float DF_RCLIP = 8.0;
 const float DF_SCALE = 0.08838834764831845; // 128^-0.5
 const float DF_CAP = 30.0;
 
-// SPEC_WORDS (engine.rs): anchor, frow, pos0, rewind, keep, nch_full, nch_swa, res.
+// SPEC_WORDS (engine.rs): anchor, frow, pos0, rewind, keep, nch_qsa, nch_swa, res. The two chunk
+// counts are the live context-chunk counts of the QSA / SWA attention grids (the intra chunk is the
+// shader's c == nch); the host rewrites them every round.
 #define DF_CTL_ANCHOR 0u
 #define DF_CTL_FROW   1u
 #define DF_CTL_POS0   2u
+#define DF_CTL_NCH_QSA 5u
+#define DF_CTL_NCH_SWA 6u
 #define DF_CTL_RES    7u
 // dtick words: [0]=8 rows, [2]=8 output rows, [8..10]=full chunk counts,
 // [12..14]=SWA chunk counts.

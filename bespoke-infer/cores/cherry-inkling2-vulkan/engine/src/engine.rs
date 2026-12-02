@@ -2080,7 +2080,7 @@ fn alloc_f32(a: &mut Arena, g: &Gpu, n: usize) -> Result<Slice> {
 }
 
 impl Card {
-    fn new(inst: &Arc<Instance>, pci: &str, model: &Model, nres: usize, pool_pages: Option<usize>, draft_path: Option<&std::path::Path>, mmproj: Option<&std::path::Path>, target_ctx: Option<usize>) -> Result<Card> {
+    fn new(inst: &Arc<Instance>, pci: &str, model: &Model, nres: usize, pool_pages: Option<usize>, draft_path: Option<&std::path::Path>, mmproj: Option<&std::path::Path>, target_ctx: Option<usize>, draft_lm_head: Option<&std::path::Path>) -> Result<Card> {
         let g = Gpu::open(inst, pci, 0)?;
         let kvf = KvCfg::from_env()?;
         // VRAM the driver and others hold before us. A process that just exited (a restart) still shows for a few
@@ -2335,7 +2335,7 @@ impl Card {
         // the drafter claims its own VRAM share (context KV) from what is left above the 1024-page pool floor
         let ours0 = w.arena.allocated + scratch.allocated + bar.allocated;
         let draft = match draft_path {
-            Some(p) => Some(crate::dspark::Draft::new(&g, &mut scratch, &mut bar, &mut rb, p, nres, non_engine, ours0, page_bytes)?),
+            Some(p) => Some(crate::dspark::Draft::new(&g, &mut scratch, &mut bar, &mut rb, p, draft_lm_head, nres, non_engine, ours0, page_bytes)?),
             None => None,
         };
         // DFlash-2 has no mask-embedding tensor: use the target's normalized token_embd row (SGLang's
@@ -3960,29 +3960,31 @@ fn qkvr_trim_arm(k: &K) -> bool {
 
 impl Engine {
     pub fn new(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>) -> Result<Engine> {
-        Self::new_ex(path, pci, nres, pool_pages, None, None, None)
+        Self::new_ex(path, pci, nres, pool_pages, None, None, None, None)
     }
 
-    /// L-006: the engine with a speculative DSpark drafter loaded.
-    pub fn new_draft(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: &std::path::Path) -> Result<Engine> {
-        Self::new_ex(path, pci, nres, pool_pages, Some(draft), None, None)
+    /// L-006: the engine with a speculative DSpark drafter loaded, plus the optional Q4_K
+    /// hot-vocabulary shortlist head (Phase 2B) for a DFly2-KV drafter.
+    pub fn new_draft(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: &std::path::Path, draft_lm_head: Option<&std::path::Path>) -> Result<Engine> {
+        Self::new_ex(path, pci, nres, pool_pages, Some(draft), None, None, draft_lm_head)
     }
 
     /// L-010: the engine with a speculative drafter and a RAM-resident vision tower (mmproj).
     pub fn new_mm(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: Option<&std::path::Path>, mmproj: &std::path::Path) -> Result<Engine> {
-        Self::new_ex(path, pci, nres, pool_pages, draft, Some(mmproj), None)
+        Self::new_ex(path, pci, nres, pool_pages, draft, Some(mmproj), None, None)
     }
 
     /// Serve constructor: derives QSA cache depth, --ram-kv pool size, and drafter page floor from `--ctx`.
-    pub fn new_for_serve(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: Option<&std::path::Path>, mmproj: Option<&std::path::Path>, ctx: usize) -> Result<Engine> {
-        Self::new_ex(path, pci, nres, pool_pages, draft, mmproj, Some(ctx))
+    pub fn new_for_serve(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: Option<&std::path::Path>, draft_lm_head: Option<&std::path::Path>, mmproj: Option<&std::path::Path>, ctx: usize) -> Result<Engine> {
+        Self::new_ex(path, pci, nres, pool_pages, draft, mmproj, Some(ctx), draft_lm_head)
     }
 
-    fn new_ex(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: Option<&std::path::Path>, mmproj: Option<&std::path::Path>, target_ctx: Option<usize>) -> Result<Engine> {
+    fn new_ex(path: &std::path::Path, pci: &str, nres: usize, pool_pages: Option<usize>, draft: Option<&std::path::Path>, mmproj: Option<&std::path::Path>, target_ctx: Option<usize>, draft_lm_head: Option<&std::path::Path>) -> Result<Engine> {
+        anyhow::ensure!(draft_lm_head.is_none() || draft.is_some(), "--draft-lm-head requires a speculative drafter");
         let model = Model::open(path)?;
         let hp = model.hp.clone();
         let inst = Instance::new()?;
-        let card = Card::new(&inst, pci, &model, nres, pool_pages, draft, mmproj, target_ctx)?;
+        let card = Card::new(&inst, pci, &model, nres, pool_pages, draft, mmproj, target_ctx, draft_lm_head)?;
         // ROI #9: boot-time assertion that the split-size toggle was parsed to one of the two arms.
         debug_assert!(matches!(qsa_kmax(), 256 | 512), "qsa_kmax must be 256 or 512");
         let prof = std::env::var("AUX_PROF").is_ok_and(|v| v == "1");
@@ -6398,12 +6400,13 @@ impl Engine {
                     let lg_dst = if cands { mbb.logits_dev.addr } else { mbb.logits.addr };
                     // L-037 (dot4): the head takes the SAME Q8_1 activation path as the decode/verify
                     // projections for nout in 1..=8 (output.weight is Q5_K -> mmv7_q5_q6_dot4 FMT = 4,
-                    // 464-480 GB/s cold; Q8_0 / Q6_K heads: mmv7_q8_dot4 / q5_q6 FMT = 5), so the W = 0
+                    // 464-480 GB/s cold; Q8_0 / Q4_K / Q6_K heads: mmv7_q8_dot4 / q5_q6 FMT = 3 / FMT = 5), so the W = 0
                     // decode and W >= 1 verify logits stay bit-identical through the head (n = 1 is the
                     // legal NB = 1 chunk, identical numerics to NB >= 2). Fused softcap rides the kernel
                     // epilogue (acc = 2, alpha = cap). nout > 8 (wide accept loops) keep the FP32 path.
                     let d4 = !self.emu && (1..=8).contains(&nout) && !kh.pf() && !pf_fam("dense")
                         && (head.fmt == 2 && mmv7_q8_dot4() && head.k() % 32 == 0
+                            || head.fmt == 3 && mmv7_q4_dot4() && head.k() % 256 == 0
                             || matches!(head.fmt, 4 | 5) && mmv7_q56_dot4() && head.k() % 256 == 0);
                     if d4 {
                         kh.x_quant(rec, b.hg.addr, b.xq.addr, head.k(), D, nout as u32, 1, "x_quant")?;
@@ -7688,7 +7691,13 @@ impl Engine {
     pub fn handoff_on(&self, greedy: bool) -> bool {
         self.card.draft.is_some() && self.topk && !self.emu && !self.prof && greedy
             && self.card.emb_tab.is_some()
-            && !self.card.draft.as_ref().is_some_and(|d| d.hp.kind == crate::dspark::DraftKind::Dflash2 && crate::dspark::adaptive_mode() != crate::dspark::AdaptiveMode::Off)
+            // Both selector drafters (DFlash-2 and DFly2-KV) can adapt W only on the host round: the
+            // confidences are known after the draft, while the device handoff submits draft+verify as
+            // one fixed-width batch. Keeping the handoff on would make CHERRY_ADAPTIVE_W a silent no-op
+            // (L-087). Their per-`w` draft CB cache makes the variable width free to replay.
+            && !self.card.draft.as_ref().is_some_and(|d| matches!(d.hp.kind,
+                    crate::dspark::DraftKind::Dflash2 | crate::dspark::DraftKind::Dfly2Kv)
+                && crate::dspark::adaptive_mode() != crate::dspark::AdaptiveMode::Off)
             // ROI #7a: default ON for greedy decoding (paired 32k spec-check: W=1 20.7->19.1 ms, W=3 24.4->23.3 ms,
             // 0/64 mismatches); set CHERRY_SPEC_HANDOFF=0|false|off to disable.
             && std::env::var("CHERRY_SPEC_HANDOFF").map_or(true, |v| spec_handoff_enabled(&v))
@@ -7923,16 +7932,21 @@ impl Engine {
         let pl = self.plan_batch(&batch, 2, true)?;
         let c = &self.card;
         let d = c.draft.as_ref().unwrap();
-        let dkey = if matches!(d.hp.kind, crate::dspark::DraftKind::Dflash2 | crate::dspark::DraftKind::Dfly2Kv) { (0usize, 1u8) } else { (w, 1u8) };
+        // DFly2-KV's CB now depends on `w` (only correction slots 1..=w are recorded); DFlash-2's does not.
+        let dkey = if matches!(d.hp.kind, crate::dspark::DraftKind::Dflash2) { (0usize, 1u8) } else { (w, 1u8) };
+        // AUX_PROF: record the draft CB with timestamps too (K.prof stays false, so the production
+        // kernels are recorded) and collect its Stage A/B/C table after the combined wait. The CB is
+        // not inserted into dcache while profiling: the cached path exists only to skip re-recording.
+        let mut prof_rec: Option<Rec> = None;
         let draft_cb = if !(self.prof || self.emu || std::env::var("AUX_NO_REPLAY").is_ok()) && c.dcache.borrow().contains_key(&dkey) {
             c.dcache.borrow()[&dkey].cb
         } else {
             let mut rec = Rec::new(&c.g, false)?;
-            rec.begin(&c.g, false)?;
+            rec.begin(&c.g, self.prof)?;
             d.record(c, &self.hp, self.emu, &mut rec, w, true)?;
             rec.end(&c.g)?;
             let cb = rec.cb;
-            c.dcache.borrow_mut().insert(dkey, rec);
+            if self.prof { prof_rec = Some(rec); } else { c.dcache.borrow_mut().insert(dkey, rec); }
             cb
         };
         let verify_cb = self.segment_cb(0, w + 1, w + 1, pl.multi, true, 2, pl.maxkeys,
@@ -7955,6 +7969,13 @@ impl Engine {
         }
         self.reap_cb();
         wr?;
+        if let Some(rec) = prof_rec.as_ref() {
+            let c = &self.card;
+            let mut p = std::mem::take(&mut self.profile);
+            let r = rec.profile(&c.g, &mut p);
+            self.profile = p;
+            r?;
+        }
         self.rewind_armed = false; // ROI #10-C: the round consumed/overwrote ctl[3]
         // L-019a parity with host path: retire ctl[SPEC_REWIND] so a trailing plain spec=1 pass never replays a stale rewind.
         if let Some(d) = &self.card.draft {
@@ -8066,14 +8087,23 @@ impl Engine {
         let nch_full = (pos0 + 8 + 255) / 256;
         let lo_swa = if pos0 > d.hp.window { pos0 - d.hp.window } else { 0 };
         let nch_swa = (pos0 - lo_swa + 8 + 255) / 256;
-        let nch_qsa = if dfly2kv {
-            // QSA reads 4*kblk selected 4-token blocks plus the exact [p0-QW, p0) window;
-            // the shader's QW is the target's configured window, not a hard-coded 1024.
+        // DFly2-KV writes the *exact* live chunk counts: ctl[5]/[6] are the shaders' nctx (the intra
+        // chunk is c == nctx) and dtick[8]/[12] the grid.x = nch+1. The QSA bound walks the target's
+        // 4*kblk selected 4-token blocks plus the exact [kme, p0) window (kme = (p0-qw) & ~31), and
+        // the SWA bound the exact [max(0,p0-1023), p0) range; both are upper bounds, never short.
+        let (nch5, nch6) = if dfly2kv {
             let q = self.card.qsa.as_ref().ok_or_else(|| anyhow::anyhow!("DFly2-KV needs --qsa on the target"))?;
-            crate::dspark::dfly2kv_nctx_qsa(q.cfg.kblk as usize, q.cfg.qw as usize)
-        } else { nch_full };
+            let nch5 = crate::dspark::dfly2kv_nch_qsa(pos0, q.cfg.kblk as usize, q.cfg.qw as usize,
+                                                      crate::qsa::exclude_qw());
+            // defense-in-depth: the shader clamps `nctx = min(ctl[5], NCTX)` and folds only
+            // `dtick[8] = nch+1` chunks, so an out-of-bound host count would silently drop keys.
+            let nctx_qsa = crate::dspark::dfly2kv_nctx_qsa(q.cfg.kblk as usize, q.cfg.qw as usize);
+            ensure!(nch5 <= nctx_qsa,
+                "DFly2-KV QSA chunk count {nch5} exceeds the shader bound {nctx_qsa} at pos {pos0}");
+            (nch5, crate::dspark::dfly2kv_nch_swa(pos0))
+        } else { (nch_full, nch_swa) };
         let res = res as u32;
-        d.ctl.write(0, &[anchor, frow as u32, pos0 as u32, rewind as u32, keep as u32, nch_full as u32, nch_swa as u32, res, 0, 0, 0, 0, 0, 0, 0, 0]);
+        d.ctl.write(0, &[anchor, frow as u32, pos0 as u32, rewind as u32, keep as u32, nch5 as u32, nch6 as u32, res, 0, 0, 0, 0, 0, 0, 0, 0]);
         let mut dt = vec![0u32; crate::engine::TICK_WORDS];
         dt[0] = crate::dspark::DBLOCK as u32;
         if dfly2kv {
@@ -8089,12 +8119,14 @@ impl Engine {
                 && visit(crate::dspark::DFLY2KV_SLOTS[2]) == Some(Kind::Swa(crate::dspark::DFLY2KV_SWA_RINGS[1])),
                 "DFly2-KV target slot/ring ids mismatch");
             d.write_dfly2kv_desc(&self.card)?;
-            // §5.4: dtick[8..10] is the QSA attention grid, [12..14] the SWA grid. The shaders'
-            // intra-block chunk is c == NCTX, so grid.x must always be NCTX+1, including
-            // p0 == 0 / small p0 where nch_* is 0; dfly2kv_merge folds exactly those partials.
+            // §5.4: dtick[8..10] is the QSA attention grid, [12..14] the SWA grid, both indirect and
+            // re-written every round: grid = (nch+1, 8 kv heads, 8/RWG draft rows). The shader's
+            // intra-block chunk is c == nctx (ctl[5]/[6]), so grid.x is always nch+1.
             dt[2] = crate::dspark::DBLOCK as u32;
-            dt[8] = (nch_qsa + 1) as u32; dt[9] = 8; dt[10] = 1;
-            dt[12] = (crate::dspark::DFLY2KV_NCTX_SWA + 1) as u32; dt[13] = 8; dt[14] = 1;
+            dt[8] = (nch5 + 1) as u32; dt[9] = 8;
+            dt[10] = (crate::dspark::DBLOCK / crate::dspark::DFLY2KV_RWG_QSA) as u32;
+            dt[12] = (nch6 + 1) as u32; dt[13] = 8;
+            dt[14] = (crate::dspark::DBLOCK / crate::dspark::DFLY2KV_RWG_SWA) as u32;
             let mut sc = d.sel.get();
             sc[crate::dspark::SEL_ANCHOR] = anchor;
             d.sel_ctl.write(0, &sc);
@@ -8141,20 +8173,29 @@ impl Engine {
         self.write_draft_ctl(anchor, pos0, frow, keep, rewind, w, res)?;
         let c = &self.card;
         let d = c.draft.as_ref().unwrap();
-        let dkey = if matches!(d.hp.kind, crate::dspark::DraftKind::Dflash2 | crate::dspark::DraftKind::Dfly2Kv) { (0usize, 0u8) } else { (w, 0u8) };
+        let dkey = if matches!(d.hp.kind, crate::dspark::DraftKind::Dflash2) { (0usize, 0u8) } else { (w, 0u8) };
+        // AUX_PROF: timestamps for the draft Stage A/B/C table; K.prof stays false (production kernels).
+        let mut prof_rec: Option<Rec> = None;
         let cb = if !(self.prof || self.emu || std::env::var("AUX_NO_REPLAY").is_ok()) && c.dcache.borrow().contains_key(&dkey) {
             c.dcache.borrow()[&dkey].cb
         } else {
             let mut rec = Rec::new(&c.g, false)?;
-            rec.begin(&c.g, false)?;
+            rec.begin(&c.g, self.prof)?;
             d.record(c, &self.hp, self.emu, &mut rec, w, false)?;
             rec.end(&c.g)?;
             let cb = rec.cb;
-            c.dcache.borrow_mut().insert(dkey, rec);
+            if self.prof { prof_rec = Some(rec); } else { c.dcache.borrow_mut().insert(dkey, rec); }
             cb
         };
         gpu::submit(&self.card.g, self.card.g.cq, cb, self.card.fences[0])?;
         gpu::wait(&self.card.g, self.card.fences[0], 500_000)?;
+        if let Some(rec) = prof_rec.as_ref() {
+            let c = &self.card;
+            let mut p = std::mem::take(&mut self.profile);
+            let r = rec.profile(&c.g, &mut p);
+            self.profile = p;
+            r?;
+        }
         // L-019a: the draft pass above has now consumed the guarded conv rewind (it is prepended to the
         // draft record and applied first), so retire the device-side flag right here. Every committed /
         // verify pass is recorded with the rewind guard prepended (`record_into`, spec != 0) and obeys
