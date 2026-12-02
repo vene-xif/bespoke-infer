@@ -202,7 +202,7 @@ impl Gpu {
         // Float16 capability on Workgroup variables, which needs the shaderFloat16 feature. Query
         // support before enabling (separate structs: chaining the enable structs into the query would
         // overwrite the requested values with the driver's report); if absent, the GEMM / attn_pf FP16
-        // toggles are forced off and an explicit request (=1, or attn_pf =2/5) is a hard error.
+        // toggles are forced off and an explicit request (=1, or attn_pf =2/5/6) is a hard error.
         let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut qf2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q12).push_next(&mut q13);
@@ -220,10 +220,10 @@ impl Gpu {
         }
         if !f16 {
             let wanted = std::env::var("CHERRY_GEMM2_F16").is_ok_and(|x| x.trim() == "1")
-                || std::env::var("CHERRY_ATTN_PF_F16").is_ok_and(|x| matches!(x.trim(), "1" | "2" | "5"));
+                || std::env::var("CHERRY_ATTN_PF_F16").is_ok_and(|x| matches!(x.trim(), "1" | "2" | "5" | "6"));
             anyhow::ensure!(
                 !wanted,
-                "{name}: shaderFloat16 unsupported but a GEMM/attn_pf FP16 toggle was requested (=1 / attn_pf =2 or =5)"
+                "{name}: shaderFloat16 unsupported but a GEMM/attn_pf FP16 toggle was requested (=1 / attn_pf =2, =5 or =6)"
             );
             eprintln!("{}: shaderFloat16 unsupported: gemm2 / attn_pf FP16 staging stays off", name);
             crate::engine::set_f16_support(false);

@@ -13,6 +13,8 @@
 // byte-identical: SWA rows have different `lo` values, so a segment-klo z-window would not line up
 // with attn_merge's per-row chunk slots (engine's gz gate likewise requires which == 0).
 #include "kv.glsl"
+// L-042: signed 8-bit QK dots on v_dot4_i32_i8; the packed-f16 PV accumulator stays unchanged.
+#extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require   // L-020a5: packed-f16 K / V staging
 #extension GL_EXT_control_flow_attributes : enable   // [[unroll]] on the FA2 block-softmax key loops (keeps sc[KB] statically indexed)
 layout(local_size_x = 256) in;
@@ -29,7 +31,7 @@ layout(push_constant, scalar) uniform P {
 // 8-term f16 accumulator within range; the f32 promote multiplies back by an exact power of two.
 #define PKFMA_QSCALE 1.0
 #define PKFMA_RSCALE 1.0
-layout(constant_id = 4) const uint FP16 = 0u;   // 0=f32, 1=f32-acc dots, 2=packed-f16 QK, 5=packed-f16 QK + PV (L-041)
+layout(constant_id = 4) const uint FP16 = 0u;   // 0=f32, 1=f32-acc dots, 2=packed-f16 QK, 5=packed-f16 QK + PV (L-041), 6=int8 QK + f16 PV (L-042)
 // ROI #7: read the f32 k/v rows for in-batch keys instead of the f16 batch cells (only armed on plain
 // prefill; verify keeps the fmt-7 batch cells). id 5 does not collide with FP16 (id 4).
 layout(constant_id = 5) const uint SRC32 = 0u;
@@ -42,6 +44,10 @@ shared vec4 Vs[FP16 == 0u ? KB : 1u][FP16 == 0u ? 36u : 1u];
 // when FP16 = 0 so the FP32 build's footprint is unchanged
 shared f16vec4 Ks16[FP16 != 0u ? KB : 1u][FP16 != 0u ? 36u : 1u];
 shared f16vec4 Vs16[FP16 != 0u ? KB : 1u][FP16 != 0u ? 36u : 1u];
+// L-042: int8 K mirror of the K staging, one packed i8 word per vec4 and one i8 scale per 32 dims.
+// Sized 1x1 outside arm 6, so every other specialization keeps its exact LDS footprint.
+shared int   Ki8[FP16 == 6u ? KB : 1u][FP16 == 6u ? 36u : 1u];
+shared float KSi8[FP16 == 6u ? KB : 1u][FP16 == 6u ? 4u : 1u];
 uint sidx(uint v4) { return (v4 >> 3) * 9u + (v4 & 7u); }
 // f16 -> f32 dots: no FP16 accumulator (dot(f16vec2,f16vec2) accumulates in f16); ACO is expected to
 // fuse the convert-multiply-adds into v_dot2_f32_f16 (ISA gate in the L-020a5 record)
@@ -116,6 +122,27 @@ void main() {
         f16vec4 q16[8];
         if (FP16 == 2u || FP16 == 5u) for (uint e = 0u; e < 8u; ++e) q16[e] = f16vec4(qv[e] * PKFMA_QSCALE);
         else if (FP16 != 0u) for (uint e = 0u; e < 8u; ++e) q16[e] = f16vec4(qv[e]);
+        // L-042: int8 q mirror (one word = 4 signed i8 of a vec4), value-quantized per 32 dims
+        // with the same amax/127 scale the K staging uses. GLSL round() ties away from zero;
+        // the CPU mirror uses f32::round for the same tie rule.
+        int q8[8];
+        float q8s = 0.0;
+        if (FP16 == 6u) {
+            float mx = 0.0;
+            for (uint e = 0u; e < 8u; ++e) {
+                for (uint j = 0u; j < 4u; ++j) mx = max(mx, abs(qv[e][j]));
+            }
+            q8s = mx > 0.0 ? mx / 127.0 : 0.0;
+            for (uint e = 0u; e < 8u; ++e) {
+                int a = 0;
+                if (q8s > 0.0) {
+                    for (uint j = 0u; j < 4u; ++j) {
+                        a |= (int(round(clamp(qv[e][j] / q8s, -127.0, 127.0))) & 255) << (8 * int(j));
+                    }
+                }
+                q8[e] = a;
+            }
+        }
         vec4 acc[8];
         for (uint e = 0u; e < 8u; ++e) acc[e] = vec4(0.0);
         float m = -1e30, l = 0.0;
@@ -206,12 +233,33 @@ void main() {
                         }
                     }
                 }
-                if (FP16 == 0u) {   // v2: the FP32 staging writes only exist in the FP32 build
+                if (FP16 == 6u && kv == 0u) {
+                    // L-042: value-quantize this 32-dim K block (4 adjacent l8 slices) to signed i8.
+                    // The XOR-1 / XOR-2 shuffle is subgroup-uniform: kv = t/256 is constant inside a
+                    // subgroup, so no lane enters this branch alone. Only the LDS store is gated on
+                    // kpos < khi; invalid keys stay zero and cannot feed a NaN into the shuffle.
+                    float mx = 0.0;
+                    for (uint j = 0u; j < 8u; ++j) mx = max(mx, abs(v[j]));
+                    mx = max(mx, subgroupShuffleXor(mx, 1u));
+                    mx = max(mx, subgroupShuffleXor(mx, 2u));
+                    float sc = mx > 0.0 ? mx / 127.0 : 0.0;
+                    int q0 = 0, q1 = 0;
+                    if (sc > 0.0) {
+                        for (uint j = 0u; j < 4u; ++j) {
+                            q0 |= (int(round(clamp(v[j] / sc, -127.0, 127.0))) & 255) << (8 * int(j));
+                            q1 |= (int(round(clamp(v[4u + j] / sc, -127.0, 127.0))) & 255) << (8 * int(j));
+                        }
+                    }
+                    if (kpos < khi) {
+                        Ki8[key][sidx(2u * l8)] = q0;
+                        Ki8[key][sidx(2u * l8 + 1u)] = q1;
+                        if ((l8 & 3u) == 0u) KSi8[key][l8 >> 2u] = sc;
+                    }
+                } else if (FP16 == 0u) {   // v2: the FP32 staging writes only exist in the FP32 build
                     vec4 a = vec4(v[0], v[1], v[2], v[3]), b = vec4(v[4], v[5], v[6], v[7]);
                     if (kv == 0u) { Ks[key][sidx(2u * l8)] = a; Ks[key][sidx(2u * l8 + 1u)] = b; }
                     else { Vs[key][sidx(2u * l8)] = a; Vs[key][sidx(2u * l8 + 1u)] = b; }
-                }
-                if (FP16 != 0u) {   // L-020a5: packed-f16 staging (the only one when FP16 = 1)
+                } else if (FP16 != 0u) {   // L-020a5: packed-f16 staging (V only on arm 6; K uses Ki8)
                     f16vec4 lo = f16vec4(v[0], v[1], v[2], v[3]);
                     f16vec4 hi = f16vec4(v[4], v[5], v[6], v[7]);
                     if (kv == 0u) { Ks16[key][sidx(2u * l8)] = lo; Ks16[key][sidx(2u * l8 + 1u)] = hi; }
@@ -256,7 +304,14 @@ void main() {
                     float d = 0.0;
                     // Keys with kpos >= khi are staged as zeros, so the causal guard can stay outside
                     // the score dot without breaking the subgroup-uniform dot / shuffle sequence.
-                    if (FP16 == 2u || FP16 == 5u) {
+                    if (FP16 == 6u) {
+                        // L-042: 4 signed i8 products per word, 8 words per 32-dim slice; the q
+                        // and K block scales fold out of the integer dot. The four slice lanes
+                        // are folded by the existing XOR-1 / XOR-2 shuffles below.
+                        int di = 0;
+                        [[unroll]] for (uint e = 0u; e < 8u; ++e) di += dotPacked4x8EXT(q8[e], Ki8[key][sl * 9u + e]);
+                        d = float(di) * (q8s * KSi8[key][sl]);
+                    } else if (FP16 == 2u || FP16 == 5u) {
                         f16vec4 d4 = f16vec4(0.0);
                         [[unroll]] for (uint e = 0u; e < 8u; ++e) d4 = fma(q16[e], Ks16[key][sl * 9u + e], d4);
                         d = (float(d4.x) + float(d4.y) + float(d4.z) + float(d4.w)) * PKFMA_RSCALE;
@@ -279,8 +334,8 @@ void main() {
                     l *= corr;
                     for (uint e = 0u; e < 8u; ++e) acc[e] *= corr;
                     m = m_blk;
-                    if (FP16 == 5u) {
-                        // L-041: an f16 PV accumulator per 16-key block, promoted to the f32 acc
+                    if (FP16 == 5u || FP16 == 6u) {
+                        // L-041 / L-042: an f16 PV accumulator per 16-key block, promoted to the f32 acc
                         // once (exact online-softmax rescale happens on acc, before this block).
                         f16vec4 pa[8];
                         for (uint e = 0u; e < 8u; ++e) pa[e] = f16vec4(0.0);

@@ -227,3 +227,14 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 - `cores/cherry-inkling2-vulkan/engine/src/selftest.rs` (fmt-11 v5 TK32/TK64 twin in `gemm_mmq`, fmt 11 + TK twins in `iq2_iq4nl_dot4`, v5/TK64 down arms in `gu_fuse_q8`)
 - `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-062 entry)
 - no service, bundle or GPU benchmark touched in this pass
+
+## 2026-12-02 attn_pf int8 QK on packed-f16 PV (cherry, gfx1030)
+
+- `records/2026-12-02_attn-pf-i8qk-pv16_attempt01.md` (new, refine; static gates only, inconclusive)
+- `index.md` (+1 line)
+- `cores/cherry-inkling2-vulkan/engine/shaders/attn_pf.comp` (spec 6: `GL_EXT_integer_dot_product`, Ki8/KSi8 LDS, guarded per-32 i8 q/K quantization, `dotPacked4x8EXT` score, f16 PV shared with arm 5)
+- `cores/cherry-inkling2-vulkan/engine/src/engine.rs` (strict `CHERRY_ATTN_PF_F16=6`, eff_word clamp unchanged, PV16 bit 28 for arms 5/6, new I8QK bit 29)
+- `cores/cherry-inkling2-vulkan/engine/src/gpu.rs` (shaderFloat16 gate accepts explicit `=6`)
+- `cores/cherry-inkling2-vulkan/engine/src/selftest.rs` (quantization-aware `pf_ref`, `pf_i8qk_case` with 6-vs-5 + CPU bands, zero/large K edges, fmt 1/1 + KVarN 16; filter `kv`)
+- `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-063 entry)
+- no service, bundle or GPU benchmark touched in this pass

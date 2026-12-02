@@ -817,13 +817,15 @@ fn gemm2_swizzle(moe: bool) -> u32 {
         .filter(|&s| s == 1 || s == 4 || s == 8).unwrap_or(1)
 }
 
-/// L-020a5 / L-041: packed-f16 attn_pf K/V staging + f32-accumulator dots (1), packed-f16 QK with an f16
-/// accumulator and f32 promote (2, `v_pk_fmac_f16`), or arm 2 plus a packed-f16 PV accumulator promoted
-/// to the f32 acc once per 16-key block (5). Independent of `gemm2_f16` for A/B isolation.
+/// L-020a5 / L-041 / L-042: packed-f16 attn_pf K/V staging + f32-accumulator dots (1), packed-f16 QK with an
+/// f16 accumulator and f32 promote (2, `v_pk_fmac_f16`), arm 2 plus a packed-f16 PV accumulator promoted
+/// to the f32 acc once per 16-key block (5), or signed-i8 QK (`v_dot4_i32_i8`, per-32 amax/127) stacked
+/// on that f16 PV accumulator (6). Independent of `gemm2_f16` for A/B isolation.
 /// The env is parsed once at first use (no mid-process flip); default 0 (FP32) and 1 stay as shipped.
 fn parse_attn_pf_f16(raw: Option<&str>) -> u32 {
     match raw.map(str::trim) {
         Some("5") => 5,
+        Some("6") => 6,
         Some("2") => 2,
         Some("1") => 1,
         _ => 0,
@@ -901,12 +903,15 @@ const ARM_MMQ_IQ4NL: u32 = 1 << 18;
 /// Wave D: XQ2 transpose dispatches and the 120-B REGX push change the recorded GEMM set (bit 24).
 const ARM_DENSE_Q8_REGX: u32 = 1 << 24;
 
-/// PK-FMA arm changes attn_pf's spec word on every `pf_visit` (bit 23). Packed-f16 PV arm 5 changes it
-/// too (bit 28); bit 22 stays free and bit 26 is owned by the MoE-down opt.
+/// PK-FMA arm changes attn_pf's spec word on every `pf_visit` (bit 23). Packed-f16 PV arms 5/6 change it
+/// too (bit 28) and int8-QK arm 6 changes it again (bit 29); bit 27 stays free and bit 26 is MoE-down's.
 const ARM_ATTN_PF_PKFMA: u32 = 1 << 23;
 /// L-041: packed-f16 PV arm (5) changes attn_pf's spec word on every `pf_visit` dispatch. Bit 28 keeps
 /// a toggled binary from replaying a CB recorded on the shipped arm.
 const ARM_ATTN_PF_PV16: u32 = 1 << 28;
+/// L-042: int8 QK arm (6) changes attn_pf's spec word on every `pf_visit` dispatch. Bit 29 keeps a CB
+/// recorded on arm 6 from replaying under any other arm (or vice versa); spec=2 verify stays on arm 1.
+const ARM_ATTN_PF_I8QK: u32 = 1 << 29;
 /// Wave E: qkvr's 4-row workgroup + KV=0 grid.y = 48 trim changes the recorded grid (bit 25).
 /// Bit 23 is owned by attn_pf PK-FMA; bit 26 by the MoE-down opt.
 const ARM_PF_QKVR_OPT: u32 = 1 << 25;
@@ -5688,10 +5693,14 @@ impl Engine {
         if pf_visit(k) && k.spec != 2 && attn_pf_f16() == 2 {
             a |= ARM_ATTN_PF_PKFMA;
         }
-        // L-041 packed-f16 PV: same dispatch shape change as PK-FMA (spec word 5), so a CB recorded
-        // on arm 5 must never replay under the shipped arm. spec=2 verify stays on arm 1.
-        if pf_visit(k) && k.spec != 2 && attn_pf_f16() == 5 {
+        // L-041/L-042 packed-f16 PV: same dispatch shape change as PK-FMA (spec word 5 or 6), so a CB
+        // recorded on either arm must never replay under the shipped arm. spec=2 verify stays on arm 1.
+        if pf_visit(k) && k.spec != 2 && (attn_pf_f16() == 5 || attn_pf_f16() == 6) {
             a |= ARM_ATTN_PF_PV16;
+        }
+        // L-042 int8 QK: a separate replay bit from PV16 so arm 5 and arm 6 cannot share a CB.
+        if pf_visit(k) && k.spec != 2 && attn_pf_f16() == 6 {
+            a |= ARM_ATTN_PF_I8QK;
         }
         // Prefill ROI #8: the block-parallel qsa_k shape only (the sliced decode shapes are untouched).
         if qsa_k_lds() && k.qsa && !qsa_k_sliced(k.n) {
@@ -8638,7 +8647,9 @@ mod attn_pf_f16_tests {
         assert_eq!(parse_attn_pf_f16(Some(" 2")), 2);
         assert_eq!(parse_attn_pf_f16(Some("5")), 5);
         assert_eq!(parse_attn_pf_f16(Some(" 5 ")), 5);
-        for off in [None, Some(""), Some("0"), Some("02"), Some("12"), Some("1.0"), Some("true"), Some("junk"), Some("3"), Some("4"), Some("6")] {
+        assert_eq!(parse_attn_pf_f16(Some("6")), 6);
+        assert_eq!(parse_attn_pf_f16(Some(" 6 ")), 6);
+        for off in [None, Some(""), Some("0"), Some("02"), Some("12"), Some("1.0"), Some("true"), Some("junk"), Some("3"), Some("4")] {
             assert_eq!(parse_attn_pf_f16(off), 0, "{off:?} must not arm an FP16 path");
         }
     }
@@ -8653,5 +8664,8 @@ mod attn_pf_f16_tests {
         assert_eq!(attn_pf_f16_eff_word(5, 0), 5);
         assert_eq!(attn_pf_f16_eff_word(5, 1), 5);
         assert_eq!(attn_pf_f16_eff_word(2, 1), 2);
+        assert_eq!(attn_pf_f16_eff_word(6, 2), 1);
+        assert_eq!(attn_pf_f16_eff_word(6, 0), 6);
+        assert_eq!(attn_pf_f16_eff_word(6, 1), 6);
     }
 }
