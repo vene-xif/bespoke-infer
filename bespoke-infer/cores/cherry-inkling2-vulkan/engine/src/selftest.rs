@@ -1779,6 +1779,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter.is_empty() || filter == "mix32" {
         fails += mix32_check(&g, &mut arena)?;
     }
+    // Tier 2 ROI #10: fused wave64 prefill mix vs the mix_a + mix_b pair (filter pf_mix_fused).
+    if filter.is_empty() || filter == "pf_mix_fused" {
+        fails += pf_mix_fused_check(&g, &mut arena)?;
+    }
     // MoE pair permutation used by the L-025 locality toggle
     if filter.is_empty() || filter == "moe" {
         fails += moe_pair_order_check(&g, &mut arena)?;
@@ -1834,6 +1838,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     if filter.is_empty() || filter == "router_gemv1" {
         fails += router_gemv1_check(model, &g, &mut arena)?;
     }
+    // Tier 2 ROI #11: four rows/wave64 router vs router.comp, ids/w only + replay (pf_router_mrow).
+    if filter.is_empty() || filter == "pf_router_mrow" {
+        fails += pf_router_mrow_check(&g, &mut arena)?;
+    }
     // ROI #17a/#17b: unrolled merges vs the pre-change shaders + Q8_1 epilogue byte compare.
     if filter.is_empty() || filter == "attn_merge" {
         fails += attn_merge_check(&g, &mut arena)?;
@@ -1845,6 +1853,10 @@ pub fn run(model: &Model, model_path: &std::path::Path, device: &str, mmproj: Op
     // P1 wave-rich controls: ctrl_down_ks8 + ctrl_post_w4 vs the mmv + ctrl_post triple (filter: ctrl_ks8)
     if filter.is_empty() || filter == "ctrl_ks8" {
         fails += ctrl_ks8_check(model, &g, &mut arena)?;
+    }
+    // Tier 2 ROI #9: one gemm2_gf dispatch vs the two gemm2 gain/forget calls (filter pf_ctrl_gf).
+    if filter.is_empty() || filter == "pf_ctrl_gf" {
+        fails += pf_ctrl_gf_check(model, &g, &mut arena)?;
     }
     // ROI #18: Q4_K FMT=3 dot4 arm vs the CPU dequant twin (filters q4_dot4 / mmv7_q4_dot4).
     if filter.is_empty() || filter == "q4_dot4" || filter == "mmv7_q4_dot4" {
@@ -2876,6 +2888,146 @@ fn mix32_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         eprintln!("mix32 n {nrows} D {D} states {NS} queries {NQ}: max rel L2 {maxrel:.2e}, {nans} NaN {}", if ok { "ok" } else { "FAIL" });
         prev = Some(cur);
     }
+    Ok(fails)
+}
+
+/// Tier 2 ROI #10 (`--filter pf_mix_fused`): one `mix_fused` dispatch vs the mix_a + mix_b pair.
+/// Covers ns 4/5/6, nq 1/3/4 (including the msg mix's eps = 0), n = 1/4/8/64/256 and row-0
+/// invariance across batch sizes. All 9x60 partials are compared through the selftest-only
+/// `WRITE_PART=1` specialization, and the candidate is replayed over poisoned output scratch.
+fn pf_mix_fused_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    const D: usize = 2304;
+    const NMAX: usize = 256;
+    const OSTRIDE: usize = NMAX * D;
+    if !g.wave64 {
+        eprintln!("pf_mix_fused: {} has no wave64, skipped", g.name);
+        return Ok(0);
+    }
+    let mut fails = 0usize;
+    let mut cases = 0usize;
+    for &ns in &[4usize, 5usize, 6usize] {
+        for &(nq, eps) in &[(1usize, 0.0f32), (3, 1e-6), (4, 0.0)] {
+            // Row r's inputs depend only on (ns, nq, eps, s/r/c), never on the batch size, so
+            // row 0 is the same activation at every n and the invariance check is meaningful.
+            let rnd = |salt: u64, a: usize, b: usize| -> f32 {
+                let mut s = 0x9E37_79B9_7F4A_7C15u64
+                    ^ (ns as u64).wrapping_mul(0x2545_F491_4F6C_DD1D)
+                    ^ (nq as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+                    ^ (eps.to_bits() as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
+                    ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                    ^ (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ b as u64;
+                lcg(&mut s)
+            };
+            let mut row0: Option<Vec<f32>> = None;
+            for &n in &[1usize, 4usize, 8usize, 64usize, 256usize] {
+                let st: Vec<Vec<f32>> = (0..ns).map(|s| (0..n * D).map(|i| rnd(s as u64, i / D, i % D)).collect()).collect();
+                let q: Vec<f32> = (0..nq * D).map(|i| rnd(8, i / D, i % D)).collect();
+                let nw: Vec<Vec<f32>> = (0..3).map(|w| (0..D).map(|i| 0.5 + rnd(16 + w as u64, 0, i)).collect()).collect();
+                let mut upload = |v: &[f32]| -> Result<gpu::Slice> {
+                    let s = arena.alloc(g, v.len() * 4)?;
+                    s.write(0, v);
+                    Ok(s)
+                };
+                let sts: Vec<gpu::Slice> = st.iter().map(|v| upload(v)).collect::<Result<Vec<_>>>()?;
+                let qs = upload(&q)?;
+                let nws: Vec<gpu::Slice> = nw.iter().map(|v| upload(v)).collect::<Result<Vec<_>>>()?;
+                let mut addrs = sts.iter().map(|s| s.addr).collect::<Vec<_>>();
+                addrs.resize(6, sts[0].addr);
+                let tick = arena.alloc(g, 64)?;
+                tick.write(0, &[n as u32, 0, 0, 0]);
+                let part_ref = arena.alloc(g, n * 9 * 60 * 4)?;
+                let part_cand = arena.alloc(g, n * 9 * 60 * 4)?;
+                let dst_ref = arena.alloc(g, nq * OSTRIDE * 4)?;
+                let dst_cand = arena.alloc(g, nq * OSTRIDE * 4)?;
+                let zeros = vec![0f32; n * 9 * 60];
+                part_ref.write(0, &zeros);
+                part_cand.write(0, &zeros);
+                dst_ref.write(0, &vec![f32::NAN; nq * OSTRIDE]);
+                dst_cand.write(0, &vec![f32::NAN; nq * OSTRIDE]);
+                let zero = vec![0f32; 9 * 60];
+                // `base` is a float index; Slice::write multiplies by size_of::<f32>() itself.
+                // Passing base*4 quadrupled the offset (n=4: 25,920 B into an 8,704 B slice).
+                let base = (n - 1) * 9 * 60;
+                part_ref.write(base, &zero);
+                part_cand.write(base, &zero);
+                let mut a = Push::new();
+                for x in &addrs { a = a.p(*x); }
+                let a = a.p(qs.addr).p(part_ref.addr).p(tick.addr)
+                    .u(ns as u32).u(nq as u32).u(D as u32);
+                assert_eq!(a.0.len(), 84, "mix_a push layout");
+                let mut b = Push::new();
+                for x in &addrs { b = b.p(*x); }
+                let b = b.p(qs.addr).p(dst_ref.addr).p(tick.addr).p(part_ref.addr)
+                    .p(nws[0].addr).p(nws[1].addr).p(nws[2].addr)
+                    .u(ns as u32).u(nq as u32).u(D as u32).u(OSTRIDE as u32).f(eps);
+                // mix_b.comp's push block includes one pad word and the 52 B conv-commit tail;
+                // all-zero cstate means no commit, matching Engine::mixes' no-conv push exactly.
+                let b = b.u(0).p(0).p(0).p(0).p(0).u(0).u(0).u(0).u(0).u(0);
+                assert_eq!(b.0.len(), 180, "mix_b push layout");
+                let pa = g.pipe("mix_a", &[])?;
+                let pb = g.pipe("mix_b", &[])?;
+                let mut rec = Rec::new(g, false)?;
+                rec.begin(g, false)?;
+                let grid = (n as u32, (D / 256) as u32, 1);
+                rec.dispatch(g, &pa, &a, grid);
+                rec.dispatch(g, &pb, &b, grid);
+                rec.end(g)?;
+                submit_recorded(g, rec.cb)?;
+                free_cb(g, rec.cb);
+
+                let mut f = Push::new();
+                for x in &addrs { f = f.p(*x); }
+                let f = f.p(qs.addr).p(dst_cand.addr).p(tick.addr)
+                    .p(nws[0].addr).p(nws[1].addr).p(nws[2].addr).p(part_cand.addr)
+                    .u(ns as u32).u(nq as u32).u(D as u32).u(OSTRIDE as u32).f(eps);
+                assert_eq!(f.0.len(), 124, "mix_fused push layout");
+                let pf = g.pipe("mix_fused", &[1])?;
+                let mut crec = Rec::new(g, false)?;
+                crec.begin(g, false)?;
+                crec.dispatch(g, &pf, &f, (n as u32, 1, 1));   // mix_fused: one WG per row
+                crec.end(g)?;
+                let check = || -> (usize, usize, usize) {
+                    let y0 = dst_ref.read::<f32>(0, nq * OSTRIDE);
+                    let y1 = dst_cand.read::<f32>(0, nq * OSTRIDE);
+                    let p0 = part_ref.read::<f32>(0, n * 9 * 60);
+                    let p1 = part_cand.read::<f32>(0, n * 9 * 60);
+                    let bad = y0.iter().zip(&y1).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                    let pbad = p0.iter().zip(&p1).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                    // Only rows [0, n) of each q slice are written; rows n..OSTRIDE keep the NaN
+                    // poison by design. Counting the whole slice flags untouched padding as a fail.
+                    let nans: usize = (0..nq)
+                        .map(|qi| y1[qi * OSTRIDE..qi * OSTRIDE + n * D].iter().filter(|v| !v.is_finite()).count())
+                        .sum();
+                    (bad, pbad, nans)
+                };
+                submit_recorded(g, crec.cb)?;
+                let (bad, pbad, nans) = check();
+                dst_cand.write(0, &vec![f32::NAN; nq * OSTRIDE]);
+                part_cand.write(0, &vec![f32::NAN; n * 9 * 60]);
+                submit_recorded(g, crec.cb)?;   // real replay over poisoned scratch
+                let (rbad, rpbad, rnans) = check();
+                free_cb(g, crec.cb);
+                let yc = dst_cand.read::<f32>(0, nq * OSTRIDE);
+                let row = |y: &[f32]| -> Vec<f32> { (0..nq).flat_map(|qi| y[qi * OSTRIDE..qi * OSTRIDE + D].to_vec()).collect() };
+                let cur = row(&yc);
+                let row_bad = match &row0 {
+                    Some(prev) => cur.iter().zip(prev).filter(|(x, y)| x.to_bits() != y.to_bits()).count(),
+                    None => 0,
+                };
+                let ok = bad + rbad == 0 && pbad + rpbad == 0 && nans + rnans == 0 && row_bad == 0
+                    && cur.iter().any(|v| v.is_finite() && *v != 0.0);
+                fails += !ok as usize;
+                cases += 1;
+                if !ok {
+                    eprintln!("pf_mix_fused n={n} ns={ns} nq={nq} eps={eps}: {bad}+{rbad} dst bits, {pbad}+{rpbad} part bits, {nans}+{rnans} nonfinite, row0 {row_bad}");
+                }
+                if n == 1 { row0 = Some(cur); }
+            }
+        }
+    }
+    ensure!(cases == 45, "pf_mix_fused ran only {cases} cases");
+    eprintln!("pf_mix_fused: {cases} bit/partial/replay cases: {}", if fails == 0 { "ok" } else { "FAIL" });
     Ok(fails)
 }
 
@@ -6872,6 +7024,97 @@ fn router_gemv1_check(model: &Model, g: &Gpu, arena: &mut Arena) -> Result<usize
 /// C1=1 specializes `wg_red`/`cm`/`ce` to one element each, so LDS is 512 + 4 + 4 + 4 = 524 B.
 /// Explicit barriers per head: 2 chunk + 2 `wg_max` + 2 `wg_sum` (general only) + 14 `rot&4`
 /// (when armed) + 1 `xq_o` staging (when armed) + 2 inter-head (G3H=1 only).
+
+/// Tier 2 ROI #11 (`--filter pf_router_mrow`): four rows/wave64 vs router.comp's one row/WG.
+/// Only `ids` and `w` are compared (neither shader writes `rlog`), rows `< n` only, including
+/// non-multiples of four so the subgroup tail path is exercised. Ties, NaN and +/-Inf are seeded;
+/// the candidate CB is replayed over poisoned outputs. n = 1/4/5/8/511/512/1024/2048.
+fn pf_router_mrow_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    const NE: usize = 128;
+    const K: usize = 8;
+    if !g.wave64 {
+        eprintln!("pf_router_mrow: {} has no wave64, skipped", g.name);
+        return Ok(0);
+    }
+    let mut fails = 0usize;
+    let mut seed = 0x20B178u64;
+    let pr = g.pipe("router", &[])?;
+    let pf = g.pipe("router_mrow", &[])?;
+    for &n in &[1usize, 4, 5, 8, 511, 512, 1024, 2048] {
+        let logits = arena.alloc(g, n * NE * 4)?;
+        let bias = arena.alloc(g, NE * 4)?;
+        let tick = arena.alloc(g, 64)?;
+        tick.write(0, &[n as u32, 0, 0, 0]);
+        let mut lv = (0..n * NE).map(|_| lcg(&mut seed) * 4.0 - 2.0).collect::<Vec<f32>>();
+        let mut bv = (0..NE).map(|_| lcg(&mut seed) * 0.1).collect::<Vec<f32>>();
+        for e in 0..16 { bv[e] = 0.25; }        // forced top-8 ties -> ascending expert index wins
+        if n > 0 {
+            lv[0] = f32::NAN;
+            bv[NE - 1] = f32::NAN;
+        }
+        // Rows 1 and 2 only exist for n >= 2 / n >= 3: logits has n*NE entries.
+        if n > 1 { lv[NE] = f32::INFINITY; }
+        if n > 2 { lv[2 * NE] = f32::NEG_INFINITY; }
+        logits.write(0, &lv);
+        bias.write(0, &bv);
+        lv.clear();
+        bv.clear();
+        let (ids0, w0, ids1, w1) = (
+            arena.alloc(g, n * K * 4)?, arena.alloc(g, n * K * 4)?,
+            arena.alloc(g, n * K * 4)?, arena.alloc(g, n * K * 4)?,
+        );
+        let poison = vec![f32::NAN; n * K];
+        let idpoison = vec![0xFFFF_FFFFu32; n * K];
+        ids0.write(0, &idpoison);
+        w0.write(0, &poison);
+        ids1.write(0, &idpoison);
+        w1.write(0, &poison);
+        let push = |ids: u64, w: u64| -> Push {
+            let p = Push::new().p(logits.addr).p(bias.addr).p(ids).p(w).p(tick.addr)
+                .u(NE as u32).u(K as u32).f(1.0).f(1e-20);
+            assert_eq!(p.0.len(), 56, "router push layout");
+            p
+        };
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        rec.dispatch(g, &pr, &push(ids0.addr, w0.addr), (n as u32, 1, 1));
+        rec.end(g)?;
+        submit_recorded(g, rec.cb)?;
+        free_cb(g, rec.cb);
+        let mut crec = Rec::new(g, false)?;
+        crec.begin(g, false)?;
+        crec.dispatch(g, &pf, &push(ids1.addr, w1.addr), (n.div_ceil(4) as u32, 1, 1));
+        crec.end(g)?;
+        let check = || -> (usize, usize) {
+            let a = ids0.read::<u32>(0, n * K);
+            let b = ids1.read::<u32>(0, n * K);
+            let wa = w0.read::<f32>(0, n * K);
+            let wb = w1.read::<f32>(0, n * K);
+            (a.iter().zip(&b).filter(|(x, y)| x != y).count(),
+             wa.iter().zip(&wb).filter(|(x, y)| x.to_bits() != y.to_bits()).count())
+        };
+        submit_recorded(g, crec.cb)?;
+        let (idbad, wbad) = check();
+        ids1.write(0, &vec![0xDEAD_BEEFu32; n * K]);
+        w1.write(0, &poison);
+        submit_recorded(g, crec.cb)?;   // true replay of the same CB
+        let (ridbad, rwbad) = check();
+        free_cb(g, crec.cb);
+        let any_nonzero = ids1.read::<u32>(0, n * K).iter().any(|v| *v != 0xFFFF_FFFFu32 && *v != 0xDEAD_BEEFu32);
+        let ok = idbad + ridbad == 0 && wbad + rwbad == 0 && any_nonzero;
+        fails += !ok as usize;
+        if !ok { eprintln!("pf_router_mrow n={n}: ids {idbad}+{ridbad} w {wbad}+{rwbad}"); }
+    }
+    eprintln!("pf_router_mrow: 8 shapes (ties/NaN/Inf, replay) {}", if fails == 0 { "ok" } else { "FAIL" });
+    Ok(fails)
+}
+
+/// ROI #17a/#17b: unrolled attn_merge / attn_qsa_merge vs the pre-change shaders, plus
+/// byte-exact Q8_1 emission vs x_quant.comp on the final f32 attention output.
+/// ROI #3 barrier/LDS accounting: C1=0 keeps `H` 512 B + `wg_red` 512 B + `cm` 4096 B + `ce` 4096 B;
+/// C1=1 specializes `wg_red`/`cm`/`ce` to one element each, so LDS is 512 + 4 + 4 + 4 = 524 B.
+/// Explicit barriers per head: 2 chunk + 2 `wg_max` + 2 `wg_sum` (general only) + 14 `rot&4`
+/// (when armed) + 1 `xq_o` staging (when armed) + 2 inter-head (G3H=1 only).
 fn attn_merge_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     let mut fails = 0usize;
     let bits = |a: &[f32], b: &[f32]| -> usize {
@@ -7347,6 +7590,7 @@ fn rmsnorm_xq_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     Ok(fails)
 }
 
+
 fn l027_card_cases(model: &Model, g: &Gpu, arena: &mut Arena) -> Result<usize> {
     use bespoke_sdk_weights::gguf::GgmlType;
     let mut fails = 0usize;
@@ -7762,6 +8006,94 @@ fn ctrl_ks8_check(model: &Model, g: &Gpu, arena: &mut Arena) -> Result<usize> {
     Ok(fails)
 }
 
+/// Tier 2 ROI #9 (`--filter pf_ctrl_gf`): one `gemm2_gf` dispatch vs the two gemm2 dispatches for
+/// loop-q gain/forget. Real F32 [D x 64] weights, deterministic cgate (row 0 is batch-independent),
+/// n = 1 / 4 / 2048. Checks 0 bit diffs, 0 non-finite, a known-good checksum and row-0 invariance
+/// between the n=1 and n=2048 runs; the candidate is replayed over poisoned output scratch.
+fn pf_ctrl_gf_check(model: &Model, g: &Gpu, arena: &mut Arena) -> Result<usize> {
+    const D: usize = 2304;
+    const K: usize = 64;
+    let mut fails = 0usize;
+    let info = model.gguf.info("blk.8.loop_q_ctrl_gain.weight")?.clone();
+    ensure!(info.dims[0] as usize == K && info.dims[1] as usize == D && fmt_of(info.ty)? == 0
+        && info.row_bytes() == K * 4, "pf_ctrl_gf: needs F32 [D x 64] gain/forget weights");
+    let gw = arena.alloc(g, info.row_bytes() * D)?;
+    gw.write(0, model.gguf.bytes("blk.8.loop_q_ctrl_gain.weight")?);
+    let fw = arena.alloc(g, info.row_bytes() * D)?;
+    fw.write(0, model.gguf.bytes("blk.8.loop_q_ctrl_forget.weight")?);
+    let tabs = arena.alloc(g, 256)?;
+    tabs.write(0, &[0u32; 64]);
+    let spec = [0u32, 0, 16, 8, 16, 1, 0, 0, 8, 1, 0, 0];
+    let pg = g.pipe("gemm2", &spec)?;
+    let pf = g.pipe("gemm2_gf", &spec)?;
+    let mut row0: Option<(Vec<f32>, Vec<f32>)> = None;
+    for &n in &[1usize, 4usize, 2048usize] {
+        // row i is generated from its own seed: row 0 is identical at every batch size.
+        let cg: Vec<f32> = (0..n * K).map(|i| {
+            let mut s = 0x9E37_79B9u64 ^ ((i / K) as u64).wrapping_mul(0x2545_F491);
+            lcg(&mut s)
+        }).collect();
+        let cg_buf = arena.alloc(g, cg.len() * 4)?;
+        cg_buf.write(0, &cg);
+        let tick = arena.alloc(g, 64)?;
+        tick.write(0, &[n as u32, 0, 0, 0]);
+        let mut out = |v: f32| -> gpu::Slice { let s = arena.alloc(g, n * D * 4).unwrap(); s.write(0, &vec![v; n * D]); s };
+        let (gr, fr, gc, fc) = (out(f32::NAN), out(f32::NAN), out(f32::NAN), out(f32::NAN));
+        let push_gemm = |w: u64, y: u64| -> Push {
+            let p = Push::new().p(w).p(cg_buf.addr).p(y).p(tick.addr).p(tabs.addr).p(tabs.addr).p(tabs.addr).p(tabs.addr)
+                // cgate is [n][K] contiguous (K = 64, as in Engine::gemm's x stride); using D here
+                // made every baseline row past 0 read outside cg_buf.
+                .u(K as u32 * 4).u(K as u32).u(D as u32).u(0).u(K as u32).u(D as u32).u((n * D) as u32).u(1).u(0);
+            assert_eq!(p.0.len(), 100, "gemm2 push layout");
+            p
+        };
+        let mut rec = Rec::new(g, false)?;
+        rec.begin(g, false)?;
+        rec.dispatch(g, &pg, &push_gemm(gw.addr, gr.addr), ((D / 128) as u32, n.div_ceil(128) as u32, 1));
+        rec.dispatch(g, &pg, &push_gemm(fw.addr, fr.addr), ((D / 128) as u32, n.div_ceil(128) as u32, 1));
+        rec.end(g)?;
+        submit_recorded(g, rec.cb)?;
+        free_cb(g, rec.cb);
+        let push_fused = Push::new()
+            .p(gw.addr).p(fw.addr).p(cg_buf.addr).p(gc.addr).p(fc.addr).p(tick.addr)
+            .p(tabs.addr).p(tabs.addr).p(tabs.addr).p(tabs.addr)
+            .u(K as u32 * 4).u(K as u32).u(D as u32).u(0).u(K as u32).u(D as u32).u(0).u(0);
+        assert_eq!(push_fused.0.len(), 112, "gemm2_gf push layout");
+        let mut crec = Rec::new(g, false)?;
+        crec.begin(g, false)?;
+        crec.dispatch(g, &pf, &push_fused, ((D / 128) as u32, (2 * n.div_ceil(128)) as u32, 1));
+        crec.end(g)?;
+        let check = || -> (usize, usize, f64) {
+            let (a, b, c, d) = (gr.read::<f32>(0, n * D), gc.read::<f32>(0, n * D), fr.read::<f32>(0, n * D), fc.read::<f32>(0, n * D));
+            let bad = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count()
+                + c.iter().zip(&d).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            let nonfinite = b.iter().chain(&d).filter(|v| !v.is_finite()).count();
+            let checksum = b.iter().chain(&d).fold(0f64, |s, v| s + *v as f64);
+            (bad, nonfinite, checksum)
+        };
+        submit_recorded(g, crec.cb)?;
+        let (bad, nonfinite, checksum) = check();
+        gc.write(0, &vec![f32::NAN; n * D]);
+        fc.write(0, &vec![f32::NAN; n * D]);
+        submit_recorded(g, crec.cb)?;   // true replay of the same recorded CB
+        let (rbad, rnonfinite, rchecksum) = check();
+        free_cb(g, crec.cb);
+        let cur = (gc.read::<f32>(0, n * D), fc.read::<f32>(0, n * D));
+        let row_bad = match &row0 {
+            Some((pg0, pf0)) => cur.0[..D].iter().zip(pg0).filter(|(x, y)| x.to_bits() != y.to_bits()).count()
+                + cur.1[..D].iter().zip(pf0).filter(|(x, y)| x.to_bits() != y.to_bits()).count(),
+            None => 0,
+        };
+        let sentinel = cur.0[..D].iter().chain(cur.1[..D].iter()).filter(|v| v.is_finite() && **v != 0.0).count();
+        let ok = bad + rbad == 0 && nonfinite + rnonfinite == 0 && row_bad == 0
+            && sentinel > 0 && checksum.is_finite() && checksum == rchecksum;
+        fails += !ok as usize;
+        eprintln!("pf_ctrl_gf n={n}: bit diffs {}+{} nonfinite {}+{} row0 {row_bad} nonzero {sentinel} {}", bad, rbad, nonfinite, rnonfinite, if ok { "ok" } else { "FAIL" });
+        if n == 1 { row0 = Some(cur); }
+    }
+    Ok(fails)
+}
+
 /// G0 (plan §6): static tap alignment. A wrong 1-based reading silently captures different features; these
 /// tests pin the logical-visit -> physical-slot mapping and the 0-based target layers for both drafter kinds.
 #[cfg(test)]
@@ -8044,10 +8376,11 @@ fn conv_commit_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     Ok(fails)
 }
 
-/// Prefill ROI #5b gate (`selftest --filter qkvr_rows`): the 4-row qkvr workgroup (256 threads, one
-/// wave64 subgroup per row) must be BIT-identical to the 1-row build on q / k / v / r, including
-/// the partial tail workgroup (n = 5) and KV = 0 (Q/R only). Requires a 64-lane subgroup: the 4-row
-/// reduction is `subgroupAdd` per row, which is only equal to `wg_sum` when a row is one wave.
+/// Wave E gate (`selftest --filter qkvr_rows`): q/k/v/r must be BIT-identical across 1-row and 4-row
+/// workgroups and across the KV=0 grid.y 64 -> 48 head remap, for n 2/4/5, KV 1/0, rot 0/1/2/4/6 and
+/// emu 0/1 (n=5 + 4 rows + emu exercises the guarded tail). Sentinels keep the fixture non-vacuous:
+/// every head's Q/R is actually clipped, head inputs are distinct, K/V are untouched under KV=0, and
+/// the guarded shader at gy=64 keeps the legacy mapping. Requires 64-lane subgroups for `subgroupAdd`.
 fn qkvr_rows_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     if !g.wave64 {
         eprintln!("qkvr_rows: skipped (no 64-lane subgroup; ROWS=4 needs one)");
@@ -8055,13 +8388,28 @@ fn qkvr_rows_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
     }
     let mut seed = 0x20261205u64;
     let mut fails = 0usize;
-    for n in [4usize, 5] {
+    let mut cases = 0usize;
+    for n in [2usize, 4, 5] {
         let qraw: Vec<f32> = (0..n * 3072).map(|_| lcg(&mut seed) * 3.0).collect();
         let kraw: Vec<f32> = (0..n * 1024).map(|_| lcg(&mut seed) * 4.0).collect();
         let vraw: Vec<f32> = (0..n * 1024).map(|_| lcg(&mut seed) * 4.0).collect();
         let rraw: Vec<f32> = (0..n * 384).map(|_| lcg(&mut seed) * 2.0).collect();
         let qclip: Vec<f32> = (0..3072).map(|_| lcg(&mut seed).abs() + 0.5).collect();
         let rclip: Vec<f32> = (0..384).map(|_| lcg(&mut seed).abs() + 0.5).collect();
+        let qbits: Vec<u32> = qraw.iter().map(|x| x.to_bits()).collect();
+        let kbits: Vec<u32> = kraw.iter().map(|x| x.to_bits()).collect();
+        let vbits: Vec<u32> = vraw.iter().map(|x| x.to_bits()).collect();
+        let rbits: Vec<u32> = rraw.iter().map(|x| x.to_bits()).collect();
+        // Distinct heads: a wrong remap writes another head's clipped values and fails the word compare.
+        for (bits, stride, name) in [(&qbits, 128usize, "q"), (&rbits, 16usize, "r")] {
+            let mut first: Vec<u32> = (0..24).map(|h| bits[h * stride]).collect();
+            first.sort_unstable();
+            first.dedup();
+            if first.len() != 24 {
+                eprintln!("qkvr_rows n={n}: {name} head inputs are not distinct (vacuous fixture)");
+                fails += 1;
+            }
+        }
         let mut tickw = vec![0u32; 16 + 12 * n];
         tickw[0] = n as u32;
         tickw[1] = 1;
@@ -8075,54 +8423,110 @@ fn qkvr_rows_check(g: &Gpu, arena: &mut Arena) -> Result<usize> {
         }
         let tick = arena.alloc(g, tickw.len() * 4)?;
         tick.write(0, &tickw);
+        let mut run = |wgs: u32, gy: u32, kv: u32, emu: u32, rot: u32| -> Result<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>)> {
+            let qs = arena.alloc(g, qraw.len() * 4)?;
+            qs.write(0, &qraw);
+            let ks = arena.alloc(g, kraw.len() * 4)?;
+            ks.write(0, &kraw);
+            let vs = arena.alloc(g, vraw.len() * 4)?;
+            vs.write(0, &vraw);
+            let rs = arena.alloc(g, rraw.len() * 4)?;
+            rs.write(0, &rraw);
+            let qcs = arena.alloc(g, qclip.len() * 4)?;
+            qcs.write(0, &qclip);
+            let rcs = arena.alloc(g, rclip.len() * 4)?;
+            rcs.write(0, &rclip);
+            let mut rec = Rec::new(g, false)?;
+            rec.begin(g, false)?;
+            let p = g.pipe("qkvr", &[kv, wgs])?;
+            let push = Push::new()
+                .p(qs.addr).p(ks.addr).p(vs.addr).p(rs.addr).p(qcs.addr).p(rcs.addr).p(tick.addr)
+                .u(1).f(0.85).f(1.15).f(1e-5).f(0.137).f(4.0).u(emu).u(rot);
+            assert_eq!(push.0.len(), 88, "qkvr push layout");
+            let rows = (wgs / 64) as usize;
+            rec.dispatch(g, &p, &push, (n.div_ceil(rows) as u32, gy, 1));
+            rec.end(g)?;
+            let f = g.fence()?;
+            gpu::submit(g, g.cq, rec.cb, f)?;
+            gpu::wait(g, f, 0)?;
+            let out = (
+                qs.read::<u32>(0, qraw.len()),
+                ks.read::<u32>(0, kraw.len()),
+                vs.read::<u32>(0, vraw.len()),
+                rs.read::<u32>(0, rraw.len()),
+            );
+            unsafe { g.device.destroy_fence(f, None) };
+            Ok(out)
+        };
+        let compare = |got: &(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>), want: &(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>), label: &str| -> usize {
+            let names = ["q", "k", "v", "r"];
+            let mut bad = 0usize;
+            for (i, pair) in [(&got.0, &want.0), (&got.1, &want.1), (&got.2, &want.2), (&got.3, &want.3)].iter().enumerate() {
+                let mut first = None;
+                let mut d = 0usize;
+                for (o, (a, b)) in pair.0.iter().zip(pair.1).enumerate() {
+                    if a != b { d += 1; if first.is_none() { first = Some(o); } }
+                }
+                if d != 0 { eprintln!("qkvr_rows n={n} {label}: {} {d} word diffs, first offset {first:?}", names[i]); }
+                bad += d;
+            }
+            bad
+        };
         for kv in [1u32, 0u32] {
             for rot in [0u32, 1, 2, 4, 6] {
-                let mut run = |wgs: u32| -> Result<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>)> {
-                    let qs = arena.alloc(g, qraw.len() * 4)?;
-                    qs.write(0, &qraw);
-                    let ks = arena.alloc(g, kraw.len() * 4)?;
-                    ks.write(0, &kraw);
-                    let vs = arena.alloc(g, vraw.len() * 4)?;
-                    vs.write(0, &vraw);
-                    let rs = arena.alloc(g, rraw.len() * 4)?;
-                    rs.write(0, &rraw);
-                    let qcs = arena.alloc(g, qclip.len() * 4)?;
-                    qcs.write(0, &qclip);
-                    let rcs = arena.alloc(g, rclip.len() * 4)?;
-                    rcs.write(0, &rclip);
-                    let mut rec = Rec::new(g, false)?;
-                    rec.begin(g, false)?;
-                    let p = g.pipe("qkvr", &[kv, wgs])?;
-                    let push = Push::new()
-                        .p(qs.addr).p(ks.addr).p(vs.addr).p(rs.addr).p(qcs.addr).p(rcs.addr).p(tick.addr)
-                        .u(1).f(0.85).f(1.15).f(1e-5).f(0.137).f(4.0).u(0).u(rot);
-                    assert_eq!(push.0.len(), 88, "qkvr push layout");
-                    let rows = (wgs / 64) as usize;
-                    rec.dispatch(g, &p, &push, (n.div_ceil(rows) as u32, 64, 1));
-                    rec.end(g)?;
-                    let f = g.fence()?;
-                    gpu::submit(g, g.cq, rec.cb, f)?;
-                    gpu::wait(g, f, 0)?;
-                    let out = (
-                        qs.read::<u32>(0, qraw.len()),
-                        ks.read::<u32>(0, kraw.len()),
-                        vs.read::<u32>(0, vraw.len()),
-                        rs.read::<u32>(0, rraw.len()),
-                    );
-                    unsafe { g.device.destroy_fence(f, None) };
-                    Ok(out)
-                };
-                let a = run(64)?;
-                let b = run(256)?;
-                let d = [(&a.0, &b.0), (&a.1, &b.1), (&a.2, &b.2), (&a.3, &b.3)]
-                    .iter()
-                    .map(|(x, y)| x.iter().zip(y.iter()).filter(|(p, q)| p != q).count())
-                    .sum::<usize>();
-                fails += (d > 0) as usize;
-                eprintln!("qkvr_rows n {n} kv {kv} rot {rot}: {d} word diffs {}", if d == 0 { "ok" } else { "FAIL" });
+                for emu in [0u32, 1u32] {
+                    let reference = run(64, 64, kv, emu, rot)?;
+                    cases += 1;
+                    let mut bad = 0usize;
+                    // Non-vacuity: every head's Q (128 dims) and R (16 dims) is really clipped. A head
+                    // left unwritten by a bad 48-grid mapping would stay raw and fail here + in compare.
+                    for (buf, bits, stride, name) in [(&reference.0, &qbits, 128usize, "q"), (&reference.3, &rbits, 16usize, "r")] {
+                        for h in 0..24usize {
+                            let out = &buf[h * stride..(h + 1) * stride];
+                            let raw = &bits[h * stride..(h + 1) * stride];
+                            if !out.iter().zip(raw).any(|(a, b)| a != b) {
+                                eprintln!("qkvr_rows n={n} kv={kv} rot={rot} emu={emu}: head {h} {name} unchanged (vacuous)");
+                                bad += 1;
+                            }
+                        }
+                    }
+                    if n >= 4 {
+                        let a = run(256, 64, kv, emu, rot)?;
+                        bad += compare(&a, &reference, "A");
+                    }
+                    if kv == 0 {
+                        // Grid-guard control: a fresh gy=64 run under the guarded shader keeps the
+                        // legacy mapping and must match the gy=64 reference word for word. The remap
+                        // fires only at gy=48, so a stale 64-row CB stays safe.
+                        let g64 = run(64, 64, kv, emu, rot)?;
+                        bad += compare(&g64, &reference, "grid-guard");
+                        let b = run(64, 48, kv, emu, rot)?;
+                        bad += compare(&b, &reference, "B");
+                        for (buf, bits, name) in [(&b.1, &kbits, "k"), (&b.2, &vbits, "v")] {
+                            if buf != bits {
+                                eprintln!("qkvr_rows n={n} kv={kv} rot={rot} emu={emu}: KV=0 {name} written");
+                                bad += 1;
+                            }
+                        }
+                        if n >= 4 {
+                            let ab = run(256, 48, kv, emu, rot)?;
+                            bad += compare(&ab, &reference, "A+B");
+                            for (buf, bits, name) in [(&ab.1, &kbits, "k"), (&ab.2, &vbits, "v")] {
+                                if buf != bits {
+                                    eprintln!("qkvr_rows n={n} kv={kv} rot={rot} emu={emu}: KV=0 A+B {name} written");
+                                    bad += 1;
+                                }
+                            }
+                        }
+                    }
+                    fails += (bad > 0) as usize;
+                    eprintln!("qkvr_rows n={n} kv={kv} rot={rot} emu={emu}: {bad} word diffs {}", if bad == 0 { "ok" } else { "FAIL" });
+                }
             }
         }
     }
+    ensure!(cases == 60, "qkvr_rows ran only {cases} cases");
+    eprintln!("qkvr_rows: {cases} geometry/trim/emu cases: {}", if fails == 0 { "ok" } else { "FAIL" });
     Ok(fails)
 }
 

@@ -178,3 +178,41 @@ Every file created or changed. Paths relative to `bespoke-infer/`.
 - `cores/cherry-inkling2-vulkan/engine/shaders/attn_qsa_u.comp` (phase 1 KVarN branch)
 - `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-040 entry)
 - no `.rs`, no engine wiring, no service change; phase 3 (V) untouched in both shaders
+
+## 2026-12-02 Tier 2 non-GEMM prefill (cherry, gfx1030)
+
+- `records/2026-12-02_tier2-nongemm-prefill_attempt01.md` (new, draft; no GPU run)
+- `records/2026-12-01_roi15-persist-moe-gemm_attempt01.md` (ROI #15 result appended: bitwise exact, +422 ms, reverted)
+- `deadends.md` (+1 ROI #15 line), `index.md` (+2 lines)
+- `cores/cherry-inkling2-vulkan/engine/shaders/{x_quant3,conv_pf_fused,gemm2_gf,mix_fused,router_mrow}.comp` (new)
+- `cores/cherry-inkling2-vulkan/engine/shaders/attn_pf.comp` (two-pass RT 21/42, spec id 6)
+- `cores/cherry-inkling2-vulkan/engine/src/engine.rs` (toggles, arms 19..22, rec_n key fix, wiring for all arms)
+- `cores/cherry-inkling2-vulkan/engine/src/selftest.rs` (filters x_quant3, pf_ctrl_gf, pf_mix_fused, pf_router_mrow; attn_pf RT spec)
+- `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-056 entry)
+- no service touched; no GPU benchmark run in this pass
+
+## 2026-12-02 Tier 2 GPU selftest fixture fixes (cherry, gfx1030)
+
+- `records/2026-12-02_tier2-selftest-fixture-fixes_attempt01.md` (new, draft; owner card log + static proof, no GPU run here)
+- `index.md` (+1 line)
+- `cores/cherry-inkling2-vulkan/engine/src/selftest.rs` (per-block Q8_1 compare, cgate `ldx = K`, mix_b pad+conv zero tail, router row guards)
+- `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-057 entry)
+- no shader, engine dispatch, toggle, replay bit or service change; no GPU benchmark run in this pass
+
+## 2026-12-02 Tier 2 winner promotion / loser removal (cherry, gfx1030)
+
+- `deadends.md` (+4 rows: CTRL_GEMM, XQ3, CONV_PRECOMBINE_N, attn_pf RT=42), `records/2026-12-02_tier2-nongemm-prefill_attempt01.md` (GPU result appended), `index.md` (Wave E line added separately)
+- `cores/cherry-inkling2-vulkan/engine/src/engine.rs` (three defaults 1 with `=0` opt-outs; loser toggles/branches/arms removed; attn_pf pipe spec back to six words)
+- `cores/cherry-inkling2-vulkan/engine/src/selftest.rs` (x_quant3 filter/fixture deleted; attn_pf RT spec removed)
+- `cores/cherry-inkling2-vulkan/engine/shaders/x_quant3.comp`, `conv_pf_fused.comp` (deleted), `attn_pf.comp` (restored to HEAD, spec id 6 free)
+- no service, bundle or GPU benchmark touched in this pass
+
+## 2026-12-02 Wave E qkvr 4-row + grid.y=48 trim (cherry, gfx1030)
+
+- `records/2026-12-02_pf-qkvr-4row-grid-trim_attempt01.md` (new, refine; static gates only, inconclusive)
+- `index.md` (+1 line)
+- `cores/cherry-inkling2-vulkan/engine/shaders/qkvr.comp` (head remap behind KV=0 + gy=48 guard, emu body guarded after barrier, contract comments)
+- `cores/cherry-inkling2-vulkan/engine/src/engine.rs` (`CHERRY_PF_QKVR_OPT` default 0, replay bit 25, `qkvr_rows` OR-term, `qkvr_trim_arm`, dispatch gy, rec_n arm mask)
+- `cores/cherry-inkling2-vulkan/engine/src/selftest.rs` (`qkvr_rows_check` 30-case A/B/A+B matrix, head/emu/KV sentinels)
+- `cores/cherry-inkling2-vulkan/engine/LOG.md` (L-058 entry)
+- no service, bundle or GPU benchmark touched in this pass

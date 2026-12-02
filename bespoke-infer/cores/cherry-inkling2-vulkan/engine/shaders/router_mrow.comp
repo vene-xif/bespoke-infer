@@ -1,0 +1,53 @@
+#version 460
+// Tier 2 ROI #11: four router rows per wave64 workgroup (one 64-lane subgroup per row).
+// Top-k math is router.comp:13-50 verbatim: two experts per lane, subgroupMax/Min/ballot/findLSB
+// rounds, tie-break by expert index, explicit chosen0/chosen1, NaN -> -3e38, invalid experts
+// -inf. Grid (ceil(n/4),1,1); there is no per-WG early return: all four subgroups reach the one
+// barrier even when their row is past n (they write sentinels and skip only the final stores).
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t logits, bias, ids, w, tick; uint ne, k; float wscale, eps; } p;
+shared uint top_id[4][16];
+shared float top_pr[4][16];
+void main() {
+    uint sg = gl_SubgroupID, lane = gl_LocalInvocationID.x & 63u;
+    uint row = gl_WorkGroupID.x * 4u + sg;
+    bool row_valid = row < tick_n(p.tick);
+    uint id0 = lane, id1 = lane + 64u;
+    bool valid0 = row_valid && id0 < p.ne, valid1 = row_valid && id1 < p.ne;
+    float pv0 = valid0 ? sigmoid(F32(p.logits).v[row * p.ne + id0]) : 0.0;
+    float pv1 = valid1 ? sigmoid(F32(p.logits).v[row * p.ne + id1]) : 0.0;
+    float v0 = valid0 ? pv0 + F32(p.bias).v[id0] : -1.0 / 0.0;
+    float v1 = valid1 ? pv1 + F32(p.bias).v[id1] : -1.0 / 0.0;
+    v0 = isnan(v0) ? -3.0e38 : v0;
+    v1 = isnan(v1) ? -3.0e38 : v1;
+    bool chosen0 = false, chosen1 = false;
+    for (uint rank = 0u; rank < p.k; ++rank) {
+        bool cand0 = valid0 && !chosen0, cand1 = valid1 && !chosen1;
+        float bv = cand0 ? v0 : -1.0 / 0.0;
+        uint bi = cand0 ? id0 : 64u;
+        float bp = cand0 ? pv0 : 0.0;
+        if (cand1 && (!cand0 || v1 > bv || (v1 == bv && id1 < bi))) { bv = v1; bi = id1; bp = pv1; }
+        float mx = subgroupMax(bv);
+        uint mi = subgroupMin((cand0 || cand1) && bv == mx ? bi : 0xFFFFFFFFu);
+        uvec4 winners = subgroupBallot((cand0 || cand1) && bv == mx && bi == mi);
+        // k > ne / invalid-row guard: an empty ballot parks on lane 0 (bp = 0 then).
+        uint winner = winners.x != 0u ? findLSB(winners.x) : (winners.y != 0u ? 32u + findLSB(winners.y) : 0u);
+        uint wi = mi;
+        float wp = subgroupShuffle(bp, winner);
+        if (gl_SubgroupInvocationID == 0u) { top_id[sg][rank] = wi; top_pr[sg][rank] = wp; }
+        if (valid0 && id0 == wi) chosen0 = true;
+        if (valid1 && id1 == wi) chosen1 = true;
+    }
+    barrier();   // all four subgroups, no early return above
+    if (lane < p.k && row_valid) {
+        float s = 0.0;
+        for (uint i = 0u; i < p.k; ++i) s += top_pr[sg][i];
+        float inv = 1.0 / (s + p.eps);
+        U32(p.ids).v[row * p.k + lane] = top_id[sg][lane];
+        F32(p.w).v[row * p.k + lane] = top_pr[sg][lane] * inv * p.wscale;
+    }
+}

@@ -10,7 +10,8 @@ layout(constant_id = 1) const uint WGS = 64u;
 const uint ROWS = WGS >> 6u;
 // ROI #20: KEYS/V-head arms may be compiled out (the conv_kv_fused arm performs them on the fused
 // path). Default 1 keeps every unfused / prefill / QSA / emu visit verbatim; KV = 0 kills only the
-// 24..39 branch, Q 0..23 and R 40..63 stay byte-identical. The spec word is part of the pipe key.
+// 24..39 branch. With a 48-row grid the R branch is reached via remapped heads 24..47; with a 64-row
+// grid via the legacy 40..63. Q 0..23 and R 40..63 stay byte-identical. The spec word is part of the pipe key.
 layout(constant_id = 0) const uint KV = 1u;
 layout(push_constant, scalar) uniform P {
     uint64_t q, k, v, r, qclip, rclip, tick;
@@ -62,12 +63,18 @@ void fwht(uint64_t a, bool live) {
 
 void main() {
     // ROI #5b: four rows per workgroup; row r is the 64-lane subgroup (t >> 6). The last workgroup may
-    // hold 1..3 rows: every lane stays on the same path (no early return before a barrier) and the
-    // dead rows guard their loads / stores instead.
+    // hold 1..3 rows: no early return before a barrier; every load/store, including the emu tail, is
+    // guarded by `live` INSIDE the workgroup-uniform barrier flow.
     uint row = gl_WorkGroupID.x * ROWS + (gl_LocalInvocationID.x >> 6u);
     bool live = row < tick_n(p.tick);
     if (WGS == 64u && !live) return;   // 1-row grid is exact: a uniform workgroup exit
     uint head = gl_WorkGroupID.y;   // 0..23 Q, 24..31 K, 32..39 V, 40..63 R
+    // Prefill opt (replay bit 25): conv_kv_fused owns K/V, so the engine dispatches grid.y = 48.
+    // Heads 24..47 are remapped onto R heads 40..63; the 16 no-op K/V workgroups disappear.
+    // The grid guard keeps a legacy grid.y = 64 dispatch byte-identical (no remap, no OOB).
+    // Caller contract: any future KV=0 dispatch with gl_NumWorkGroups.y == 48 remaps; the engine
+    // must set gy=48 only under qkvr_trim_arm (engine.rs).
+    if (KV == 0u && gl_NumWorkGroups.y == 48u && head >= 24u) head += 16u;
     float tau = 1.0;
     if (p.full != 0u && live) {
         float pos = float(row_pos(p.tick, row));
@@ -80,15 +87,17 @@ void main() {
         if ((p.rot & 1u) != 0u) { barrier(); fwht(qa, live); }
         if (p.emu != 0u) {
             barrier();
-            // q8_0 round trip per 32 dims (d = amax/127 stored as f16)
-            float x0 = F32(qa).v[t], x1 = F32(qa).v[t + 64u];
-            float a0 = abs(x0), a1 = abs(x1);
-            for (uint o = 1u; o < 32u; o <<= 1) { a0 = max(a0, subgroupShuffleXor(a0, o)); a1 = max(a1, subgroupShuffleXor(a1, o)); }
-            float d0 = a0 / 127.0, d1 = a1 / 127.0;
-            float h0 = unpackHalf2x16(packHalf2x16(vec2(d0, 0.0))).x, h1 = unpackHalf2x16(packHalf2x16(vec2(d1, 0.0))).x;
-            float q0 = d0 != 0.0 ? sign(x0 / d0) * floor(abs(x0 / d0) + 0.5) : 0.0;
-            float q1 = d1 != 0.0 ? sign(x1 / d1) * floor(abs(x1 / d1) + 0.5) : 0.0;
-            F32(qa).v[t] = q0 * h0; F32(qa).v[t + 64u] = q1 * h1;
+            if (live) {
+                // q8_0 round trip per 32 dims (d = amax/127 stored as f16)
+                float x0 = F32(qa).v[t], x1 = F32(qa).v[t + 64u];
+                float a0 = abs(x0), a1 = abs(x1);
+                for (uint o = 1u; o < 32u; o <<= 1) { a0 = max(a0, subgroupShuffleXor(a0, o)); a1 = max(a1, subgroupShuffleXor(a1, o)); }
+                float d0 = a0 / 127.0, d1 = a1 / 127.0;
+                float h0 = unpackHalf2x16(packHalf2x16(vec2(d0, 0.0))).x, h1 = unpackHalf2x16(packHalf2x16(vec2(d1, 0.0))).x;
+                float q0 = d0 != 0.0 ? sign(x0 / d0) * floor(abs(x0 / d0) + 0.5) : 0.0;
+                float q1 = d1 != 0.0 ? sign(x1 / d1) * floor(abs(x1 / d1) + 0.5) : 0.0;
+                F32(qa).v[t] = q0 * h0; F32(qa).v[t + 64u] = q1 * h1;
+            }
         }
     } else if (KV != 0u && head < 40u) {
         if (head < 32u) {

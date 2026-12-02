@@ -1,0 +1,108 @@
+#version 460
+// Tier 2 ROI #9: one dense F32 dispatch for BOTH loop-control gain and forget GEMMs.
+// Outputs cgain[tok][m] / cforget[tok][m] = sum_{k<64} Wgain/Wforget[m][k] * cgate[tok][k].
+// Grid (D/128, 2*n/128, 1): gy&1 picks the weight/output pair, gy>>1 picks a 128-token tile.
+// The tile math is gemm2.comp FMT=0 / MOE=0 / RM=8 / RN=8 / TK=16 / KS=1 verbatim (same FMA order,
+// no f16, no swizzle, no split-K); only the uniform half selects w/y. One dispatch, no group barrier.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint FMT = 0u;
+layout(constant_id = 1) const uint MOE = 0u;
+layout(constant_id = 2) const uint TX = 16u;
+layout(constant_id = 3) const uint RN = 8u;
+layout(constant_id = 4) const uint TK = 16u;
+layout(constant_id = 5) const uint KS = 1u;
+layout(constant_id = 6) const uint RAW = 0u;
+layout(constant_id = 7) const uint KO = 0u;
+layout(constant_id = 8) const uint RM = 8u;
+layout(constant_id = 9) const uint WSKIP = 1u;
+layout(constant_id = 10) const uint FP16 = 0u;
+layout(constant_id = 11) const uint SOA = 0u;   // layout parity with gemm2's 12-word spec tail
+const uint TY = 256u / TX;                      // 16
+const uint TM = RM * TX;                        // 128 weight rows
+const uint TN = RN * TY;                        // 128 tokens
+shared vec4 Wt[TK][TM / 4u];
+shared vec4 Xt[TK][TN / 4u];
+// 8 pointers (64 B) + six u64 scratch (48 B) + 8 u32 (32 B) = 112 B. The three trailing
+// soa_* words are zero-padded by the driver for block layout parity (ids 0..11 above).
+layout(push_constant, scalar) uniform P {
+    uint64_t wg, wf, x, yg, yf, tick, plist, pitems, ones, tabs;
+    uint row_bytes, K, M, n, ldx, ldy, acc, pad;
+} p;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint gx = gl_WorkGroupID.x, gy = gl_WorkGroupID.y;
+    uint halfSel = gy & 1u, tok_tile = gy >> 1u;
+    uint m0 = gx * TM, off = tok_tile * TN;
+    uint n = p.n != 0u ? p.n : tick_n(p.tick);
+    if (off >= n || m0 >= p.M) return;              // WG-uniform: no barrier inside
+    uint n_tok = min(TN, n - off);
+    uint64_t w = halfSel == 0u ? p.wg : p.wf;
+    uint64_t y = halfSel == 0u ? p.yg : p.yf;
+    uint tx = t % TX, ty = t / TX;
+    float acc[RM][RN];
+    for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < RN; ++j) acc[i][j] = 0.0;
+    const uint XV = TN * TK / 4u;
+    const uint XS = (XV + 255u) / 256u;
+    uint64_t xa[XS];
+    bool xok[XS];
+    for (uint s = 0u; s < XS; ++s) {
+        uint tok = (t + 256u * s) % TN;
+        xok[s] = tok < n_tok;
+        xa[s] = p.x + uint64_t(off + (xok[s] ? tok : 0u)) * uint64_t(p.ldx) * 4u;
+    }
+    for (uint k0 = 0u; k0 < p.K; k0 += TK) {
+        barrier();
+        // FMT=0 dense F32 weight tile: V4 of eight consecutive floats, exactly dq8(FMT_F32).
+        const uint WS = (TM * TK / 8u + 255u) / 256u;
+        for (uint s = 0u; s < WS; ++s) {
+            uint q = t + 256u * s;
+            if (q >= TM * TK / 8u) break;
+            uint r = q % TM, ul = q / TM;
+            float wv[8];
+            if (m0 + r < p.M) {
+                V4 v4 = V4(w + uint64_t(m0 + r) * uint64_t(p.row_bytes) + uint64_t((k0 >> 3u) + ul) * 32u);
+                vec4 a = v4.v[0], b = v4.v[1];
+                wv[0] = a.x; wv[1] = a.y; wv[2] = a.z; wv[3] = a.w;
+                wv[4] = b.x; wv[5] = b.y; wv[6] = b.z; wv[7] = b.w;
+            } else {
+                for (uint j = 0u; j < 8u; ++j) wv[j] = 0.0;
+            }
+            for (uint j = 0u; j < 8u; ++j) Wt[ul * 8u + j][r >> 2u][r & 3u] = wv[j];
+        }
+        for (uint s = 0u; s < XS; ++s) {
+            uint idx = t + 256u * s;
+            if (idx >= XV) break;
+            uint tok = idx % TN, kq = idx / TN;
+            vec4 v = xok[s] ? V4(xa[s] + uint64_t(k0) * 4u).v[kq] : vec4(0.0);
+            Xt[4u * kq][tok >> 2u][tok & 3u] = v.x;
+            Xt[4u * kq + 1u][tok >> 2u][tok & 3u] = v.y;
+            Xt[4u * kq + 2u][tok >> 2u][tok & 3u] = v.z;
+            Xt[4u * kq + 3u][tok >> 2u][tok & 3u] = v.w;
+        }
+        barrier();
+        for (uint k = 0u; k < TK; ++k) {
+            float wv[RM];
+            for (uint gq = 0u; gq < RM / 4u; ++gq) {
+                vec4 wq = Wt[k][gq * TX + tx];
+                wv[4u * gq] = wq.x; wv[4u * gq + 1u] = wq.y;
+                wv[4u * gq + 2u] = wq.z; wv[4u * gq + 3u] = wq.w;
+            }
+            float xv[RN];
+            vec4 x0 = Xt[k][ty];
+            xv[0] = x0.x; xv[1] = x0.y; xv[2] = x0.z; xv[3] = x0.w;
+            vec4 x1 = Xt[k][TY + ty];
+            xv[4] = x1.x; xv[5] = x1.y; xv[6] = x1.z; xv[7] = x1.w;
+            for (uint i = 0u; i < RM; ++i) for (uint j = 0u; j < RN; ++j) acc[i][j] += wv[i] * xv[j];
+        }
+    }
+    for (uint j = 0u; j < RN; ++j) {
+        uint tok = (j < 4u ? ty * 4u : 4u * TY + ty * 4u) + (j & 3u);
+        if (tok >= n_tok) continue;
+        for (uint i = 0u; i < RM; ++i) {
+            uint m = m0 + (i >> 2u) * 4u * TX + tx * 4u + (i & 3u);
+            if (m < p.M) F32(y + (uint64_t(off + tok) * uint64_t(p.ldy) + m) * 4u).v[0] = acc[i][j];
+        }
+    }
+}

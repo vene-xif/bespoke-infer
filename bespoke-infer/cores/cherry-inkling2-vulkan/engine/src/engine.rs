@@ -166,6 +166,14 @@ fn qkvr_4row() -> bool {
     *ON
 }
 
+/// Wave E (`CHERRY_PF_QKVR_OPT`, replay bit 25): 4-row workgroups plus the KV=0 grid.y trim 64 -> 48.
+/// Strict 0/1, default 1 after the paired ABBA gate (bitwise-identical, KL 0.000000, 60/60
+/// `qkvr_rows`); `=0` opts out and restores the exact HEAD dispatch. `spec != 2` keeps parity.
+fn pf_qkvr_opt() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_PF_QKVR_OPT", true));
+    *ON
+}
+
 /// Prefill ROI #6: `situ_q8` workgroup size (F = 1152 = 36 Q8_1 blocks = 144 threads x 8 values).
 /// Strict 0 | 144 | 256; 0 means the legacy 256. Boot-time only (the pipe spec is frozen into recorded CBs).
 pub(crate) fn situ_q8_wgs() -> u32 {
@@ -835,6 +843,51 @@ const ARM_GU_FUSE_Q8: u32 = 1 << 16;
 const ARM_MMQ_IQ2: u32 = 1 << 17;
 const ARM_MMQ_IQ4NL: u32 = 1 << 18;
 
+/// Wave E: qkvr's 4-row workgroup + KV=0 grid.y = 48 trim changes the recorded grid (bit 25).
+/// Bits 23 (attn_pf LOWREG) and 24 (dense Q8 REGX) stay unclaimed; 26 is free if dense Q8 DUAL returns.
+const ARM_PF_QKVR_OPT: u32 = 1 << 25;
+
+/// Tier 2 replay bits (boot-frozen, prefill only): bit 19 = the ctrl dispatch set
+/// (`CTRL_GF_FUSED ∨ KSCAP != 32`), bit 20 = fused depth mix, bit 21 = 4-row router.
+/// Bits 11/15 stay reserved; bit 22 (conv pre-fuse) was rejected and freed, bit 25 is owned by qkvr.
+const ARM_PF_CTRL: u32 = 1 << 19;
+const ARM_PF_MIX_FUSED: u32 = 1 << 20;
+const ARM_PF_ROUTER_MROW: u32 = 1 << 21;
+
+/// Tier 2 ROI #9: fused gain+forget F32 prefill GEMM (two `gemm2` calls -> one dispatch).
+/// GPU-verified: bitwise identical (KL 0.000000), ABBA -20 ms / 4096 tok. Default ON;
+/// `CHERRY_PF_CTRL_GF_FUSED=0` opts out. Strict 0/1, prefill/spec != 2 only.
+fn pf_ctrl_gf_fused() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_PF_CTRL_GF_FUSED", true));
+    *ON
+}
+/// Tier 2 ROI #9: cap for the dense split-K count of 64-row controls. 32 is the no-op default;
+/// strict 8 | 16 | 32 (never raises `ks`; `CHERRY_SPLITK_*` / `AUX_NO_SPLITK` stay authoritative).
+fn pf_ctrl_kscap() -> u32 {
+    static CAP: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        match std::env::var("CHERRY_PF_CTRL_KSCAP").as_deref() {
+            Ok(v) => match v.trim().parse::<u32>() {
+                Ok(c @ (8 | 16 | 32)) => c,
+                _ => panic!("CHERRY_PF_CTRL_KSCAP must be 8, 16 or 32 (got {v})"),
+            },
+            Err(_) => 32,
+        }
+    });
+    *CAP
+}
+/// Tier 2 ROI #10: fused wave64 depth mix (one dispatch instead of mix_a + mix_b).
+/// GPU-verified: bitwise identical (KL 0.000000), ABBA -20 ms / 4096 tok. Default ON; `=0` opts out.
+fn pf_mix_fused() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_PF_MIX_FUSED", true));
+    *ON
+}
+/// Tier 2 ROI #11: four rows per wave64 router workgroup. Same GPU evidence: bitwise identical,
+/// ABBA -20 ms / 4096 tok. Default ON; `CHERRY_PF_ROUTER_MROW=0` opts out.
+fn pf_router_mrow() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cfg01_default("CHERRY_PF_ROUTER_MROW", true));
+    *ON
+}
+
 /// ROI #17b: emit `o`'s Q8_1 input in attn_merge's epilogue (H[128] 16-lane / 4-XOR-shuffle).
 /// Verified on RX 6900 XT: 32/32 Q8_1 byte-compare ok, 32k spec-check 0/64 mismatches, paired
 /// bench-ram 32768 14.02 vs 14.07 ms median (13.91 vs 13.99/14.04 ms prior). Default ON; `=0` opts out.
@@ -1456,6 +1509,15 @@ fn split_k(rows: usize, k: usize) -> usize {
         ks *= 2;
     }
     ks
+}
+
+/// Tier 2 ROI #9: cap the dense split-K count, never raise it. Only the 64-row F32 controls
+/// (`rows == 64`, `K == 2*D`) are eligible; `CHERRY_SPLITK_TILES` / `CHERRY_SPLITK_ROWS` and
+/// `AUX_NO_SPLITK` remain authoritative for the uncapped count. At ks = 32 `gsplit` is exactly
+/// 32 * NMAX * 64 * 4 = 16 MiB (the equality `ensure!` in `gemm_inner`): any future raise of ks or
+/// rows, or reuse of gsplit in a group without `rec.barrier`, fails or races. Headroom is zero.
+fn split_k_cap(rows: usize, k: usize, cap: u32) -> usize {
+    split_k(rows, k).min(cap as usize)
 }
 
 pub fn slot_layer(s: usize) -> (usize, usize) {
@@ -2272,6 +2334,9 @@ impl Card {
 /// Dispatch helpers: one place for push-constant layouts (must match the shaders).
 pub struct K<'a> {
     pub emu: bool,
+    /// the recording runs in profile mode (`AUX_PROF=1`): record-and-submit, new kernels disabled.
+    /// Carried on K so helpers that only see K (mixes, conv, x_quant) gate on the same flag as Engine.
+    pub prof: bool,
     pub c: &'a Card,
     pub hp: &'a Hp,
     pub tick: u64,
@@ -2299,7 +2364,9 @@ pub struct K<'a> {
     /// router (VR=0), bit1 packed ctrl_down, bit2 packed ctrl_post, bit3 conv mode-2 reduced grid,
     /// bit4 ROI #16 n=1 fused router GEMV (wins over bit 0 when both toggles are set), bits 5..10 the
     /// conv/attn fusion and prefill ROI #4-#8 arms, bits 12..14 Batch 3A, bit 16 ROI #19 Q8_1 fusion,
-    /// bits 17/18 Batch 3B IQ2 gate_up / IQ4_NL down.
+    /// bits 17/18 Batch 3B IQ2 gate_up / IQ4_NL down, bits 19..21 Tier 2 PF ctrl/mix/router.
+    /// Bit 22 is free (rejected conv pre-fuse), bit 25 is the prefill qkvr geometry opt; bits 23/24
+    /// stay unclaimed and bit 26 is free if dense Q8 DUAL is revived.
     pub arms: u32,
     /// L-027 Card B: every verify row belongs to one sequence run (conv mode 2's `i == 0` rule).
     pub runs1: bool,
@@ -2723,7 +2790,13 @@ impl K<'_> {
     }
 
     fn gemm_inner(&self, rec: &mut Rec, t: &Tensor, x: u64, xq_pre: Option<u64>, y: u64, label: &'static str) -> Result<()> {
-        let ks = split_k(t.rows(), t.k());
+        let ks = if self.pf() && self.spec != 2 && !self.emu
+            && t.rows() == 64 && t.k() == 2 * D && t.fmt == 0 && t.row_bytes == t.k() * 4
+        {
+            split_k_cap(t.rows(), t.k(), pf_ctrl_kscap())
+        } else {
+            split_k(t.rows(), t.k())
+        };
         ensure!(ks == 1 || ks * NMAX * t.rows() * 4 <= self.c.bufs.gsplit.bytes, "split-K buffer too small");
         // Q5_K is deliberately absent from mmq_fmt(): v4 gemm_mmq has no Q5_K arm. Canonical XQ
         // fmt 4 routes to the v5 dot4 arm by default; CHERRY_MMQ_Q5K=0 restores the gemm2 path.
@@ -2785,6 +2858,11 @@ impl K<'_> {
             .u((self.n * t.rows()) as u32)
             .u(1)
             .u(0);
+        // gemm2's push block is 112 B on the shader side (8 u64 + 12 u32); Rust sends 100 B and
+        // the driver zero-pads the three trailing `soa_*` words. Pin the build order here.
+        if !mmq {
+            assert_eq!(push.0.len(), 100, "gemm2 push layout (112 B shader block, 3 trailing soa_* zero-padded)");
+        }
         rec.tag = Some(label);
         let (gx, gy) = if mmq {
             (t.rows().div_ceil(if v5 { 64 } else { 128 }), self.n.div_ceil(if v5 { tn as usize } else { 128 }))
@@ -3300,18 +3378,23 @@ impl K<'_> {
         if skip("mix") {
             return Ok(());
         }
-        ensure!(ms.len() <= 2);
         let w32 = mix32_on() && self.n <= 16 && D % 32 == 0 && self.g().supports_w32();
         let slices = D.div_ceil(256) as u32;
+        // Tier 2 ROI #10: wave64 prefill only. A deferred conv keeps the two-phase pair (its
+        // commit lives in mix_b); CHERRY_MIX32 / n<=16 / emu / prof / spec=2 stay byte-identical.
+        let fuse = pf_mix_fused() && !w32 && self.pf() && self.spec != 2 && self.n >= 64
+            && !self.emu && !self.prof && self.g().wave64;
+        let fused: Vec<bool> = ms.iter().map(|m| fuse && m.conv.is_none()).collect();
         let (pa, pb, grid) = if w32 {
             (self.g().pipe_w32("mix_a_32", &[])?, self.g().pipe_w32("mix_b_32", &[])?, (D as u32 / 32, self.n as u32, 1))
         } else {
             (self.g().pipe("mix_a", &[])?, self.g().pipe("mix_b", &[])?, (self.n as u32, slices, 1))
         };
+        let pf = if fused.iter().any(|f| *f) { Some(self.g().pipe("mix_fused", &[0])?) } else { None };
         // wave64 phase 2: one wave64 workgroup per 256-channel output tile (D / 256 = 9 tiles, exact
         // partition; Opt 1 killed the old D / 64 = 36-tile grid that read/wrote [256, D) 4 times), so
         // phase 1 and phase 2 run on the same grid in both the w32 and the wave64 branch
-        let pushes: Vec<(Push, Option<&PendingConv>, Push)> = ms
+        let pushes: Vec<(Push, Option<&PendingConv>, Push, Option<Push>)> = ms
             .iter()
             .enumerate()
             .map(|(i, m)| {
@@ -3322,6 +3405,7 @@ impl K<'_> {
                     a = a.p(*x);
                 }
                 let a = a.p(m.q).p(part).p(self.tick).u(m.states.len() as u32).u(m.nq as u32).u(D as u32);
+                assert_eq!(a.0.len(), 84, "mix_a push layout");
                 let (nw, eps) = m.norm.unwrap_or(([m.q; 3], 0.0));
                 let mut b = Push::new();
                 for x in &st {
@@ -3342,27 +3426,49 @@ impl K<'_> {
                     None => b.p(0).p(0).p(0).p(0).u(0).u(0).u(0).u(0).u(0),
                 };
                 assert_eq!(b.0.len(), 180, "mix_b push layout");
-                (a, m.conv.as_ref(), b)
+                let f = if fused[i] {
+                    let mut fp = Push::new();
+                    for x in &st { fp = fp.p(*x); }
+                    let fp = fp.p(m.q).p(m.dst).p(self.tick).p(nw[0]).p(nw[1]).p(nw[2]).p(part)
+                        .u(m.states.len() as u32).u(m.nq as u32).u(D as u32).u(m.ostride as u32).f(eps);
+                    assert_eq!(fp.0.len(), 124, "mix_fused push layout");
+                    Some(fp)
+                } else {
+                    None
+                };
+                (a, m.conv.as_ref(), b, f)
             })
             .collect();
         for m in ms {
             ensure!(m.states.len() <= 6 && m.nq <= 4 && (m.norm.is_none() || m.nq <= 3));
         }
-        rec.group_begin_t("L842");
-        for (m, (a, pc, _)) in ms.iter().zip(&pushes) {
-            match pc {
-                Some(pc) if w32 => self.mix_a_conv_32(rec, a, pc, m.states.len(), m.nq)?,
-                Some(pc) => self.mix_a_conv(rec, a, pc, m.states.len(), m.nq)?,
-                None => rec.dispatch(self.g(), &pa, a, grid),
+        let any_split = fused.iter().any(|f| !*f);
+        if any_split {
+            rec.group_begin_t("L842");
+        }
+        for (m, (a, pc, _, fp)) in ms.iter().zip(&pushes) {
+            match fp {
+                // mix_fused walks all nine slices inside one workgroup: grid.y must stay 1.
+                Some(fp) => rec.dispatch(self.g(), pf.as_ref().unwrap(), fp, (self.n as u32, 1, 1)),
+                None => match pc {
+                    Some(pc) if w32 => self.mix_a_conv_32(rec, a, pc, m.states.len(), m.nq)?,
+                    Some(pc) => self.mix_a_conv(rec, a, pc, m.states.len(), m.nq)?,
+                    None => rec.dispatch(self.g(), &pa, a, grid),
+                },
             }
         }
-        rec.group_end(self.g());
-        rec.group_begin_t("L847");
-        for (_, _, b) in &pushes {
-            rec.dispatch(self.g(), &pb, b, grid);
+        if any_split {
+            rec.group_end(self.g());
+            rec.group_begin_t("L847");
+            for (_, _, b, fp) in &pushes {
+                if fp.is_none() {
+                    rec.dispatch(self.g(), &pb, b, grid);
+                }
+            }
+            rec.group_end(self.g());
         }
-        rec.group_end(self.g());
         Ok(())
+
     }
 }
 
@@ -3494,8 +3600,17 @@ fn pf_visit(k: &K) -> bool {
 /// Prefill ROI #5b: qkvr rows per workgroup (1 = 64 threads, 4 = 256 threads). Four rows need the
 /// ROI #5a prefill arm (conv_kv_fused owns K/V) and a 64-lane subgroup: `subgroupAdd` is the row
 /// reduction only when each row is exactly one wave.
+/// Wave E adds a second 4-row predicate for `spec != 2` visits; spec 2 keeps the `CHERRY_QKVR_4ROW` value.
 fn qkvr_rows(k: &K, pf: bool) -> u32 {
-    if pf && k.n >= 4 && pf_kv_fuse() && qkvr_4row() && k.g().wave64 { 4 } else { 1 }
+    let r4 = qkvr_4row() || (pf_qkvr_opt() && k.spec != 2);
+    if pf && k.n >= 4 && pf_kv_fuse() && r4 && k.g().wave64 { 4 } else { 1 }
+}
+
+/// Wave E: the KV=0 grid.y = 48 trim is legal only when conv_kv_fused owns K/V on a plain prefill
+/// visit. `pf_visit` / `conv_kv_fuse_arm` are monotone in n inside one `pf_fam` class, so a bit
+/// computed from the recorded `rec_n >= n` is conservative: a clear bit can never hide a trim.
+fn qkvr_trim_arm(k: &K) -> bool {
+    pf_qkvr_opt() && k.spec != 2 && pf_visit(k) && conv_kv_fuse_arm(k)
 }
 
 impl Engine {
@@ -3968,6 +4083,8 @@ impl Engine {
             // ROI #5b: constant_id 1 is the THREAD COUNT (64 = one row, 256 = four rows; each
             // 64-lane subgroup owns one row, so `subgroupAdd` is the row reduction).
             let qrows = qkvr_rows(k, pf);
+            let trim = qkvr_trim_arm(k);
+            debug_assert!(!trim || kv_fuse, "qkvr trim requires conv_kv_fused to own K/V");
             let p = g.pipe("qkvr", &[(!kv_fuse) as u32, 64 * qrows])?;
             let push = Push::new()
                 .p(b.q.addr)
@@ -3989,7 +4106,8 @@ impl Engine {
             if qa_head {
                 rec.group_begin_t("L1117a");
             }
-            rec.dispatch(g, &p, &push, (k.n.div_ceil(qrows as usize) as u32, 64, 1));
+            let gy = if trim { 48 } else { 64 };
+            rec.dispatch(g, &p, &push, (k.n.div_ceil(qrows as usize) as u32, gy, 1));
         } else if qa_head {
             rec.group_begin_t("L1117a");
         }
@@ -4348,6 +4466,7 @@ impl Engine {
             } else {
                 g.pipe("attn_pf", &pspec)?
             };
+
             let pushp = Push::new()
                 .p(b.q.addr)
                 .p(b.r.addr)
@@ -4602,6 +4721,11 @@ impl Engine {
         // decode without mmv7): router_dedup replaces the router.comp tail and builds the worklist; the NVFP4
         // gemm_down dispatch consumes it via mmv6_moe_dedup. router_fused (arms bit 0) owns the router when on.
         let dedup = moe_dedup_on() && !self.emu && !prefill && !grouped && k.arms & 1 == 0 && (2..=8).contains(&k.n);
+        // Tier 2 ROI #11: four rows per wave64 router workgroup. The arm bit is computed from the
+        // same boot-frozen toggle in `arms_for`, so a cached CB can never mix router shapes.
+        let router_mrow = pf_router_mrow() && k.arms & ARM_PF_ROUTER_MROW != 0
+            && k.pf() && k.spec != 2 && !self.emu && !self.prof && !dedup
+            && g.wave64 && hp.n_exp == 128 && hp.top_k == 8;
         // Single source of truth: the router_dedup push below and the mmv6_dedup_down /
         // mmv6_dedup_gate_up specs must carry the SAME MAXR (all read dedup_maxr(), flat unless
         // CHERRY_MOE_DEDUP_MAXR pins it), or an item split at one granularity is consumed at
@@ -4701,6 +4825,15 @@ impl Engine {
             rec.dispatch(g, &p, &push, (k.n as u32, 1, 1));
             rec.tag = None;
             rec.barrier(g);
+        } else if router_mrow {
+            let p = g.pipe("router_mrow", &[])?;
+            let push = Push::new()
+                .p(b.rlog.addr).p(lw.get("exp_probs_b.bias").addr).p(b.ids.addr).p(b.rw.addr).p(k.tick)
+                .u(hp.n_exp as u32).u(hp.top_k as u32).f(hp.wscale).f(1e-20);
+            assert_eq!(push.0.len(), 56, "router_mrow push layout");
+            rec.tag = Some("router_mrow");
+            rec.dispatch(g, &p, &push, (k.n.div_ceil(4) as u32, 1, 1));
+            rec.tag = None;
         } else {
         let p = g.pipe("router", &[])?;
         let push = Push::new()
@@ -4925,6 +5058,11 @@ impl Engine {
             && !self.prof
             && std::env::var("CHERRY_NO_CTRL_POST").is_err()
             && cs.iter().all(|c| ks8_shape(c.0));
+        // Tier 2 ROI #9: plain prefill uses the dense F32 GEMM for ctrl_down (the cap in
+        // `gemm_inner` applies only to this 64-row / 2D shape) and, when the fused toggle is on,
+        // one `gemm2_gf` dispatch for gain + forget. Decode and spec=2 keep every current path.
+        let pf_ctrl = k.pf() && k.spec != 2 && !self.emu && !self.prof && !skip("ctrl")
+            && cs.iter().all(|c| ks8_shape(c.0));
         if ks8 {
             for i in 0..nc {
                 ensure!(set(i).cgate.bytes >= k.n * 64 * 8 * 4, "ctrl_ks8: cgate holds the [n][8][64] f32 partials");
@@ -5103,10 +5241,33 @@ impl Engine {
         if gf_grouped {
             rec.group_begin_t("L1299d");
         }
-        for (i, &(j, ..)) in cs.iter().enumerate() {
-            let c = set(i);
-            k.mmv_l(rec, lw.get(&format!("loop_{}_ctrl_gain.weight", name(j))), c.cgate.addr, c.cgain.addr, false, "ctrl_gf")?;
-            k.mmv_l(rec, lw.get(&format!("loop_{}_ctrl_forget.weight", name(j))), c.cgate.addr, c.cforget.addr, false, "ctrl_gf")?;
+        if pf_ctrl && pf_ctrl_gf_fused() {
+            // One `gemm2_gf` per control: half 0 = gain, half 1 = forget; both read cgate and
+            // write disjoint cgain/cforget slices. No group: two producers are fused into one
+            // dispatch (L-020 barrier rule), with the same FMA order as the two gemm2 calls.
+            let p = g.pipe("gemm2_gf", &[0, 0, 16, 8, 16, 1, 0, 0, 8, 1, 0, 0])?;
+            for (i, &(j, ..)) in cs.iter().enumerate() {
+                let c = set(i);
+                let gn = lw.get(&format!("loop_{}_ctrl_gain.weight", name(j)));
+                let fr = lw.get(&format!("loop_{}_ctrl_forget.weight", name(j)));
+                ensure!(gn.fmt == 0 && gn.row_bytes == gn.k() * 4 && gn.k() == 64 && gn.rows() == D
+                    && fr.fmt == 0 && fr.row_bytes == fr.k() * 4 && fr.k() == 64 && fr.rows() == D,
+                    "PF_CTRL_GF: requires F32 [D x 64] gain / forget");
+                let push = Push::new()
+                    .p(gn.addr).p(fr.addr).p(c.cgate.addr).p(c.cgain.addr).p(c.cforget.addr)
+                    .p(k.tick).p(b.plist.addr).p(b.pitems.addr).p(b.ones.addr).p(b.tabs.addr)
+                    .u(64 * 4).u(64).u(D as u32).u(0).u(64).u(D as u32).u(0).u(0);
+                assert_eq!(push.0.len(), 112, "gemm2_gf push layout");
+                rec.tag = Some("ctrl_gf_fused");
+                rec.dispatch(g, &p, &push, ((D / 128) as u32, (2 * k.n.div_ceil(128)) as u32, 1));
+                rec.tag = None;
+            }
+        } else {
+            for (i, &(j, ..)) in cs.iter().enumerate() {
+                let c = set(i);
+                k.mmv_l(rec, lw.get(&format!("loop_{}_ctrl_gain.weight", name(j))), c.cgate.addr, c.cgain.addr, false, "ctrl_gf")?;
+                k.mmv_l(rec, lw.get(&format!("loop_{}_ctrl_forget.weight", name(j))), c.cgate.addr, c.cforget.addr, false, "ctrl_gf")?;
+            }
         }
         if gf_grouped {
             rec.group_end(g);
@@ -5142,10 +5303,11 @@ impl Engine {
         // conv state - and the deferred mix_a_conv comb (PendingConv, n <= 8) never reaches this branch.
         // Guards: top_k <= 8 (the shader's weight array), ch % 4 == 0 (vec4 lanes; D = 2304), and the
         // scratch fit - any miss silently keeps the flags = 3 pair, correctness never depends on it.
+        let precombine_ok = conv_precombine_on() && !skip("conv") && k.n <= 1024
+            && ci.comb.is_some_and(|(_, _, kk)| kk <= 8)
+            && ch % 4 == 0 && k.n * ch * 4 <= k.c.bufs.act.bytes;
         let (x, ci) = match ci.comb {
-            Some((dn, rw, kk))
-                if conv_precombine_on() && !skip("conv") && k.n <= 1024 && kk <= 8 && ch % 4 == 0 && k.n * ch * 4 <= k.c.bufs.act.bytes =>
-            {
+            Some((dn, rw, kk)) if precombine_ok => {
                 let g = &k.c.g;
                 let xc = k.c.bufs.act.addr;
                 let p = g.pipe("conv_precombine", &[])?;
@@ -5331,6 +5493,8 @@ impl Engine {
         if qkvr_rows(k, pf_visit(k)) == 4 {
             a |= ARM_QKVR_4ROW;
         }
+        // Wave E: qkvr's recorded grid.y changes 64 -> 48 under the KV=0 trim (bit 25).
+        if qkvr_trim_arm(k) { a |= ARM_PF_QKVR_OPT; }
         // Prefill ROI #7: plain or draft-capture prefill (spec != 2) drops the f16 batch-cell round trip.
         if pf_visit(k) && k.spec != 2 && pf_no_kvq() {
             a |= ARM_PF_NO_KVQ;
@@ -5347,6 +5511,12 @@ impl Engine {
         if pf_arm && mmq_q5k() && mmq_active() && mmq_v5() && mmq_xq() { a |= ARM_MMQ_Q5K; }
         if pf_arm && mmq_iq2() && mmq_active() && mmq_xq() { a |= ARM_MMQ_IQ2; }
         if pf_arm && mmq_iq4nl() && mmq_active() && mmq_v5() && mmq_xq() { a |= ARM_MMQ_IQ4NL; }
+        // Tier 2: boot-frozen dispatch sets. All remaining arms are prefill/spec != 2, so decode bits stay 0.
+        if pf_arm && (pf_ctrl_gf_fused() || pf_ctrl_kscap() != 32) {
+            a |= ARM_PF_CTRL;
+        }
+        if pf_arm && pf_mix_fused() && k.g().wave64 { a |= ARM_PF_MIX_FUSED; }
+        if pf_arm && pf_router_mrow() && k.g().wave64 { a |= ARM_PF_ROUTER_MROW; }
         if Self::gu_fuse_q8_arm(k)? { a |= ARM_GU_FUSE_Q8; }
         Ok(a)
     }
@@ -5362,10 +5532,21 @@ impl Engine {
         // the oracle probe writes masks from the host between steps: cached replays would race those BAR writes
         // (no barrier orders them), so oracle runs record-and-submit every step (AUX_DEBUG-style recording)
         let oracle_live = c.sparse.as_ref().is_some_and(|s| c.sparse_on.get() && s.method == 4);
+        // Tier 2 §0.4: Tier 2 bits 19..21 are gated on the batch size ACTUALLY handed to
+        // `record_into` (`rec_n`: raw n on the early record-and-submit paths, `nb` on the cached
+        // path), closing the n=9..15 band where actual n is non-PF but nb=16 is PF. Every legacy
+        // bit keeps its pre-change input, the raw `n`, so decode/verify keys and dispatches are
+        // unchanged (including the attn_pf `pf` mirror below, which must not use the rounded nb).
+        let early = has_img || self.prof || self.emu || oracle_live
+            || c.recs[m].borrow().step.is_some() || std::env::var("AUX_NO_REPLAY").is_ok();
+        let nb = if spec == 2 { n.min(NMAX) } else { n.next_power_of_two().min(NMAX) };
+        let rec_n = if early { n } else { nb };
         // L-027: arm bits are a property of the recorded dispatches; computing them here (before the
         // cache lookup) makes a re-tune or env flip land under a fresh key, never silently on an old CB.
-        let kp = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms: 0, runs1, nrun, chunk_keyed: false };
-        let arms = self.arms_for(&kp)?;
+        let kp = K { emu: self.emu, prof: self.prof, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms: 0, runs1, nrun, chunk_keyed: false };
+        let kt = K { emu: self.emu, prof: self.prof, c, hp: &self.hp, tick: c.mb[m].tick.addr, n: rec_n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms: 0, runs1, nrun, chunk_keyed: false };
+        const TIER2_ARMS: u32 = ARM_PF_CTRL | ARM_PF_MIX_FUSED | ARM_PF_ROUTER_MROW | ARM_PF_QKVR_OPT;
+        let arms = (self.arms_for(&kp)? & !TIER2_ARMS) | (self.arms_for(&kt)? & TIER2_ARMS);
         // L-017 Phase B: a host-resident pool answers only QSA-armed passes; dense passes on an
         // unarmed stream would read O(depth^2/chunk) bytes over PCIe. An armed short pass is the
         // L-021b exception: `qsa_chain == false` means the dense read is bounded - every key is
@@ -5373,12 +5554,11 @@ impl Engine {
         if c.ram.get() != 0 && !qsa {
             anyhow::bail!("the KV pool is host-resident (L-017 Phase B): only QSA-masked passes may run");
         }
-        if has_img || self.prof || self.emu || oracle_live || c.recs[m].borrow().step.is_some() || std::env::var("AUX_NO_REPLAY").is_ok() {
+        if early {
             let mut rec = c.recs[m].borrow_mut();
-            self.record_into(&mut rec, m, n, nout, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1, nrun, dev, has_img, true)?;
+            self.record_into(&mut rec, m, rec_n, nout, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1, nrun, dev, has_img, true)?;
             return Ok(rec.cb);
         }
-        let nb = if spec == 2 { n.min(NMAX) } else { n.next_power_of_two().min(NMAX) };
         let ob = if nout == 0 { 0 } else if spec == 2 { nout.min(NOUT) } else { nout.next_power_of_two().min(NOUT) };
         // ROI #10-B: the re-record churn comes from `pf_chunks = ceil((pos+1)/512)` on KVarN decode,
         // but no `attn_pf` grid is baked into a non-prefill CB. Mirror the FULL K::visit predicate
@@ -5409,18 +5589,20 @@ impl Engine {
         let rewind_armed = spec_rewind_merge() && self.rewind_armed;
         // ROI #4: the recorded `conv` mode-1 grid is the recording batch's run count, so `nrun` must
         // ride the key whenever the arm can be live (off => 0: no extra CBs for a plain shape change).
-        let nrun_key = if conv_rungrid() && nrun > 0 && nrun as usize <= CONV_RUN_CAP { nrun } else { 0 };
+        let nrun_key = if nrun > 0 && conv_rungrid() && nrun as usize <= CONV_RUN_CAP { nrun } else { 0 };
         let key = ((m, nb, ob, multi, cands, spec, shallow, sparse, qsa, qsa_chain, dump),
                    (pfz, qsa_union, qsa_union8, dev, arms, runs1, rewind_armed, nrun_key),
                    (nchf_key, nchs_key));
         if std::env::var("CHERRY_CB_TRACE").is_ok_and(|v| v != "0") {
-            eprintln!("record new CB: key={key:?} pos={} cached={}", maxkeys.0, c.cache.borrow().len());
+            // Stage B diagnostic: new-CB count can be read straight from `cached`; `rec_n` is the
+            // batch size actually recorded (not the rounded key bucket).
+            eprintln!("record new CB: key={key:?} pos={} rec_n={rec_n} pf={pf} cached={}", maxkeys.0, c.cache.borrow().len());
         }
         if let Some(r) = c.cache.borrow().get(&key) {
             return Ok(r.cb);
         }
         let mut rec = Rec::new(&c.g, false)?;
-        self.record_into(&mut rec, m, nb, ob, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1, nrun, dev, false, chunk_keyed)?;
+        self.record_into(&mut rec, m, rec_n, ob, multi, cands, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1, nrun, dev, false, chunk_keyed)?;
         let cb = rec.cb;
         c.cache.borrow_mut().insert(key, rec);
         Ok(cb)
@@ -5430,7 +5612,16 @@ impl Engine {
         let c = &self.card;
         let g = &c.g;
         let dump = c.tap_dump_on.get();
-        let k = K { emu: self.emu, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1, nrun, chunk_keyed };
+        let k = K { emu: self.emu, prof: self.prof, c, hp: &self.hp, tick: c.mb[m].tick.addr, n, multi, spec, maxkeys, sparse, qsa, qsa_chain, qsa_union, qsa_union8, arms, runs1, nrun, chunk_keyed };
+        // Tier 2 ROI #14 Stage A (static audit, bit-identical): the only explicit synchronisation in
+        // this function is `host_barrier` at the end and the two `mbb_bank` copy groups (disjoint
+        // src/dst, already sharing one barrier each). Everything else is emitted by `Rec::dispatch`
+        // / helper methods. Do NOT remove x_quant WAR/RAW barriers, the in-group indirect-qargs
+        // barrier (gpu.rs), `host_barrier`, or `Rec::begin`'s first-command barrier without a
+        // byte-dump + `AUX_NO_GROUPS` / `AUX_NO_GROUP=<tag>` proof. No removal is proven statically.
+        // Stage B: `segment_cb` now computes arms from `rec_n` and pins `nrun` on the fused-conv arm;
+        // further prefill-only key collapsing awaits a CHERRY_CB_TRACE churn measurement (no GPU
+        // evidence in this pass), so grids that differ are never merged.
         rec.begin(g, self.prof)?;
         // ROI #10-C: a plain (spec=0) segment carries the guarded conv rewind at its head. The shader
         // reads ctl[3] at replay time, so the flag set by `spec_flush_rewind` survives until this CB

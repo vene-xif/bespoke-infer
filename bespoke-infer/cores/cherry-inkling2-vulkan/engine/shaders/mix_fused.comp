@@ -1,0 +1,97 @@
+#version 460
+// Tier 2 ROI #10: one wave64 dispatch for BOTH prefill depth-mix phases (mix_a -> mix_b).
+// Grid (rows, 1, 1): one workgroup per row walks all nine 256-channel slices internally.
+// Phase 1 walks the nine 256-channel slices, each 64-lane subgroup
+// reducing its own channels of the 60 Gram/query products into ps[slice][subgroup][k]. After one
+// barrier phase 2 folds w then k (explicit parentheses: the 4+9 addition tree matches mix_a then
+// mix_b bit for bit) and derives the six coefficients / inverse scales exactly as mix_b.comp:57-75.
+// After the second barrier phase 3 writes four channels per lane (64 lanes x 4 = 256) per slice;
+// lanes 64..255 sit out to avoid duplicate stores. No conv commit: this arm only serves mixes
+// without a deferred convolution (those keep the two-phase pair).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint WRITE_PART = 0u;   // selftest-only debug writer; never armed by the engine
+layout(push_constant, scalar) uniform P {
+    uint64_t st[6], q, dst, tick, nw[3], part;
+    uint ns, nq, D, ostride;
+    float eps;
+} p;
+shared float ps[9][4][60];
+shared float tot[60];
+shared float coef[4][6];
+shared float osc[4];
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= tick_n(p.tick)) return;                  // WG-uniform: barriers stay uniform
+    uint t = gl_LocalInvocationID.x, sg = gl_SubgroupID;
+    // Phase 1: mix_a.comp:18-29 verbatim, once per 256-channel slice.
+    for (uint sl = 0u; sl < 9u; ++sl) {
+        uint i = sl * 256u + t;
+        bool in_ = i < p.D;
+        float v[6], qv[4];
+        for (uint s = 0u; s < 6u; ++s) v[s] = in_ && s < p.ns ? ldf(p.st[s], uint64_t(uint64_t(r) * p.D + i)) : 0.0;
+        for (uint qi = 0u; qi < 4u; ++qi) qv[qi] = in_ && qi < p.nq ? F32(p.q).v[qi * p.D + i] : 0.0;
+        float a[60];
+        for (uint s = 0u; s < 6u; ++s) {
+            for (uint s2 = 0u; s2 < 6u; ++s2) a[s * 6u + s2] = s2 >= s ? v[s] * v[s2] : 0.0;
+            for (uint qi = 0u; qi < 4u; ++qi) a[36u + s * 4u + qi] = v[s] * qv[qi];
+        }
+        for (uint k = 0u; k < 60u; ++k) a[k] = subgroupAdd(a[k]);
+        if (subgroupElect()) for (uint k = 0u; k < 60u; ++k) ps[sl][sg][k] = a[k];
+    }
+    barrier();
+    // Phase 2: w-fold inside each slice (mix_a), then the k-fold over slices (mix_b:51-55).
+    // Parenthesising the two loops keeps the 36-term addition tree; a flattened loop changes bits.
+    if (t < 60u) {
+        float sum = 0.0;
+        for (uint sl = 0u; sl < 9u; ++sl) {
+            float part = 0.0;
+            for (uint w = 0u; w < 4u; ++w) part = part + ps[sl][w][t];
+            sum = sum + part;
+        }
+        tot[t] = sum;
+    }
+    if (WRITE_PART != 0u && t < 60u) {
+        // Debug parity against mix_a's [rows][9][60] partials; 9 slices hardcoded (not grid.y).
+        for (uint sl = 0u; sl < 9u; ++sl) {
+            float part = 0.0;
+            for (uint w = 0u; w < 4u; ++w) part = part + ps[sl][w][t];
+            F32(p.part).v[uint(r) * 9u * 60u + sl * 60u + t] = part;
+        }
+    }
+    if (t < p.nq) {
+        uint qi = t; float isd = 1.0 / sqrt(float(p.D));
+        float rr[6], sc[6], m = -1e30;
+        for (uint s = 0u; s < p.ns; ++s) {
+            rr[s] = 1.0 / sqrt(tot[s * 7u] / float(p.D) + 1e-6);
+            sc[s] = tot[36u + s * 4u + qi] * rr[s] * isd; m = max(m, sc[s]);
+        }
+        float l = 0.0;
+        for (uint s = 0u; s < p.ns; ++s) { sc[s] = exp(sc[s] - m); l += sc[s]; }
+        float c[6];
+        for (uint s = 0u; s < 6u; ++s) c[s] = s < p.ns ? sc[s] / l * rr[s] : 0.0;
+        for (uint s = 0u; s < 6u; ++s) coef[qi][s] = c[s];
+        if (p.eps > 0.0) {
+            float o2 = 0.0;
+            for (uint s = 0u; s < p.ns; ++s) for (uint s2 = 0u; s2 < p.ns; ++s2)
+                o2 += c[s] * c[s2] * tot[min(s, s2) * 6u + max(s, s2)];
+            osc[qi] = 1.0 / sqrt(max(o2, 0.0) / float(p.D) + p.eps);
+        }
+    }
+    barrier();
+    // Phase 3: the row slice is owned by lanes 0..63, four channels each. Lanes 64..255 would
+    // duplicate every store (and race), so they leave here - no barrier follows this point.
+    for (uint sl = 0u; sl < 9u; ++sl) {
+        if (t >= 64u) continue;
+        uint i = sl * 256u + t * 4u;
+        if (i >= p.D) return;
+        vec4 v[6];
+        for (uint s = 0u; s < 6u; ++s) v[s] = s < p.ns ? V4(p.st[s] + uint64_t(uint64_t(r) * p.D + i) * 4u).v[0] : vec4(0.0);
+        for (uint qi = 0u; qi < 4u; ++qi) if (qi < p.nq) {
+            vec4 a = vec4(0.0);
+            for (uint s = 0u; s < 6u; ++s) a += coef[qi][s] * v[s];
+            if (p.eps > 0.0) a = (a * osc[qi]) * V4(p.nw[min(qi, 2u)] + uint64_t(i) * 4u).v[0];
+            V4(p.dst + uint64_t(qi * p.ostride + uint64_t(r) * p.D + i) * 4u).v[0] = a;
+        }
+    }
+}
