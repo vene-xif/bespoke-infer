@@ -9,7 +9,7 @@
 # Speculation (DFlash-2 IQ4_NL-dyn-lite + Adaptive W): incoai/Inkling-2-Mini-DFlash2 5-layer block-diffusion
 # drafter quantized to Dynamic IQ4_NL + on-policy/VENE imatrix (346 MiB vs 502 MiB Q8_0; keeps fc.weight,
 # selector.hidden, blk.0.attn_{q,k,v}, blk.4.ffn_down in Q8_0; fixed 21.9 MiB SWA rings, no 131k ctx ceiling),
-# top_k=32 single-row selector, exact m-row verify, and CHERRY_ADAPTIVE_W=0.45.
+# top_k=32 single-row selector, exact m-row verify, and CHERRY_ADAPTIVE_W=0.60.
 # Verified over 10,240 T=1.0 tokens (16x256 + 12x512): exact parity with Q8_0 (101.8 vs 101.4 MEAN, 99.9 vs 100.2
 # GEO, 6/12 wins, 95% CI [-3.58, +4.79]) while saving 156 MiB VRAM.
 # Web UI and API on :8088 (the shell starts the core on 127.0.0.1:8098).
@@ -35,7 +35,7 @@ port = 8098
 load_timeout_s = 600
 [core.env]
 CHERRY_KV = "full=kvarn6:kvarn6,kvarn6:kvarn6,kvarn6:kvarn6,kvarn5:kvarn5,kvarn5:kvarn5,kvarn5:kvarn4,kvarn5:kvarn4,kvarn4:kvarn4;swa=f16:f16"
-CHERRY_ADAPTIVE_W = "0.45"
+CHERRY_ADAPTIVE_W = "0.60"
 CHERRY_MMQ = "1"
 CHERRY_ATTN_PF_F16 = "1"
 RUST_LIB_BACKTRACE = "1"
