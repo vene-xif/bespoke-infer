@@ -9,6 +9,9 @@
 //!   (plan `docs/plans/inkling2-dflash2.md`). No linear plane, no dctx cap.
 //! - DFly2-KV: 3 layers, Inkling-2 sheared relative bias + gate/sink + log-scaled full layer, target KV
 //!   read-only (SWA rings 17/19, QSA full slot 3), 8-row ephemeral scratch, ZERO persistent draft state.
+//!   An optional dense full-slot read (`CHERRY_DFLY2KV_DENSE_GLOBAL`, off by default) trades VRAM for
+//!   context coverage; a round whose QSA selection row is invalid falls back to it only while it
+//!   costs nothing extra (`dfly2kv_dense_round`).
 
 
 use crate::engine::{Card, K, D, NMAX, TOPK};
@@ -43,12 +46,16 @@ pub const DFLY2KV_WIN: usize = 1024;
 /// KVarN QSA slot (12 pairs, 2 WGs/CU - K decode is the expensive side there).
 pub const DFLY2KV_RWG_SWA: usize = 1;
 pub const DFLY2KV_RWG_QSA: usize = 4;
+/// `dfly2kv_attn.comp`'s `sel[]` row capacity (`DF_QSA_ROWS`); the host must not hand it a row index
+/// outside this, and `qsa.rs::QSA_ROWS` is the allocation. A build-time failure beats a silent OOB.
+const _: () = assert!(crate::qsa::QSA_ROWS == 32, "dfly2kv_attn.comp DF_QSA_ROWS must be 32");
 /// `dfly2kv_corr` MODE 2 workgroups per query head: each owns `128/DSPLIT` output dims and runs the
 /// same ascending-`u` sum, so a split never re-associates a float (24 or 96 WGs over 80 CUs).
+/// Forced to 1 when the target SWA ring's V is rotated (B4: the inverse FWHT spans all 128 dims).
 pub const DFLY2KV_CORR_DSPLIT: usize = 4;
 /// Per-pipe chunk bound (`NCTX` spec constant, sizes `part`). The shader aligns the QSA window start
 /// down to a 32-key boundary, so the live range is `4*kblk + qw + (0..31)` keys, not `4*kblk + qw`.
-pub fn dfly2kv_nctx_qsa(kblk: usize, qw: usize) -> usize { (4 * kblk + qw + 31 + 255) / 256 }
+pub fn dfly2kv_nctx_qsa(kblk: usize, qw: usize) -> usize { (4 * kblk + qw + 31).div_ceil(256) }
 /// Context chunks (intra chunk excluded) the SWA pipeline reads at this `p0`.
 pub fn dfly2kv_nch_swa(pos0: usize) -> usize {
     let lo = pos0.saturating_sub(DFLY2KV_WIN - 1);
@@ -58,12 +65,55 @@ pub fn dfly2kv_nch_swa(pos0: usize) -> usize {
 /// slots (`nsel <= min(kblk, ncand)`, `qsa_sel.comp`'s budget) plus the exact window
 /// `[kme, p0)`, `kme = (p0-qw) & ~31`; `exqw` selects `ncand = kme/4` (window blocks excluded) vs
 /// the legacy full row `p0/4`. Both are upper bounds, so `grid.x = nch+1` never drops a key.
-/// `dfly2kv_attn.comp` forces `nsel = 0` when `kme == 0` (there is no remote block below the exact
-/// window), so `ncand = 0` is exact there even though a shallow target pass never rewrites `sel[]`.
+/// `dfly2kv_attn.comp` forces `nsel = 0` when `kme == 0`, when the round is dense (B3) or when the
+/// host's `sel[]` row is invalid (B1: a prefill / short-dense pass wrote none), so `ncand = 0` is
+/// exact there.
 pub fn dfly2kv_nch_qsa(pos0: usize, kblk: usize, qw: usize, exqw: bool) -> usize {
     let kme = if pos0 > qw { (pos0 - qw) & !31 } else { 0 };
     let ncand = if exqw { (kme / 4).min(kblk) } else { (pos0 / 4).min(kblk) };
     (4 * ncand + (pos0 - kme) + 255) / 256
+}
+
+/// B3: context chunks a dense full-slot round reads at `pos0` (`[0, p0)`, the intra chunk is c == nch).
+pub fn dfly2kv_nch_dense(pos0: usize) -> usize { pos0.div_ceil(256) }
+
+/// B3: the one `NCTX` bound behind `dfly2kv_attn` / `dfly2kv_merge` and the `part` scratch size:
+/// the sparse fan-out bound, raised by the dense cap. `dense_chunks == 0` (the default) reproduces
+/// the previous allocation exactly, so the dense feature costs zero VRAM unless enabled.
+pub fn dfly2kv_nctx_bound(kblk: usize, qw: usize, dense_chunks: usize) -> usize {
+    dfly2kv_nctx_qsa(kblk, qw).max(dense_chunks)
+}
+
+/// B3 dense cap in tokens: 32768 is the design bound (129 chunks, ~12.3 MiB `part`; 262144 would
+/// need 102 MiB and a 1025-chunk serial merge fold - rejected).
+pub const DFLY2KV_DENSE_CAP: usize = 32768;
+
+/// `CHERRY_DFLY2KV_DENSE_GLOBAL`: `0` / unset = off, `1` = dense full-slot rounds up to
+/// [`DFLY2KV_DENSE_CAP`], `N` = up to N tokens (clamped to the cap).
+pub fn dfly2kv_dense_max() -> usize {
+    match std::env::var("CHERRY_DFLY2KV_DENSE_GLOBAL") {
+        Ok(v) => match v.trim() {
+            "" | "0" => 0,
+            "1" => DFLY2KV_DENSE_CAP,
+            s => s.parse::<usize>().map_or(0, |n| n.min(DFLY2KV_DENSE_CAP)),
+        },
+        Err(_) => 0,
+    }
+}
+
+/// Chunks the dense cap can ever need (0 when the feature is off).
+pub fn dfly2kv_dense_chunks() -> usize { dfly2kv_nch_dense(dfly2kv_dense_max()) }
+
+/// B3 + B1 fallback: whether this draft round reads the full slot densely. `dense_max > 0` enables
+/// it per round below the cap. An invalid selection row (a prefill / short-dense target pass wrote
+/// no `sel[]`) must not silently drop the remote `[0, kme)` keys, so the round goes dense instead
+/// while every block below the window still fits the sparse fan-out budget
+/// (`pos0 <= qw + 4*k_full + 31`): there `dfly2kv_nch_dense(pos0) <= dfly2kv_nctx_bound` holds, so
+/// the fallback allocates nothing extra.
+pub fn dfly2kv_dense_round(pos0: usize, dense_max: usize, srow: u32, qw: usize, k_full: usize) -> bool {
+    let dense_on = dense_max > 0 && pos0 <= dense_max;
+    let free_band = pos0 <= qw + 4 * k_full + 31;
+    dense_on || (srow == u32::MAX && free_band)
 }
 
 
@@ -85,6 +135,12 @@ pub const SPEC_NCH_FULL: usize = 5;
 pub const SPEC_NCH_SWA: usize = 6;
 /// L-014: the resident slot the guarded conv rewind (word 3/4) belongs to (conv_rewind.comp restores only it)
 pub const SPEC_SLOT: usize = 7;
+/// B1: sel[] row of the last committed target row, or `u32::MAX` when that pass did not run the
+/// QSA score/select chain (prefill / short-dense / disarmed). Never the tap row (SPEC_FROW).
+pub const SPEC_SELROW: usize = 8;
+/// B3: word 9 flags; bit 0 = this round reads the full slot densely (`[0, p0)`).
+pub const SPEC_FLAGS: usize = 9;
+pub const SPEC_FLAGS_DENSE: u32 = 1;
 pub const SPEC_WORDS: usize = 16;
 
 /// Selector control (DFlash-2): word 0 temperature bits, 1 greedy flag, 2..8 seven uniform draws,
@@ -911,10 +967,12 @@ impl Draft {
         let act = f32(scratch, g, DBLOCK * DFLY2KV_FF)?;
         // (NCTX + 1) chunks x 8 kvh x 24 query heads x {max,sum,acc[128]}. Size for the largest
         // shipped/configured QSA budget (up to kblk=2048, qw=2048 -> 40 chunks = ~4 MiB) so CLI
-        // --qsa flags (which do not set CHERRY_QSA env) never under-allocate `part`.
+        // --qsa flags (which do not set CHERRY_QSA env) never under-allocate `part`; the dense cap
+        // raises the same bound (0 extra chunks unless CHERRY_DFLY2KV_DENSE_GLOBAL is set).
+        let dense_chunks = dfly2kv_dense_chunks();
         let nctx = crate::qsa::from_env().ok().flatten()
-            .map_or(DFLY2KV_NCTX_SWA, |(_, cfg)| dfly2kv_nctx_qsa(cfg.kblk as usize, cfg.qw as usize))
-            .max(dfly2kv_nctx_qsa(2048, 2048))
+            .map_or(DFLY2KV_NCTX_SWA, |(_, cfg)| dfly2kv_nctx_bound(cfg.kblk as usize, cfg.qw as usize, dense_chunks))
+            .max(dfly2kv_nctx_bound(2048, 2048, dense_chunks))
             .max(DFLY2KV_NCTX_SWA);
         let part = f32(scratch, g, (nctx + 1) * 8 * 24 * 130)?;
         let state = f32(scratch, g, DRANK)?; // only used by chain MODE 0 to seed dids[0] = anchor
@@ -1407,10 +1465,16 @@ impl Draft {
         let tres = (c.kvf.ntslots() * 2 * c.tail_cap * 2048) as u32;
         let kblk = qsa.cfg.kblk;
         let qw = qsa.cfg.qw;
-        let nctx_qsa = dfly2kv_nctx_qsa(kblk as usize, qw as usize);
+        let nctx_bound = dfly2kv_nctx_bound(kblk as usize, qw as usize, dfly2kv_dense_chunks());
         let common = [fs[0], fs[1], ss[2], ss[3]]; // KQ, VQ (full slot), KVB, VVB (SWA rings)
         let rot_full = c.kvf.rot_mask(fs[0], fs[1]); // full slot 3 (KVarN), V/K rotated
-        let rot_swa = c.kvf.rot_mask(ss[0], ss[1]);  // SWA rings (f16), never rotated
+        // SWA rings are f16 in the shipped recipe; a low-bit recipe (`swa=q5_0:q6_0`, ...) rotates
+        // them (bit 0 K, bit 2 V) and Stage C must apply the same mask (B4).
+        let rot_swa = c.kvf.rot_mask(ss[0], ss[1]);
+        // The inverse V FWHT spans all 128 dims; DSPLIT partitions dims across WGs, so a rotated V
+        // ring must use the single-WG geometry. K-side rotation is per-WG and works at any DSPLIT.
+        let dspl = if rot_swa & 4u32 != 0 { 1 } else { DFLY2KV_CORR_DSPLIT };
+        debug_assert!(rot_swa & 4 == 0 || dspl == 1, "rotated SWA V needs DSPLIT == 1");
         let attn_spec = |mode: u32, layer: u32, nctx: usize, rwg: usize| -> Vec<u32> {
             let rot = if mode == 0u32 { rot_swa } else { rot_full };
             vec![common[0], common[1], common[2], common[3], mode, layer, 256, qw, 4,
@@ -1458,7 +1522,7 @@ impl Draft {
             assert_eq!(push.0.len(), 24, "dfly2kv_rel push layout");
             rec.dispatch(g, &pr, &push, (4, 24, DBLOCK as u32));
             if global != 0 {
-                let pa = g.pipe("dfly2kv_attn", &attn_spec(1, DFLY2KV_FULL_SLOT as u32, nctx_qsa,
+                let pa = g.pipe("dfly2kv_attn", &attn_spec(1, DFLY2KV_FULL_SLOT as u32, nctx_bound,
                                                           DFLY2KV_RWG_QSA))?;
                 rec.dispatch_indirect(g, &pa, &qsa_push, &self.dtick.sub(32, 12));
             } else {
@@ -1469,12 +1533,14 @@ impl Draft {
             }
             let mut merge_spec = vec![0u32; 18];
             merge_spec[4] = global;
-            merge_spec[17] = (if global != 0 { nctx_qsa } else { DFLY2KV_NCTX_SWA }) as u32;
+            merge_spec[17] = (if global != 0 { nctx_bound } else { DFLY2KV_NCTX_SWA }) as u32;
             let pb = g.pipe("dfly2kv_merge", &merge_spec)?;
             let push = Push::new().p(self.part.addr).p(d.gate.addr).p(d.sink.addr)
                 .p(d.proj.addr).p(self.dtick.addr);
             assert_eq!(push.0.len(), 40, "dfly2kv_merge push layout");
-            rec.dispatch(g, &pb, &push, (DBLOCK as u32, 1, 1));
+            // One WG per (query head, draft row), grid (DF_QH = 24, 8, 1): the fold was already
+            // independent per (row, h) and runs the same ascending-c sequence, so it is bit-exact.
+            rec.dispatch(g, &pb, &push, (24u32, DBLOCK as u32, 1));
             k8.mmv(rec, self.blk(il, "attn_output.weight"), d.proj.addr, self.opre.addr, false)?;
             k8.ew(rec, 1, self.cur.addr, self.opre.addr, self.cur.addr, D, 1.0)?;
             k8.rmsnorm(rec, self.cur.addr, self.xn.addr, Some(self.blk(il, "ffn_norm")), D)?;
@@ -1509,15 +1575,16 @@ impl Draft {
             s[4] = slot as u32;
             s[5] = DFLY2KV_SWA_RINGS[1] as u32;
             s[6] = mode;
-            s[7] = DFLY2KV_CORR_DSPLIT as u32;
+            s[7] = dspl as u32;
+            s[8] = rot_swa; // B4: Stage C K/V rotation of the target L22 ring (was left 0)
             s[9] = crate::engine::RING as u32;
             s[10] = 40;
             s
         };
         // DSPLIT workgroups per query head (MODE 2): each owns 128/DSPLIT output dims and reproduces
         // the identical per-dim ascending-u sum, so the split never changes a bit.
-        let corr_grid = if DFLY2KV_CORR_DSPLIT != 1 {
-            (DFLY2KV_CORR_DSPLIT as u32, 24u32, 1u32)
+        let corr_grid = if dspl != 1 {
+            (dspl as u32, 24u32, 1u32)
         } else {
             (24u32, 1u32, 1u32)
         };
@@ -1783,6 +1850,36 @@ mod dfly2kv_cpu_tests {
             assert!(dfly2kv_nch_swa(p0) <= DFLY2KV_NCTX_SWA);
             assert!(dfly2kv_nch_qsa(p0, 512, 1024, true) <= dfly2kv_nctx_qsa(512, 1024));
         }
+    }
+
+    #[test]
+    fn dense_chunk_bound_and_free_band_policy() {
+        // B3: dense chunks are ceil(p0/256); 0 stays 0 (an empty context dispatches no chunk).
+        assert_eq!(dfly2kv_nch_dense(0), 0);
+        assert_eq!(dfly2kv_nch_dense(1), 1);
+        assert_eq!(dfly2kv_nch_dense(4096), 16);
+        assert_eq!(dfly2kv_nch_dense(12288), 48);
+        assert_eq!(dfly2kv_nch_dense(30720), 120);
+        assert_eq!(dfly2kv_nch_dense(DFLY2KV_DENSE_CAP), 128);
+        // The single bound: off (0 dense chunks) is the sparse bound exactly; the cap is 128.
+        assert_eq!(dfly2kv_nctx_bound(512, 1024, 0), dfly2kv_nctx_qsa(512, 1024));
+        assert_eq!(dfly2kv_nctx_bound(512, 1024, 128), 128);
+        assert_eq!(dfly2kv_nctx_bound(2048, 2048, 0), 41);
+        assert_eq!(dfly2kv_nctx_bound(2048, 2048, 128), 128);
+        // B1 free band: with qw=1024 and k_full=512 dense is exact below 1024 + 4*512 + 31 = 3103,
+        // where its chunk count never exceeds the sparse bound.
+        let (qw, k) = (1024usize, 512usize);
+        assert_eq!(qw + 4 * k + 31, 3103);
+        assert!(!dfly2kv_dense_round(3103, 0, 7, qw, k), "a valid sel row stays sparse");
+        assert!(dfly2kv_dense_round(3103, 0, u32::MAX, qw, k), "invalid row: dense inside the band");
+        assert!(!dfly2kv_dense_round(3104, 0, u32::MAX, qw, k), "past the band: window-only");
+        assert!(dfly2kv_nch_dense(3103) <= dfly2kv_nctx_bound(512, 1024, 0),
+            "the free band must not grow `part`");
+        // Enabled: dense below/at the cap regardless of the row; above it only the free band applies.
+        assert!(dfly2kv_dense_round(4096, 4096, 7, qw, k));
+        assert!(!dfly2kv_dense_round(4097, 4096, 7, qw, k));
+        assert!(!dfly2kv_dense_round(4097, 4096, u32::MAX, qw, k));
+        assert!(dfly2kv_dense_round(100, DFLY2KV_DENSE_CAP, u32::MAX, qw, k));
     }
 
     #[test]

@@ -5,9 +5,10 @@
 // Grid = (nctx+1, 8, DF_BS/RWG); nctx is ctl[5] (QSA) / ctl[6] (SWA), re-written by the host every
 // round, and the intra-block chunk is c == nctx.
 // MODE_SWA reads the target's SWA ring cell LAYER_IDX (17 for draft L0, 19 for L2), read-only.
-// MODE_QSA reads full slot LAYER_IDX == 3 (the target L23 KVarN slot): row-0 sel[] 4-token blocks
-// below the exact QW boundary plus the committed window [p0-QW, p0). No host-pool dense scan, no
-// KV writes.
+// MODE_QSA reads full slot LAYER_IDX == 3 (the target L23 KVarN slot): the last committed row's
+// sel[] 4-token blocks below the exact QW boundary plus the committed window [p0-QW, p0), or the
+// whole [0, p0) context when ctl word 9 bit 0 asks for a dense scan (sparse selection only when the
+// last committed pass actually wrote sel[]; B1). No host-pool scan, no KV writes.
 // Partial layout: part[((c*8 + kvh)*24 + row*3 + j)*130] = {max, sum, acc[128]}.
 #include "dfly2kv.glsl"
 #extension GL_EXT_control_flow_attributes : require
@@ -132,11 +133,17 @@ void main() {
     uint nctx = min(GU32(p.ctl).v[MODE == 0u ? DF_CTL_NCH_SWA : DF_CTL_NCH_QSA], NCTX);
     if (g >= DF_KVH || c > nctx) return;
     uint p0 = GU32(p.ctl).v[DF_CTL_POS0];
-    uint frow = GU32(p.ctl).v[DF_CTL_FROW];
     uint res = GU32(p.ctl).v[DF_CTL_RES];
-    // sel is [QSA_ROWS][8 full slots][KBLK] (attn_qsa.comp's p.kstride = cfg.kblk),
-    // indexed by the accepted verify-batch row `frow` (where target L23 wrote its QSA selection).
-    uint64_t selb = p.sel + (uint64_t(frow) * 8u + LAYER_IDX) * uint64_t(KBLK) * 4ul;
+    uint srow = GU32(p.ctl).v[DF_CTL_SELROW];
+    uint flags = GU32(p.ctl).v[DF_CTL_FLAGS];
+    // sel is [QSA_ROWS][8 full slots][KBLK] (attn_qsa.comp's p.kstride = cfg.kblk). B1: only the
+    // last committed target pass that ran score/select leaves a valid row; anything else must not
+    // index sel[] (a prefill pass leaves the tap row frow up to NMAX-1, far past the 32 rows).
+    // Point at row 0 when invalid so the address is in bounds; nsel is 0, so nothing dereferences it.
+    bool ssel = srow < DF_QSA_ROWS;
+    // B3: the dense flag reads [0, p0) and never touches sel[]; MODE 0 (SWA rings) ignores it.
+    bool dense = MODE == 1u && (flags & DF_FLAG_DENSE) != 0u;
+    uint64_t selb = p.sel + (uint64_t(ssel ? srow : 0u) * 8u + LAYER_IDX) * uint64_t(KBLK) * 4ul;
     bool intra = c == nctx;
     // NP*32 vec4s: one strided pass over the 256 threads.
     for (uint u = t; u < NP * 32u; u += 256u) {
@@ -177,16 +184,19 @@ void main() {
             uint k0 = key0 + c * KMAX;
             nk = min(KMAX, p0 > k0 ? p0 - k0 : 0u);
         } else {
-            kme = p0 > QW ? ((p0 - QW) & ~31u) : 0u;
+            // B3: dense walks [0, p0) with nsel = 0, so `total == p0` and the chunk partition is
+            // `key = c*KMAX + slot`. B1: a sparse walk reads sel[] only when the last committed
+            // target pass wrote it; kme != 0 && ssel is the only path that forms a block id.
+            kme = dense ? 0u : (p0 > QW ? ((p0 - QW) & ~31u) : 0u);
             if (t == 0u) {
                 uint n = 0u;
-                // kme == 0 (p0 <= QW, or the short-dense arm) means there is no remote block below
-                // the exact window, so every sel slot would be rejected by `key >= kme` below. sel is
-                // not rewritten when the target pass took the short-dense arm, so a fresh zeroed /
-                // previous-pass list must not inflate the walk: 4*nsel extra slots would push the
-                // window past the host's dfly2kv_nch_qsa(ncand = 0) grid and drop the most recent
-                // keys. Force nsel = 0 so total == p0-kme exactly, matching the host bound.
-                if (kme != 0u) {
+                // kme == 0 (p0 <= QW), an invalid sel row (B1) or a dense round (B3) means there is
+                // no remote block list below the exact window, so every sel slot would be rejected
+                // by `key >= kme` below. sel is not rewritten when the target pass took the
+                // short-dense arm, so a fresh zeroed / previous-pass list must not inflate the walk:
+                // 4*nsel extra slots would push the window past the host's dfly2kv_nch_qsa grid and
+                // drop the most recent keys. Force nsel = 0 so total == p0-kme exactly.
+                if (kme != 0u && ssel) {
                     for (uint i = 0u; i < KBLK; ++i) {
                         if (GI32(selb + uint64_t(i) * 4ul).v[0] < 0) break;
                         ++n;

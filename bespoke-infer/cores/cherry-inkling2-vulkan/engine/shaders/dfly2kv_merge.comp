@@ -7,6 +7,8 @@
 // fold covers chunks 0..nch-1 plus the intra partial at c == nch. Chunks past the live count were
 // never dispatched; folding only what the dispatch wrote is bit-identical to the old fixed NCTX
 // fold because an unwritten chunk's (m,l,acc) = (-1e30, 0, 0) is the exact fold identity.
+// One workgroup per (query head h, draft row): grid (DF_QH, DF_BS, 1). Every (row, h) fold was
+// already independent and ran the same ascending-c sequence, so the split is bit-exact.
 #include "dfly2kv.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
@@ -17,33 +19,31 @@ layout(push_constant, scalar) uniform P {
 } p;
 
 void main() {
-    uint row = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
-    if (row >= DF_BS) return;
+    uint h = gl_WorkGroupID.x, row = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
+    if (row >= DF_BS || h >= DF_QH) return;
     uint word = GU32(p.dtick).v[MODE == 0u ? DF_DT_SWA : DF_DT_FULL];
     uint nch = word > 0u ? min(word - 1u, NCTX) : 0u; // context chunks; c == nch is the intra partial
 
-    for (uint h = 0u; h < DF_QH; ++h) {
-        float acc = 0.0;
-        float M = -1.0e30, L = 0.0;
-        for (uint c = 0u; c <= nch; ++c) {
-            uint64_t e = p.part + ((uint64_t(c) * DF_BS + h / 3u) * DF_QH
-                                   + row * 3u + h % 3u) * 130u * 4ul;
-            float m = F32(e).v[0], l = F32(e).v[1];
-            float Mn = max(M, m);
-            float e1 = M > -1.0e29 ? exp(M - Mn) : 0.0;
-            float e2 = m > -1.0e29 ? exp(m - Mn) : 0.0;
-            if (t < DF_DH) {
-                acc = acc * e1 + F32(e + uint64_t(2u + t) * 4ul).v[0] * e2;
-            }
-            L = L * e1 + l * e2;
-            M = Mn;
-        }
-        float lse = M + log(max(L, 1.0e-30));
-        float gs = sigmoid(lse - F32(p.sink + (uint64_t(row) * DF_QH + h) * 4ul).v[0]);
+    float acc = 0.0;
+    float M = -1.0e30, L = 0.0;
+    for (uint c = 0u; c <= nch; ++c) {
+        uint64_t e = p.part + ((uint64_t(c) * DF_BS + h / 3u) * DF_QH
+                               + row * 3u + h % 3u) * 130u * 4ul;
+        float m = F32(e).v[0], l = F32(e).v[1];
+        float Mn = max(M, m);
+        float e1 = M > -1.0e29 ? exp(M - Mn) : 0.0;
+        float e2 = m > -1.0e29 ? exp(m - Mn) : 0.0;
         if (t < DF_DH) {
-            float a = L > 0.0 ? acc / L : 0.0;
-            float g = F32(p.gate + (uint64_t(row) * DF_QH * DF_DH + uint64_t(h) * DF_DH + t) * 4ul).v[0];
-            stf(p.proj, uint64_t(row) * DF_QH * DF_DH + uint64_t(h) * DF_DH + t, a * sigmoid(g) * gs);
+            acc = acc * e1 + F32(e + uint64_t(2u + t) * 4ul).v[0] * e2;
         }
+        L = L * e1 + l * e2;
+        M = Mn;
+    }
+    float lse = M + log(max(L, 1.0e-30));
+    float gs = sigmoid(lse - F32(p.sink + (uint64_t(row) * DF_QH + h) * 4ul).v[0]);
+    if (t < DF_DH) {
+        float a = L > 0.0 ? acc / L : 0.0;
+        float g = F32(p.gate + (uint64_t(row) * DF_QH * DF_DH + uint64_t(h) * DF_DH + t) * 4ul).v[0];
+        stf(p.proj, uint64_t(row) * DF_QH * DF_DH + uint64_t(h) * DF_DH + t, a * sigmoid(g) * gs);
     }
 }

@@ -1885,6 +1885,14 @@ pub struct Card {
     /// per resident slot: sticky "the block-key stream has a hole" (cold attach, a dense pass in a
     /// mixed batch): the slot runs dense attention until its sequence restarts at position 0
     pub qsa_disarmed: Vec<std::cell::Cell<bool>>,
+    /// B1: per resident slot, the `sel[]` row of the last committed target row, or `u32::MAX` when
+    /// that pass did not run the QSA score/select chain (prefill, short-dense, disarmed). The draft
+    /// reads it through ctl word 8; it must never use `Spec::frow` (the tap row, up to NMAX-1 after a
+    /// long prefill - out of the 32-row `sel[]` allocation).
+    pub sel_row: Vec<std::cell::Cell<u32>>,
+    /// B1: whether the most recent committed pass wrote `sel` rows `0..n-1` (consumed when the round
+    /// settles into `sel_row`).
+    pub last_sel: std::cell::Cell<bool>,
     /// L-041: QSA block-cache epochs (RowDesc word 8), Some iff the block cache is on. Shared Rc:
     /// Kv::drop_seq invalidates a recycled resident slot through it without borrowing the Engine.
     pub qepoch: Option<std::rc::Rc<QsaEpoch>>,
@@ -1907,6 +1915,8 @@ struct RoundPlan {
     maxkeys: (u32, u32),
     qsa: bool,
     qsa_chain: bool,
+    /// B1: this pass ran qsa_score/qsa_sel and wrote `sel` rows `0..n-1`.
+    sel: bool,
     qsa_union: bool,
     /// ROI #14: the union selected the 8-row pipeline. Part of the CB replay key: a recorded
     /// wide CB must not be replayed after the active depth crosses 131072 tokens.
@@ -1926,6 +1936,35 @@ pub struct Batch {
     /// L-010: rows whose embedding comes from a vision tower output instead of the text table:
     /// (batch row index, row of the embedding, the [n_img][D] embedding). The row's token must be IMG_TOK.
     pub img_rows: Vec<(usize, usize, std::sync::Arc<Vec<f32>>)>,
+}
+
+/// B1: record which `sel[]` row each resident's last committed pass left valid. `sel` is
+/// `[QSA_ROWS][QSA_NFULL][kblk]`, so only a pass that ran the score/select chain (`wrote`) leaves
+/// a valid row; a verify pass (`spec == 2`) is settled later with the accepted row, hence the
+/// provisional sentinel. A written pass overwrites rows `[0, n)` regardless of sequence, which
+/// invalidates any other resident whose saved row falls inside that window.
+fn note_sel_rows(sel_row: &[std::cell::Cell<u32>], last_sel: &std::cell::Cell<bool>,
+                 rows: &[(usize, u32, u32)], spec: u8, wrote: bool) {
+    last_sel.set(wrote);
+    let n = rows.len();
+    let mut i = 0;
+    while i < n {
+        let res = rows[i].0;
+        let mut j = i + 1;
+        while j < n && rows[j].0 == res { j += 1; }
+        if res < sel_row.len() {
+            sel_row[res].set(if wrote && spec != 2 { (j - 1) as u32 } else { u32::MAX });
+        }
+        i = j;
+    }
+    if wrote {
+        for r in 0..sel_row.len() {
+            let in_batch = rows.iter().any(|x| x.0 == r);
+            if !in_batch && sel_row[r].get() < n as u32 {
+                sel_row[r].set(u32::MAX);
+            }
+        }
+    }
 }
 
 pub struct Engine {
@@ -2493,7 +2532,7 @@ impl Card {
         // zero-invalid at boot); absent = off, RowDesc word 8 stays a declared-unused 0.
         let qepoch = qsa.as_ref().and_then(|q| q.qcache.as_ref()).map(|_| std::rc::Rc::new(QsaEpoch { v: (0..nres).map(|_| std::cell::Cell::new(1)).collect(), wrap: std::cell::Cell::new(false), clock: std::cell::Cell::new(0) }));
         Ok(Card { kvf, page_bytes, slot_off, tail, tail_cap, sealed, g, w, scratch, bar, rb, bufs, mb, pool, npages, rings, conv, pt, visits, nres, recs, fences, tune, cache: Default::default(), draft, tap_dump: None, tap_dump_on: std::cell::Cell::new(false), xq2_zeroed: std::cell::Cell::new(false), dcache: Default::default(), sparse, sparse_on: std::cell::Cell::new(sp_on), sparse_ctx,
-            qsa, qsa_on: std::cell::Cell::new(true), ram: std::cell::Cell::new(if ram_kv { pool.addr } else { 0 }), ram_host: Default::default(), qsa_frontier: (0..nres).map(|_| std::cell::Cell::new(0)).collect(), qsa_disarmed: (0..nres).map(|_| std::cell::Cell::new(false)).collect(), qepoch,
+            qsa, qsa_on: std::cell::Cell::new(true), ram: std::cell::Cell::new(if ram_kv { pool.addr } else { 0 }), ram_host: Default::default(), qsa_frontier: (0..nres).map(|_| std::cell::Cell::new(0)).collect(), qsa_disarmed: (0..nres).map(|_| std::cell::Cell::new(false)).collect(), sel_row: (0..nres).map(|_| std::cell::Cell::new(u32::MAX)).collect(), last_sel: std::cell::Cell::new(false), qepoch,
             vision, emb_tab: None, embarena: None, cb_retire: vec![], emb_row_bytes: 0 })
 }
 
@@ -4041,6 +4080,7 @@ impl Engine {
         if self.card.qsa.is_some() && res < self.card.nres {
             self.card.qsa_frontier[res].set(0);
             self.card.qsa_disarmed[res].set(false);
+            self.set_sel_row(res, None); // B1: a recycled slot has no valid sel[] row
             // L-041: a recycled resident slot must answer nothing from the previous sequence
             // (same slot_id keys the cache; the new sequence's page table is fresh garbage)
             self.qsa_cache_bump(res);
@@ -6631,6 +6671,11 @@ impl Engine {
                 maxkeys.0 <= lim
             });
         let qsa_chain = qsa && !short_dense;
+        // B1: does this pass run qsa_score/qsa_sel and therefore write `sel` rows 0..n-1? Mirrors
+        // the chain gate in `segment_cb` (`pf` = K::pf or AUX_PF_FAM=attn, minus emu/off) and the
+        // `n <= QSA_ROWS` ring bound. A verify pass (spec 2) always runs the chain.
+        let pf_pass = (n >= gemm_min() || multi || (n >= 2 && pf_fam("attn"))) && !self.emu && !attn_pf_off();
+        let sel = qsa_chain && (!pf_pass || spec == 2) && n <= QSA_ROWS;
         let mut qsa_union = false;
         let mut qsa_union8 = false;
         if let Some(qs) = self.card.qsa.as_ref() {
@@ -6671,7 +6716,7 @@ impl Engine {
         // ROI #4: the mode-1 conv commit grid runs once per maximal same-sequence group (the tick's
         // `nseq`). Count them here, once, next to the qsa run walk.
         let nrun = batch.rows.windows(2).filter(|w| w[0].0 != w[1].0).count() as u16 + 1;
-        Ok(RoundPlan { multi, maxkeys, qsa, qsa_chain, qsa_union, qsa_union8, runs1, nrun })
+        Ok(RoundPlan { multi, maxkeys, qsa, qsa_chain, sel, qsa_union, qsa_union8, runs1, nrun })
     }
 
     /// Shared part of `run` / `run_cands`: write the tick, record-or-replay, submit, wait.
@@ -6679,11 +6724,13 @@ impl Engine {
         self.drain_seal("tick")?;
         let (n, nout) = (batch.rows.len(), batch.outs.len());
         let pl = self.plan_batch(batch, spec, false)?;
-        let RoundPlan { multi, maxkeys, qsa, qsa_chain, qsa_union, qsa_union8, runs1, nrun } = pl;
+        let RoundPlan { multi, maxkeys, qsa, qsa_chain, sel, qsa_union, qsa_union8, runs1, nrun } = pl;
         let cb = self.segment_cb(0, n, nout, multi, cands, spec, maxkeys, qsa, qsa_chain, qsa_union, qsa_union8, runs1, nrun, false, !batch.img_rows.is_empty())?;
         gpu::submit(&self.card.g, self.card.g.cq, cb, self.card.fences[0])?;
         // spin a while before blocking: decode-step latency is the point
         gpu::wait(&self.card.g, self.card.fences[0], 500_000)?;
+        // B1: the pass executed; record which sel[] row each resident may still trust.
+        self.note_sel_rows(batch, spec, sel);
         // ROI #10-C: the guarded rewind has now executed inside this CB. Retire ctl[3] here (not in
         // the host-only arm path) so a later replay of the unarmed CB variant cannot re-apply it.
         if spec_rewind_merge() && self.rewind_armed {
@@ -6750,6 +6797,23 @@ impl Engine {
             self.card.qsa_frontier[res].set(next_pos);
         }
     }
+
+    /// B1: record the sel[] rows the executed pass left valid (free-function form for unit tests).
+    fn note_sel_rows(&self, batch: &Batch, spec: u8, wrote: bool) {
+        note_sel_rows(&self.card.sel_row, &self.card.last_sel, &batch.rows, spec, wrote);
+    }
+
+    /// B1: pin the sel[] row of one resident (`None` = no row may be read). Used by the settle paths
+    /// that know the accepted verify row, and by every state replacement.
+    pub fn set_sel_row(&self, res: usize, row: Option<u32>) {
+        if res < self.card.nres {
+            self.card.sel_row[res].set(row.unwrap_or(u32::MAX));
+        }
+    }
+
+    /// B1: whether the most recent committed pass wrote sel[] rows (a round settle turns it into the
+    /// accepted row).
+    pub fn last_sel_wrote(&self) -> bool { self.card.last_sel.get() }
 
     /// L-041: invalidate everything the QSA block cache holds for resident stream `res`: bump the
     /// epoch cell write_tick copies into RowDesc word 8 - every dispatch recorded from the next
@@ -6907,6 +6971,7 @@ impl Engine {
         self.submit_rec(&mut rec)?;
         self.card.qsa_frontier[res].set(snap.pos as u32);
         self.card.qsa_disarmed[res].set(false);
+        self.set_sel_row(res, None); // B1: a restored snapshot carries no sel[] row
         // L-041: a re-arm may re-map the slot's pages to the snapshot's page set (attach does the
         // same bump; keeping it here too means no re-arm path can serve pre-restore cells)
         self.qsa_cache_bump(res);
@@ -6977,6 +7042,7 @@ impl Engine {
     pub fn qsa_disarm(&self, res: usize) {
         if self.card.qsa.is_some() && res < self.card.nres {
             self.card.qsa_disarmed[res].set(true);
+            self.set_sel_row(res, None); // B1: dense until restart, so no sel[] row is trusted
             // L-041: disarm precedes state moves whose pages may be rewritten before the re-arm
             // (dense passes ignore the cache, but the cells must not survive to the re-armed stream)
             self.qsa_cache_bump(res);
@@ -7735,6 +7801,9 @@ impl Engine {
         self.dseq = tag;
         self.ddlen = dlen;
         self.rewind_armed = false;
+        // B1: a detach/reattach may reuse the sel[] rings for another slot or round; be conservative
+        // (window/dense) until the next committed pass writes a row for this resident.
+        self.set_sel_row(res, None);
         // clear a rewind left pending by a previous run: the prefill pass of a new sequence would apply it and
         // restore a stale conv state (the reset below already set the state for the new sequence)
         if let Some(d) = self.card.draft.as_ref() {
@@ -7766,6 +7835,12 @@ impl Engine {
             sp.dlen += total_rows;
             self.ddlen = sp.dlen;
         }
+        // B1: the plain pass's sel[] row is the final microbatch's last row. `run_cb` recorded it per
+        // microbatch already; pin the semantic here (the earlier microbatches' rows are overwritten).
+        if let Some(res) = self.spec.as_ref().map(|sp| sp.res) {
+            let row = self.last_sel_wrote().then_some((last_rows - 1) as u32);
+            self.set_sel_row(res, row);
+        }
     }
 
     /// Phase 3: advance the mirror's committed length without inventing a tap row. Used by the
@@ -7794,6 +7869,9 @@ impl Engine {
             }
             None => return Ok(()),
         };
+        // B1: the verify pass wrote row `accepted` of this round's sel[] rings at the position that
+        // becomes pos0-1 for the next draft; only that row may be read afterwards.
+        self.set_sel_row(res, self.last_sel_wrote().then_some(accepted as u32));
         self.spec_settle(res, committed, pass_end, accepted + 1)
     }
 
@@ -7979,6 +8057,9 @@ impl Engine {
         }
         self.reap_cb();
         wr?;
+        // B1: the verify pass executed; provisionally invalidate its residents until the accept
+        // decision pins the accepted row (spec_after_round / spec_round_commit).
+        self.note_sel_rows(&batch, 2, pl.sel);
         if let Some(rec) = prof_rec.as_ref() {
             let c = &self.card;
             let mut p = std::mem::take(&mut self.profile);
@@ -8101,24 +8182,40 @@ impl Engine {
         // chunk is c == nctx) and dtick[8]/[12] the grid.x = nch+1. The QSA bound walks the target's
         // 4*kblk selected 4-token blocks plus the exact [kme, p0) window (kme = (p0-qw) & ~31), and
         // the SWA bound the exact [max(0,p0-1023), p0) range; both are upper bounds, never short.
-        let (nch5, nch6) = if dfly2kv {
+        // B1/B3: word 8 is the sel[] row the last committed pass left valid (u32::MAX = none), word 9
+        // bit 0 asks the full-slot pipe for a dense [0, p0) read. Dense is taken when enabled below
+        // its cap, or when the selection row is invalid while the whole context still fits the
+        // sparse fan-out budget (then it adds no chunks the sparse bound does not already size).
+        let srow = self.card.sel_row.get(res).map_or(u32::MAX, |c| c.get());
+        let (nch5, nch6, flags) = if dfly2kv {
             let q = self.card.qsa.as_ref().ok_or_else(|| anyhow::anyhow!("DFly2-KV needs --qsa on the target"))?;
-            let nch5 = crate::dspark::dfly2kv_nch_qsa(pos0, q.cfg.kblk as usize, q.cfg.qw as usize,
-                                                      crate::qsa::exclude_qw());
+            let (kblk, qw) = (q.cfg.kblk as usize, q.cfg.qw as usize);
+            let dense = crate::dspark::dfly2kv_dense_round(
+                pos0, crate::dspark::dfly2kv_dense_max(), srow, qw,
+                q.cfg.k[crate::dspark::DFLY2KV_FULL_SLOT] as usize);
+            let nch5 = if dense {
+                crate::dspark::dfly2kv_nch_dense(pos0)
+            } else {
+                crate::dspark::dfly2kv_nch_qsa(pos0, kblk, qw, crate::qsa::exclude_qw())
+            };
             // defense-in-depth: the shader clamps `nctx = min(ctl[5], NCTX)` and folds only
             // `dtick[8] = nch+1` chunks, so an out-of-bound host count would silently drop keys.
-            let nctx_qsa = crate::dspark::dfly2kv_nctx_qsa(q.cfg.kblk as usize, q.cfg.qw as usize);
-            ensure!(nch5 <= nctx_qsa,
-                "DFly2-KV QSA chunk count {nch5} exceeds the shader bound {nctx_qsa} at pos {pos0}");
-            (nch5, crate::dspark::dfly2kv_nch_swa(pos0))
-        } else { (nch_full, nch_swa) };
+            let nctx_bound = crate::dspark::dfly2kv_nctx_bound(
+                kblk, qw, crate::dspark::dfly2kv_dense_chunks());
+            ensure!(nch5 <= nctx_bound,
+                "DFly2-KV full-slot chunk count {nch5} exceeds the shader bound {nctx_bound} at pos {pos0}");
+            let flags = if dense { crate::dspark::SPEC_FLAGS_DENSE } else { 0 };
+            (nch5, crate::dspark::dfly2kv_nch_swa(pos0), flags)
+        } else { (nch_full, nch_swa, 0) };
         let res = res as u32;
-        d.ctl.write(0, &[anchor, frow as u32, pos0 as u32, rewind as u32, keep as u32, nch5 as u32, nch6 as u32, res, 0, 0, 0, 0, 0, 0, 0, 0]);
+        d.ctl.write(0, &[anchor, frow as u32, pos0 as u32, rewind as u32, keep as u32,
+                         nch5 as u32, nch6 as u32, res, srow, flags, 0, 0, 0, 0, 0, 0]);
         let mut dt = vec![0u32; crate::engine::TICK_WORDS];
         dt[0] = crate::dspark::DBLOCK as u32;
         if dfly2kv {
-            // Target-slot proof: the shader's LAYER_IDX 37/39/7 are asserted against the resident
-            // visit map and the target's own sliding-window pattern, never assumed from the draft GGUF.
+            // Target-slot proof: LAYER_IDX 17 (SWA ring of visit 20), 3 (full slot of visit 23) and
+            // 19 (SWA ring of visit 22) are asserted against the resident visit map and the target's
+            // SWA/full/SWA pattern, never assumed from the draft GGUF.
             ensure!(self.hp.swa.get(crate::dspark::DFLY2KV_SLOTS[0]) == Some(&true)
                 && self.hp.swa.get(crate::dspark::DFLY2KV_SLOTS[1]) == Some(&false)
                 && self.hp.swa.get(crate::dspark::DFLY2KV_SLOTS[2]) == Some(&true),
@@ -9162,5 +9259,51 @@ mod pf_norm_tests {
     #[test]
     fn replay_bit_30_is_ctrl_norm() {
         assert_eq!(ARM_PF_CTRL_NORM, 1 << 30);
+    }
+}
+
+#[cfg(test)]
+mod sel_row_tests {
+    use super::note_sel_rows;
+    use std::cell::Cell;
+
+    fn rows(v: &[(usize, u32)]) -> Vec<(usize, u32, u32)> {
+        v.iter().map(|&(r, p)| (r, p, 0u32)).collect()
+    }
+
+    #[test]
+    fn plain_pass_records_last_row_per_run() {
+        let sel: Vec<Cell<u32>> = vec![Cell::new(7), Cell::new(7)];
+        let last = Cell::new(false);
+        note_sel_rows(&sel, &last, &rows(&[(0, 10), (0, 11), (1, 20)]), 1, true);
+        assert_eq!((sel[0].get(), sel[1].get()), (1, 2));
+        assert!(last.get());
+    }
+
+    #[test]
+    fn verify_pass_invalidates_until_settled() {
+        let sel: Vec<Cell<u32>> = vec![Cell::new(5)];
+        let last = Cell::new(false);
+        note_sel_rows(&sel, &last, &rows(&[(0, 10), (0, 11)]), 2, true);
+        assert_eq!(sel[0].get(), u32::MAX);
+        assert!(last.get(), "the settle path needs the verify's write");
+    }
+
+    #[test]
+    fn written_rows_invalidate_only_overlapping_other_residents() {
+        let sel: Vec<Cell<u32>> = vec![Cell::new(0), Cell::new(2), Cell::new(9)];
+        let last = Cell::new(false);
+        // res 0 writes rows 0..4: res 1's saved row 2 was overwritten, res 2's row 9 was not.
+        note_sel_rows(&sel, &last, &rows(&[(0, 0), (0, 1), (0, 2), (0, 3)]), 1, true);
+        assert_eq!((sel[0].get(), sel[1].get(), sel[2].get()), (3, u32::MAX, 9));
+    }
+
+    #[test]
+    fn unwritten_pass_leaves_other_residents_untouched() {
+        let sel: Vec<Cell<u32>> = vec![Cell::new(0), Cell::new(7)];
+        let last = Cell::new(true);
+        note_sel_rows(&sel, &last, &rows(&[(0, 0)]), 1, false);
+        assert_eq!((sel[0].get(), sel[1].get()), (u32::MAX, 7));
+        assert!(!last.get());
     }
 }

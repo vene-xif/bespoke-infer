@@ -654,6 +654,8 @@ impl Kv {
         // the stream revisits those positions; same staleness rule as the L-009 metadata below)
         if let Some(r) = s.res {
             e.qsa_advance(r, len as u32);
+            // B1: the truncated positions' sel rows describe tokens that no longer exist
+            e.set_sel_row(r, None);
             // L-041: the truncated positions regenerate their pool cells (and the sealed frontiers
             // drop with the snapshot restores that follow): everything cached at the old epoch dies
             e.qsa_cache_bump(r);

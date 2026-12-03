@@ -8,6 +8,9 @@
 //                 d.ctx[h]. Grid (24,1,1) at DSPLIT=1, (DSPLIT,24,1) at DSPLIT=4 (96 WGs over 80 CUs).
 //                 Scores/softmax are recomputed identically in every WG; only the independent
 //                 per-dim ascending-u V sum is partitioned, so no float association changes.
+//                 ROT (constant_id 8) is the target L22 ring's qkvr mask: bit 0 rotates the context
+//                 K dot (stored K is H*k), bit 2 inverse-transforms the context V sum (stored V is
+//                 H*v). The V transform spans all 128 dims, so the host forces DSPLIT = 1 for bit 2.
 // All MODE 2 staging is per-WG LDS and each output dim is written by exactly one WG, so the head
 // workgroups are race-free. The target L22 SWA ring is read-only; no KV/conv writes.
 #include "dfly2kv.glsl"
@@ -17,6 +20,7 @@ layout(constant_id = 4) const uint SLOT = 0u;
 layout(constant_id = 5) const uint LAYER_IDX = 19u; // L22 SWA ring cell (visit 22)
 layout(constant_id = 6) const uint MODE = 0u;
 layout(constant_id = 7) const uint DSPLIT = 1u;    // MODE 2 workgroups per head (1 or 4)
+layout(constant_id = 8) const uint ROT = 0u;       // target L22 ring qkvr mask (bit 0 K, bit 2 V)
 layout(constant_id = 9) const uint RING = 2080u;
 layout(constant_id = 10) const uint NSW = 40u;
 layout(push_constant, scalar) uniform P {
@@ -66,8 +70,17 @@ uint64_t ad(uint i) {
 }
 
 shared float QS[DF_DH];
+shared float QH[DF_DH];   // H*QS for a rotated context K (B4); dead when (ROT & 1) == 0
 shared float PR[DF_RE];
 shared float RR[DF_DR];   // clipped r row (rel_row reads it here instead of a global round-trip)
+
+// Q vector for the target's context-K dot: with bit 0 the stored ring K is H*k, and H (the
+// normalized 128-point FWHT) is symmetric/orthonormal, so q.k == (H*q).(H*k). Both arms are the
+// same indices; the spec-constant branch specializes away when ROT == 0.
+vec4 ctx_q(uint i) {
+    if ((ROT & 1u) != 0u) return vec4(QH[i], QH[i + 1u], QH[i + 2u], QH[i + 3u]);
+    return vec4(QS[i], QS[i + 1u], QS[i + 2u], QS[i + 3u]);
+}
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -165,6 +178,25 @@ void main() {
     precise float qf = min(DF_QCLIP / (nrm + DF_EPS), 1.0);
     if (t < DF_DH) QS[t] = QS[t] * qf;
     barrier();
+    if ((ROT & 1u) != 0u) {
+        // Same normalized FWHT as dfly2kv_attn.comp / qkvr: 64 lanes own (d, d+64). Only the
+        // context K dot uses QH; the block read below reads our own unrotated blk_k.
+        if (t < 64u) {
+            float x0 = QS[t], x1 = QS[64u + t];
+            float s0 = x0 + x1, s1 = x0 - x1;
+            x0 = s0; x1 = s1;
+            [[unroll]] for (uint st = 32u; st > 0u; st >>= 1u) {
+                float o0 = subgroupShuffleXor(x0, st), o1 = subgroupShuffleXor(x1, st);
+                bool hi = (t & st) != 0u;
+                x0 = hi ? o0 - x0 : x0 + o0;
+                x1 = hi ? o1 - x1 : x1 + o1;
+            }
+            const float nrm = 0.08838834764831845; // 1/sqrt(128), same constant as Stage B
+            QH[t] = x0 * nrm;
+            QH[64u + t] = x1 * nrm;
+        }
+        barrier();
+    }
     float rv = t < DF_DR ? ldf(rbase, t) * F32(ad(A_RSCALE) + (uint64_t(h) * DF_DR + t) * 4ul).v[0] : 0.0;
     float rs = wg_sum(rv * rv);
     precise float rf = min(DF_RCLIP / (sqrt(rs) + DF_EPS), 1.0);
@@ -205,8 +237,8 @@ void main() {
                     f16_unpack8(U4(kd + uint64_t(l) * 16ul).v[0], vv);
                     vec4 a = vec4(vv[0], vv[1], vv[2], vv[3]);
                     vec4 b = vec4(vv[4], vv[5], vv[6], vv[7]);
-                    d0 += dot(a, vec4(QS[8u * l], QS[8u * l + 1u], QS[8u * l + 2u], QS[8u * l + 3u]));
-                    d0 += dot(b, vec4(QS[8u * l + 4u], QS[8u * l + 5u], QS[8u * l + 6u], QS[8u * l + 7u]));
+                    d0 += dot(a, ctx_q(8u * l));
+                    d0 += dot(b, ctx_q(8u * l + 4u));
                 }
             } else {
                 uint64_t ks = kpl + uint64_t(RING) * 8u * kv_cell(KVB)
@@ -215,8 +247,8 @@ void main() {
                     kv_row8(KVB, kd, ks, l, vv);
                     vec4 a = vec4(vv[0], vv[1], vv[2], vv[3]);
                     vec4 b = vec4(vv[4], vv[5], vv[6], vv[7]);
-                    d0 += dot(a, vec4(QS[8u * l], QS[8u * l + 1u], QS[8u * l + 2u], QS[8u * l + 3u]));
-                    d0 += dot(b, vec4(QS[8u * l + 4u], QS[8u * l + 5u], QS[8u * l + 6u], QS[8u * l + 7u]));
+                    d0 += dot(a, ctx_q(8u * l));
+                    d0 += dot(b, ctx_q(8u * l + 4u));
                 }
             }
             uint dist = p0 + SLOT - key;
@@ -278,6 +310,28 @@ void main() {
             }
         }
         stf(ad(A_CTX), uint64_t(h) * DF_DH + d, acc);
+    }
+    if ((ROT & 4u) != 0u) {
+        // Stored ring V is H*v, so the weighted context sum is in the H basis: H*(sum w H*v) =
+        // sum w v. The host forces DSPLIT = 1 for bit 2 because this transform spans all 128 dims.
+        // The block partial added below comes from our own unrotated blk_v and stays outside.
+        barrier();
+        if (t < 64u) {
+            uint64_t ab = ad(A_CTX) + uint64_t(h) * DF_DH;
+            float x0 = ldf(ab, t), x1 = ldf(ab, 64u + t);
+            float s0 = x0 + x1, s1 = x0 - x1;
+            x0 = s0; x1 = s1;
+            [[unroll]] for (uint st = 32u; st > 0u; st >>= 1u) {
+                float o0 = subgroupShuffleXor(x0, st), o1 = subgroupShuffleXor(x1, st);
+                bool hi = (t & st) != 0u;
+                x0 = hi ? o0 - x0 : x0 + o0;
+                x1 = hi ? o1 - x1 : x1 + o1;
+            }
+            const float nrm = 0.08838834764831845; // 1/sqrt(128), same constant as Stage B
+            stf(ab, t, x0 * nrm);
+            stf(ab, 64u + t, x1 * nrm);
+        }
+        barrier();
     }
 
     // Causal gated block read over slots 0..SLOT, sink-normalized, tanh-gated.

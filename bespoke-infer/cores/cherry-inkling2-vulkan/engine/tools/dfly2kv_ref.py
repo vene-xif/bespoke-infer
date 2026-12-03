@@ -321,7 +321,7 @@ def context_attn(q, rel, kv, p0, s, local, sink=None, gate=None):
     ao = np.zeros((n, DH), dtype=np.float32)
     lse = np.full((n,), -np.inf, dtype=np.float32)
     for h in range(n):
-        lo = max(0, p0 + s - (WIN if local else 1 << 30))
+        lo = max(0, p0 + s - ((WIN - 1) if local else 1 << 30))
         k, v, js = kv_rows(kv, lo, p0 + s)
         if len(js):
             kh = k[:, h // 3, :]
@@ -355,7 +355,7 @@ def stage_b_layer(w, i, h, tau, p0, kvs, stages):
     lse = np.zeros((BS, QH), dtype=np.float32)
     # CPU fallback of I2MKVSharedAttention (is_serving=True): joint softmax over [ctx | block].
     for s in range(BS):
-        lo = max(0, p0 + s - WIN) if i in (0, 2) else 0
+        lo = max(0, p0 + s - (WIN - 1)) if i in (0, 2) else 0
         k, v, js = kv_rows(kvs[i], lo, p0 + s)
         nctx = len(js)
         for hh in range(QH):

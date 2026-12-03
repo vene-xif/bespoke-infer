@@ -1276,6 +1276,10 @@ fn spec_round_commit(e: &mut Engine, kv: &mut Kv, a: &mut Active, res: usize, an
                 sp.rewind = false; // each batched slot carries its own rewind in ctl[3]/[7]
             }
         }
+        // B1: the combined verify wrote sel rows 0..n-1; this slot's accepted row (row0 + accepted)
+        // is the only one its next draft may read (the ghost tail belongs to uncommitted positions).
+        let srow = e.last_sel_wrote().then_some((row0 + accepted) as u32);
+        e.set_sel_row(res, srow);
         e.spec_after_round_at(res, pos0, w + 1, accepted)?;
     } else {
         e.spec_after_round(w + 1, k)?;
