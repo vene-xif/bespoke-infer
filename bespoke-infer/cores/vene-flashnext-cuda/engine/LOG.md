@@ -3098,7 +3098,7 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 
 ## L-206 · HC1: hc_upmix2rt — w_up read once, conflict-free A stores, batched epilogue loads (−9 %, identical)
 - ncu (code_4097, one call, L-205 build): hc_upmix2r dram read 85.4 MB vs ~50 needed (8 × 6.6 MB of w_up: the column
-  block was blockIdx.x, so every token tile re-streamed w_up past L2 next to 42 MB of hs). Plan docs/plans/hc/hc1.
+  block was blockIdx.x, so every token tile re-streamed w_up past L2 next to 42 MB of hs). Plan bespoke-infer/cores/vene-flashnext-cuda/plans/hc/hc1.
 - Token tiles fastest (grid (ceil(T / 128), h / 32)): dram read 85.4 → 54.1 MB, time unchanged (124.4 → 122.1 ms per
   two 4k prompts) — the kernel was not DRAM-bound (the 71 % DRAM was the wasted bytes). ncu then: 4.1-way shared-store
   bank conflicts (66 % of store wavefronts; store_x's two 4-byte half2 stores across 4 rows at a 20-word stride);
@@ -3111,7 +3111,7 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
 - Default hc_upmix2rt (BESPOKE_PF_UPMIX_RASTER=0: hc_upmix2r).
 
 ## L-207 · HC2: hc_norm16_v — FlashInfer's fused add-RMSNorm design (−27 %, KL-gated)
-- Plan docs/plans/hc/hc2; reference flashinfer include/flashinfer/norm.cuh FusedAddRMSNormKernel (vec loads, d / vec
+- Plan bespoke-infer/cores/vene-flashnext-cuda/plans/hc/hc2; reference flashinfer include/flashinfer/norm.cuh FusedAddRMSNormKernel (vec loads, d / vec
   threads, warp xor + one-warp cross-warp reduce, no second global read). hc_norm16_v: h / 4 = 640 threads per (row,
   stream), one float4 of the row in registers (loaded __ldcs, the inject added and hs stored as float4), the sum of
   squares by warp trees and one warp over the 20 warp sums, the f16 row written from registers (8-byte stores). Same
