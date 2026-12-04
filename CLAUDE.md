@@ -11,7 +11,7 @@ The target user is the author: a single person with three very different homelab
 
 Each component has its own `CLAUDE.md` with component-specific rules.
 
-**Current focus (owner, 2026-11-16):** the VENE engine only (`bespoke-infer/cores/vene-flashnext-cuda`, unsloth UD-IQ3_XXS GGUF): parity with Strata, then +10 % on decode, prefill and depth. Plan: `docs/WORKPLAN.md`; start with `docs/HANDOFF.md`. The cherry engine is built by a different agent.
+**Current focus:** CHERRY Inkling 2 Mini (`bespoke-infer/cores/cherry-inkling2-vulkan`). Live state and numbers live in that core's `README.md` and `engine/LOG.md`. VENE cores are paused. Archived plans and handoffs: `docs/archive/`.
 
 ## Ground rules (apply everywhere)
 
