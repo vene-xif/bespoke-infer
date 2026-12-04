@@ -1,4 +1,4 @@
-"""Hy4-Flash DFly2 drafter → GGUF for vene-hy4-cuda (docs/plans/hy4-core.md P4 step 1).
+"""Hy4-Flash DFly2 drafter → GGUF for vene-hy4-cuda (bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md P4 step 1).
 
 Reads `model.dfly_layers.*` from Tencent's BF16 checkpoint (87 tensors, one shard) and writes `dfly.gguf`:
 matrices Q8_0 (the quant kit's encoder, byte-identical to ggml's quantize_row_q8_0_ref), norms / gates / sinks F32.

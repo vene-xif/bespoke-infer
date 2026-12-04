@@ -1,4 +1,4 @@
-//! Hy4-Flash geometry from the GGUF metadata (`hy_v4_flash.*`, docs/plans/hy4-core.md §1.2).
+//! Hy4-Flash geometry from the GGUF metadata (`hy_v4_flash.*`, bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md §1.2).
 
 use anyhow::{anyhow, ensure, Result};
 use bespoke_sdk_weights::gguf::{Gguf, Meta};

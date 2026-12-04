@@ -1,4 +1,4 @@
-//! Ling-3.2-air on one GPU (docs/plans/ling32-core.md P2): dense weights in VRAM, routed experts in a pinned host store
+//! Ling-3.2-air on one GPU (bespoke-infer/cores/vene-ling32-cuda/plans/ling32-core.md P2): dense weights in VRAM, routed experts in a pinned host store
 //! read in place (zero-copy) unless a VRAM slot holds them, KDA states and MLA latent caches, and the forward pass over
 //! windows of up to W tokens at consecutive positions. P2 is the correctness path: float activations through the shared
 //! K-quant GEMVs (gg_gemv_*), the prompt through the same windows.

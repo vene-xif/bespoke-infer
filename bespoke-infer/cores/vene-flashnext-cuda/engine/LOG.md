@@ -3158,7 +3158,7 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   mixers 1.9 → 2.7 s per pass from 0 to 250k.
 
 ## L-211 · Prefill at depth: 16k passes past 128k, records-only KV staging, both staging copies reserved
-- Plan docs/plans/ple-prefill-depth.md items 1 + 2.
+- Plan bespoke-infer/cores/vene-flashnext-cuda/plans/ple-prefill-depth.md items 1 + 2.
 - Records-only staging: a pass that starts past the indexer budget (every micro-batch on the int8 sparse path) keeps
   no f16 staging copy and skips the per-pass dequantization of the prefix (kv_stage_in / kv_prefetch; attn_prep_rows'
   f16 writes null-guarded; an assert keeps such a pass off the dense path). pfab byte-identical with 1,024-token passes
@@ -3177,7 +3177,7 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   it failed there.
 
 ## L-212 · Prefill MoE: gg_moe_hg8 — warp-specialized expert GEMM on hg7's mainloop (identical; pf32k +7 %)
-- Plan docs/plans/expert-gemm.md step 1. Baseline (ncu, gemm3): tensor pipe 41-44 % active, barrier-bound (half the
+- Plan bespoke-infer/cores/vene-flashnext-cuda/plans/expert-gemm.md step 1. Baseline (ncu, gemm3): tensor pipe 41-44 % active, barrier-bound (half the
   threads decode the next weight tile between the MMA phases), 2 blocks × 8 warps per SM.
 - gg_moe_hg8 (kernels/gguf.cu, after hg7): 256 threads, one block per SM, persistent grid over (item × 128-column
   block) units. Warps 0-3 consume (hg7_128's 64 × 64 warp tiles, fragments double-buffered across the ring stages);
@@ -3212,7 +3212,7 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   build), mostly output write bandwidth.
 
 ## L-213 · Prefill MoE: SwiGLU in hg8's gate/up epilogue (identical)
-- Plan docs/plans/expert-gemm.md step 2. In the gate/up hg8 launch the producers order a 128-column block as 64
+- Plan bespoke-infer/cores/vene-flashnext-cuda/plans/expert-gemm.md step 2. In the gate/up hg8 launch the producers order a 128-column block as 64
   features: producer warp pw takes the 32 gate (pw even) or up (pw odd) rows of features 64 nb + 32 (pw >> 1) .. + 31
   (each warp's rows stay contiguous: the staged copies are unchanged), so a consumer warp's n-tiles j and j + 4 hold
   gate and up of the same features. The epilogue writes h = g / (1 + e^-g) · u (gg_swiglu_gu_h's expression, same f32
@@ -3225,7 +3225,7 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   compacts it.
 
 ## L-214 · Prefill MoE: 32k-row chunks (fewer combine passes), compact gate/up buffer, chunk buffers at one size (identical)
-- Plan docs/plans/expert-gemm.md step 3. Each chunk's combine reads and rewrites every touched token's f32 output row;
+- Plan bespoke-infer/cores/vene-flashnext-cuda/plans/expert-gemm.md step 3. Each chunk's combine reads and rewrites every touched token's f32 output row;
   a 16k pass had ~20 chunks of ≤ 8,192 rows per layer. Per-token additions stay in ascending expert order whatever the
   chunking (out round-trips through f32 between chunks): pfab byte-identical at 8,192 / 16,384 / 32,768.
 - gpu-forward deep32k (nsys, kernels): MoE + combine 3,249 / 3,227 ms (8,192 rows) → 2,924 / 2,934 (16,384) → 2,742
@@ -3430,7 +3430,7 @@ BESPOKE_INSTR_ROUTES / BESPOKE_ROUTE_DUMP / BESPOKE_RESID_CHECK, tools/parity/ca
   of VRAM mid-prefill (elastic pool granted after the KV growth) — see neon item #6.
 
 ## L-230 · Neon audit correctness items: YaRN block keys, pool trim before chunk restore, elastic regrow
-- docs/plans/neon-improvements.md #20: qsa_index2 / qsa_index2_r rotated the pooled block key with raw sin / cos
+- bespoke-infer/cores/vene-flashnext-cuda/plans/neon-improvements.md #20: qsa_index2 / qsa_index2_r rotated the pooled block key with raw sin / cos
   (the query and qsa_index use rope_sc) — wrong block keys under YaRN (BESPOKE_ROPE_SCALING=yarn, contexts past 262k).
   Now rope_sc; identical with scaling off (rope_sc then is exactly (float) sin / cos), so the bundle is unchanged.
 - #6.1: the prefill-end chunk restore measured free VRAM before the pass's freed buffers left the stream-ordered pool,

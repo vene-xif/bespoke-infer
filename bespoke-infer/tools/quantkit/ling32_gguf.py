@@ -1,5 +1,5 @@
 """Ling-3.2-air -> GGUF with llama.cpp's Q4_K_M type rules (no imatrix), and a reader that serves the GGUF back to the
-layer-streamed harness. Plan: docs/plans/ling32-core.md (D2, D3).
+layer-streamed harness. Plan: bespoke-infer/cores/vene-ling32-cuda/plans/ling32-core.md (D2, D3).
 
 Source: the FP8 checkpoint, dequantized exactly in F32 (`Checkpoint.get_f32`) and encoded by `kquants` (byte-identical
 to ggml's reference quantizers). Tensor names stay HF names; routed experts are stacked per layer and projection as

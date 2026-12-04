@@ -1,6 +1,6 @@
 # LOG: vene-hy4-cuda (Hy4-Flash on VENE's RTX 3090)
 
-Technical log, H-numbered. Plan: `docs/plans/hy4-core.md`. Kernel attempts also go to `bespoke-infer/kernel-kb/`.
+Technical log, H-numbered. Plan: `bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md`. Kernel attempts also go to `bespoke-infer/kernel-kb/`.
 
 ## H-001 · P0.1 file placement: the model and the Engram table copied to /mnt/barbara (2026-11-20)
 - fio 4 KiB random reads, iodepth 64 × 4 jobs: ntfs-3g on the SN850X (`/mnt/chonker`) **12.8k IOPS**; btrfs on the

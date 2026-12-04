@@ -4767,7 +4767,7 @@ fn qsa_case(g: &Gpu, arena: &mut Arena, f: &mut Fix, pool_s: &crate::gpu::Slice,
     Ok(bad)
 }
 
-/// L-041: the GPU-resident QSA block VRAM cache (docs/plans/cherry-inkling2-qsa-block-cache-spec.md
+/// L-041: the GPU-resident QSA block VRAM cache (bespoke-infer/cores/cherry-inkling2-vulkan/plans/cherry-inkling2-qsa-block-cache-spec.md
 /// Rev 2), one self-contained GPU fixture per mode, on an 8-set x 8-way fixture cache:
 ///
 /// miss mode (`collide == false`) - three runs over the full sel list (every candidate block):

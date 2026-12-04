@@ -1,5 +1,5 @@
 //! QSA (Qwen Sparse Attention) block-sparse indexer, trained artifact
-//! `tamanekokoro/Inkling-2-Mini-QSA-Indexer` v3 (plan L-017, docs/plans/inkling2-qsa-ram-kv.md).
+//! `tamanekokoro/Inkling-2-Mini-QSA-Indexer` v3 (plan L-017, bespoke-infer/cores/cherry-inkling2-vulkan/plans/inkling2-qsa-ram-kv.md).
 //!
 //! Opt-in (`--qsa <path>` / `CHERRY_QSA=<path>`): a distilled 4-head x 128-dim indexer per full-attention
 //! slot scores every 4-token KV block from the layer's pre-projection hidden state; the top-K remote
@@ -92,7 +92,7 @@ pub struct QsaCfg {
     pub cache_mib: usize,
 }
 
-/// L-041: the GPU-resident QSA block VRAM cache (docs/plans/cherry-inkling2-qsa-block-cache-spec.md
+/// L-041: the GPU-resident QSA block VRAM cache (bespoke-infer/cores/cherry-inkling2-vulkan/plans/cherry-inkling2-qsa-block-cache-spec.md
 /// Rev 2). ONE 8-way set-associative pool of unpacked f16 K+V block cells shared by every
 /// full-attention slot of every resident stream: line key (slot_id = res * 8 + layer, block b),
 /// set = qc_hash % sets, way payload 16 KiB laid out exactly like the f16 tail cell

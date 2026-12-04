@@ -1,6 +1,6 @@
 """Ling-3.2-air (`bailing_moe_v3`, inclusionAI) loaded one decoder layer at a time from its FP8 checkpoint.
 
-Plan: docs/plans/ling32-core.md (P0.3). The KDA / gated-MLA / norm code is inclusionAI's own
+Plan: bespoke-infer/cores/vene-ling32-cuda/plans/ling32-core.md (P0.3). The KDA / gated-MLA / norm code is inclusionAI's own
 (`modeling_bailing_moe_v3_vl.py`, loaded from the checkpoint directory as transformers remote code), so the math is
 the reference math. FP8 E4M3 weights with 128 × 128 block scales (`weight_scale_inv`) are dequantized in F32 and
 rounded once to BF16 (`Checkpoint.get`); `get_f32` keeps the exact F32 product for quantizers.
@@ -101,7 +101,7 @@ class Checkpoint:
     def __init__(self, path: str | Path, device: str = "cuda", kda_gate: str = "softplus"):
         """kda_gate: "softplus" (default) = g = -exp(A_log) * softplus(f + dt_bias), Kimi's original form;
         "lowerbound" = g = -5 * sigmoid(exp(A_log) * (f + dt_bias)), what config.json (kda_safe_gate) and inclusionAI's
-        HF / vLLM code use. Evidence for softplus on Ling-3.2-air: docs/plans/ling32-core.md D7."""
+        HF / vLLM code use. Evidence for softplus on Ling-3.2-air: bespoke-infer/cores/vene-ling32-cuda/plans/ling32-core.md D7."""
         self.path = Path(path)
         self.kda_gate = kda_gate
         self.map: dict[str, str] = json.load(open(self.path / "model.safetensors.index.json"))["weight_map"]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""calib_inputs.py OUT.json [N] [SEED] — draft-policy calibration prompts (docs/plans/draft-policy-calibration.md §1 noise
+"""calib_inputs.py OUT.json [N] [SEED] — draft-policy calibration prompts (bespoke-infer/cores/vene-flashnext-cuda/plans/draft-policy-calibration.md §1 noise
 factors): N (default 8) prompts per (depth, content) cell, depths 8k / 32k / 128k / 256k, content code / prose.
 
 code: a slice of repository source (ngstat train-py / train-rs, draft-head w1-corpus) and a code-writing task, so the

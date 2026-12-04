@@ -27,7 +27,7 @@ Reusable tooling for the quantization track (QUANT-DESIGN R9). Plan and context:
 | `evalkl.py` | Reference cache (final normed hidden states) and exact full-vocabulary KL; paired bootstrap comparison. |
 | `formats.py` | Fake-quant formats: scalar tables (`int4`, `nl4` = IQ4_NL table, `int3`, `nl3` = Lloyd-Max, `int2`) with per-block fp16 scales and scale search; `+had` = exact randomized-Hadamard emulation (shared sign vector per layer and input kind); spec strings like `nl4-g32+had@1`. |
 
-## Ling-3.2-air (`ling32.py`, plan docs/plans/ling32-core.md)
+## Ling-3.2-air (`ling32.py`, plan bespoke-infer/cores/vene-ling32-cuda/plans/ling32-core.md)
 
 - Env: `/mnt/barbara/bespoke/venv-ling` (torch 2.14 cu130, fla 0.5.2 for KDA, transformers 4.56.2,
   huggingface-hub < 1.0; pandas / pyarrow for `dataset`). Model: `/mnt/chonker/models/Ling-3.2-air` (FP8).

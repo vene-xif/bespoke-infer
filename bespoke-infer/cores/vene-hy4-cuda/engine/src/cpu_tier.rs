@@ -1,4 +1,4 @@
-//! The CPU expert tier (docs/plans/hy4-core.md P3.3, Strata's `--pcie-frac` design): misses the GPU's plan hands to the
+//! The CPU expert tier (bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md P3.3, Strata's `--pcie-frac` design): misses the GPU's plan hands to the
 //! CPU are computed from the pinned host store by `bespoke_cpu::gguf` (AVX2 / VNNI int8 dots, the SwiGLU clamp set
 //! once), on a dedicated host thread that polls the post buffer (mapped host memory the GPU writes) and answers in the
 //! result buffer the GPU's `hy_cpu_wait` polls. Post (u32 words): [0] sequence (window · 64 + layer), [1] jobs,

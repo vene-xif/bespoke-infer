@@ -1,4 +1,4 @@
-//! vene-hy4-cuda: the Hy4-Flash core on VENE (docs/plans/hy4-core.md).
+//! vene-hy4-cuda: the Hy4-Flash core on VENE (bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md).
 //!
 //!   vene-hy4-cuda kld --gguf DIR --base BASE.kld --ref REF.kld [--chunks N] [--save OUT.kld]
 //!       KL divergence against a reference's log-probabilities (llama.cpp --kl-divergence-base layout; Maya's

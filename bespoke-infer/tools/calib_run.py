@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""calib_run.py URL OUT_DIR [CELLS] — the draft-policy calibration's client (docs/plans/draft-policy-calibration.md),
+"""calib_run.py URL OUT_DIR [CELLS] — the draft-policy calibration's client (bespoke-infer/cores/vene-flashnext-cuda/plans/draft-policy-calibration.md),
 run by tools/depth.sh as CLIENT (it starts and stops the engine). Prompts: CALIB_INPUTS (tools/calib_inputs.py's JSON,
 default /mnt/barbara/bespoke/sim/calib/inputs.json); CELLS (e.g. 8k-code,8k-prose; default all) × the first NPROMPT
 prompts of each (default all). Sampling as depth_points.py (the owner's: temperature 1.0, top-p 0.95, top-k 20, the two

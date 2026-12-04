@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""calib_replay.py — offline replay of draft stop policies (docs/plans/draft-policy-calibration.md §3) over logging runs
+"""calib_replay.py — offline replay of draft stop policies (bespoke-infer/cores/vene-flashnext-cuda/plans/draft-policy-calibration.md §3) over logging runs
 of max-length windows (BESPOKE_SPEC_T_CYCLE=8, BESPOKE_SPEC_K=7, BESPOKE_SPEC_CALIB), priced by the cost curves of
 tools/calib_cost.py.
 

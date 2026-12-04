@@ -7,7 +7,7 @@ earlier planning docs. Read alongside:
 - `bespoke-infer/cores/cherry-inkling2-vulkan/engine/shaders/qsa_{k,q,score,sel,union}.comp`,
   `attn_qsa{,_u,_merge}.comp`, `kv.glsl`, `kvq.comp`, `kv_tail.comp`, `kvarn_seal.comp`,
   `kv_commit.comp`, `attn3.comp`, `attn_merge.comp`, `qkvr.comp`
-- `docs/plans/inkling2-qsa-ram-kv.md`, `docs/plans/inkling2-sparse-attention.md`,
+- `bespoke-infer/cores/cherry-inkling2-vulkan/plans/inkling2-qsa-ram-kv.md`, `docs/plans/inkling2-sparse-attention.md`,
   `docs/KV-QUANT-DESIGN.md`, `bespoke-infer/kernel-kb/records/2026-11-*`
 - deployed recipe and gates: `bespoke-infer/configs/shell-cherry-inkling2.toml`
 
@@ -15,7 +15,7 @@ Two plan-vs-code deltas matter before you start:
 
 1. The shipped artifact used in production is `inkling2-qsa-indexer-v3t.bin` (**QSAT v2**, magic
    `QSAT`, version 2), a repack of the original `QSAW` v1 / `inkling2-qsa-indexer-v3.bin`. The
-   loader in `qsa.rs` accepts **only v2**. `docs/plans/inkling2-qsa-ram-kv.md` §1.1 describes v1;
+   loader in `qsa.rs` accepts **only v2**. `bespoke-infer/cores/cherry-inkling2-vulkan/plans/inkling2-qsa-ram-kv.md` §1.1 describes v1;
    the repack tool is `engine/tools/qsa_transpose.py`.
 2. QSA is **not decode-only** in the current code. Every full-attention visit (prefill included)
    appends indexer block keys; prefill attention itself stays dense `attn_pf`, and the

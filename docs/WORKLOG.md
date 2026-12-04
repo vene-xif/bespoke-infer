@@ -2079,7 +2079,7 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 - (2026-11-18 evening) Gate h2h after L-186..L-190: dec8k parity (10.98 vs 10.89), dec32k +7.4 %, pf32k −14 %.
   Re-tested and rejected again: MTP pin, Strata drafter, Strata MoE split, CPU cap 3, short first prefill pass.
   Ranked remaining list in WORKPLAN §P header.
-- (2026-11-18 late) Code read of both engines for every remaining gap → docs/plans/strata-diffs.md, in WORKPLAN §P as
+- (2026-11-18 late) Code read of both engines for every remaining gap → bespoke-infer/cores/vene-flashnext-cuda/plans/strata-diffs.md, in WORKPLAN §P as
   SD0..SD8, in this order: SD0 re-baseline (Strata had run its IQ4_NL PLE table from the page cache: now its bf16
   table on /mnt/barbara with --ple-io direct; copy of ple-bf16.gguf 102.4 GB to models/strata-ple/, wrapper configs
   switched, backups *.bak-1118), SD1 CPU / PCIe miss split, SD2 drafts, SD3 prefill dense GEMMs, SD4 int8 KV window,
@@ -2126,14 +2126,14 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   it reproduces those orderings (especially the non-gains); hardware windows stay for confirmation and the gates.
   Does not model the power cap, the CPU expert tier, PCIe or the n-gram drive (most of the decode gap). Needs the
   owner's OK to download Accel-Sim + NVBit (GitHub, a few GB built).
-- (2026-11-18, during gate g11) **PLE reads at depth — plan:** [docs/plans/ple-prefill-depth.md](plans/ple-prefill-depth.md).
+- (2026-11-18, during gate g11) **PLE reads at depth — plan:** [bespoke-infer/cores/vene-flashnext-cuda/plans/ple-prefill-depth.md](plans/ple-prefill-depth.md).
   g11's first runs: prefill 256k ~6-7 % behind Strata (8k ahead, 32k / 128k within a few %). Read both engines' code:
   both already double-buffer the next chunk's / pass's PLE rows on a thread (Strata prefill.cpp ~3281-3500, ours
   prefill.rs ~2395-2446). Correction: the reader's "fetch wait" (6.8 s at 256k) is the gather thread's blocking, not
   GPU idle — the PLE may already be hidden. Step 1 measures the real waits (ours BESPOKE_PF_TIME, Strata's own
   "PLE ms" stat) at 128k / 256k; step 2 fixes whichever cause it shows (read-ahead, pass overhead past 128k, or
   compute at depth).
-- (2026-11-18) **Draft policy plan:** [docs/plans/draft-policy.md](plans/draft-policy.md). Read both drafters: Strata's
+- (2026-11-18) **Draft policy plan:** [bespoke-infer/cores/vene-flashnext-cuda/plans/draft-policy.md](plans/draft-policy.md). Read both drafters: Strata's
   sampled default = argmax drafts + exact-match acceptance (STRATA_SPEC_PROB = our q-sampled rule is opt-in there;
   STRATA_SPEC_COUPLED / _GUMBEL = drafts sampled with the target's own draw, opt-in). Owner: try several presets and
   build an auto-calibration — planned as counterfactual replay (log max-length windows once per style and depth,
@@ -2141,7 +2141,7 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 
 ## Prefill at depth L-211 + MoE trace + expert GEMM plan · 2026-11-19
 - Done: L-211 committed (16k passes at depth, records-only KV staging, both staging copies in the reserve; 256k
-  2,379 tok/s mean of 3 vs Strata 2,249). Plan [docs/plans/expert-gemm.md](plans/expert-gemm.md), WORKPLAN item 1.
+  2,379 tok/s mean of 3 vs Strata 2,249). Plan [bespoke-infer/cores/vene-flashnext-cuda/plans/expert-gemm.md](plans/expert-gemm.md), WORKPLAN item 1.
 - Measured: `sim/moetrace.sh mt32` (gpu-forward deep32k under nsys, sqlite in sim/kprof/mt32.sqlite): per layer and
   16k tokens the MoE takes ~57 ms, 41 ms of it expert GEMM, ~5-7 ms GPU idle (1.2-1.4 ms after the router; 2-4 ms of
   staged-copy waits in later chunks); only 0.12 GB of expert copies per layer inside the MoE window (the rest is
@@ -2198,7 +2198,7 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   most): fixed-width cost runs are the wrong cost model. Default policy kept. Re-run after verify cost drops.
 - State: logs VENE sim/calib/{log1,cost-copy,cost-dma,race2}, sim/depth/calib-*.
 
-## Neon audit (docs/plans/neon-improvements.md): correctness items and #1 decode kernels · 2026-11-19 (L-230..L-232)
+## Neon audit (bespoke-infer/cores/vene-flashnext-cuda/plans/neon-improvements.md): correctness items and #1 decode kernels · 2026-11-19 (L-230..L-232)
 - Done / kept: #20 YaRN block-key angle (latent, identical with YaRN off); #6.1 pool trim before the prefill-end chunk
   restore; #6.2 elastic pool regrown after a decode-time KV growth — served greedy A/B (dabl n6) neutral, kept (L-230).
 - Rejected: #11.1 skip the early flush in mtp_run — crashed in warm-up (the flush protects staging slots the draft
@@ -2312,7 +2312,7 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   owner's own test (stopped since). Read Maya's `src/hy4/` (options, MTP handling, CPU lane, prefill staging, `--kld`,
   `--profile-out`), the Maya-M tensor list and `hy4.txt`, the BF16 checkpoint's `config.json` / README / safetensors
   headers, vLLM `vllm/models/hy_v4{,_flash}/` (DFly model, speculator loop, input prep, target KV / index reuse) and
-  AngelSpec v0.2.0 (`dfly2_hy_v4_flash_draft_config.json`, `dflash.py`). Wrote `docs/plans/hy4-core.md`; WORKPLAN
+  AngelSpec v0.2.0 (`dfly2_hy_v4_flash_draft_config.json`, `dflash.py`). Wrote `bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md`; WORKPLAN
   points to it as the active track.
 - **Learned:**
   - Maya on VENE keeps only 5-9 % of routed experts in VRAM (1,148 at 256k with MTP) and runs the rest on 6 CPU
@@ -2340,7 +2340,7 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
   bespoke-infer.
 - **Done:** `bespoke-infer/kernel-kb/` with README (the schema and rules), `index.md`, `deadends.md`, `records/`,
   and three sourced `hardware/sm86/` facts from existing LOG measurements (tensor throughput L-141, DRAM / PCIe,
-  host CPU-tier floor L-235). Rule added to `docs/plans/hy4-core.md` §2 and `bespoke-infer/CLAUDE.md`.
+  host CPU-tier floor L-235). Rule added to `bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md` §2 and `bespoke-infer/CLAUDE.md`.
 - **Next:** unchanged (Hy4 P0).
 
 ## 2026-11-20 — Hy4 P0/P1: files on barbara, Maya KL references, token-path core correct (Claude, cherry → VENE)
@@ -2385,7 +2385,7 @@ Next (from these numbers): the MoE's per-row cost at T ≥ 3 (staging-copy conte
 ## 2026-11-23 — Ling-3.2-air track opened (plan, decisions D1-D6, download)
 
 - **Done:** read inclusionAI's Ling-3.2-air checkpoint files (config, `modeling_bailing_moe_v3_vl.py`, safetensors
-  index, README, chat template); wrote `docs/plans/ling32-core.md` (architecture, FP8 checkpoint layout, byte budget,
+  index, README, chat template); wrote `bespoke-infer/cores/vene-ling32-cuda/plans/ling32-core.md` (architecture, FP8 checkpoint layout, byte budget,
   phases); owner pinned D1-D6 (targets ≥ 80 tok/s decode / ≥ 2,000 tok/s prefill / 256k; Q4_K_M quant to start; FP8
   layer-streamed PyTorch + fla reference; Ling first priority; text-only v1).
 - **Measured:** nothing yet. Byte budget computed from config (python one-off: experts 40 × 512 × 3 × 2560 × 768 =

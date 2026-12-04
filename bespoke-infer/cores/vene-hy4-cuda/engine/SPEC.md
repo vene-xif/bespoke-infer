@@ -13,7 +13,7 @@ sampling.
   + the Engram table shard); KV q8 at up to 262,144 tokens; config `bespoke-infer/configs/shell-vene-hy4.toml`.
 - Device: RTX 3090 (sm_86, gpu-unlock), CUDA 13.2 driver API (cudarc), kernels by nvcc to a cubin; `hy4.cu` includes
   the Flash Next core's `gguf.cu` unchanged.
-- Architecture: `hy_v4_flash` (docs/plans/hy4-core.md §1.2): 42 layers, hidden 3,072 × 4 HC streams, 12 sparse
+- Architecture: `hy_v4_flash` (bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md §1.2): 42 layers, hidden 3,072 × 4 HC streams, 12 sparse
   (32 heads, indexer) + 30 SWA (64 heads, window 512) MLA layers, 512 experts top-16 in a 1,536 latent, one shared
   expert, Engram on layers 1/11/21/31, vocab 120,832.
 
@@ -29,5 +29,5 @@ sampling.
 
 ## Performance
 Targets (owner 2026-11-20): ≥ 50 tok/s sampled decode and ≥ 1,500 tok/s prefill at 8k / 32k / 128k / 256k. Budget:
-docs/plans/hy4-core.md §1.3-1.5. Measured how: the Maya head-to-head (MTP off on both until P4), interleaved, seeds 11 /
+bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md §1.3-1.5. Measured how: the Maya head-to-head (MTP off on both until P4), interleaved, seeds 11 /
 22, GPU lock.

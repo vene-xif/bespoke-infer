@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""spec_calib.py — offline replay of draft stop policies (docs/plans/draft-policy-calibration.md §3).
+"""spec_calib.py — offline replay of draft stop policies (bespoke-infer/cores/vene-flashnext-cuda/plans/draft-policy-calibration.md §3).
 
 Inputs
   --log FILE ...   BESPOKE_SPEC_CALIB logs of max-length windows (BESPOKE_SPEC_T_CYCLE=8, BESPOKE_SPEC_K=7): one line per

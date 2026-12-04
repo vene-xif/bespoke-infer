@@ -1,6 +1,6 @@
 # Expert Prefetching: Routing Path Predictor (RPP)
 
-> **Hy4-Flash results (2026-11-24):** `docs/research/hy4-expert-prefetching.md` — survey of cross-layer predictors,
+> **Hy4-Flash results (2026-11-24):** `bespoke-infer/cores/vene-hy4-cuda/research/hy4-expert-prefetching.md` — survey of cross-layer predictors,
 > offline studies on Hy4 (learned predictors 0.88 in-domain but 0.39 cross-domain on 12k tokens; frozen next router 0.54;
 > confident top-2/4 picks 87-91 % precise), and the served next-layer prefetch (−4.5 %, bounded by the ~37 GB/s RAM bus).
 

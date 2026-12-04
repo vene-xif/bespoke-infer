@@ -1,6 +1,6 @@
 #version 460
 // Fused K+V causal short convolution (kernel 4) - playbook P2.1
-// (docs/research/2026-11-29-gfx1030-90pct-decode-playbook.md §2.1).
+// (bespoke-infer/cores/cherry-inkling2-vulkan/research/2026-11-29-gfx1030-90pct-decode-playbook.md §2.1).
 //
 // ONE dispatch runs an attention layer's K conv and V conv (same tick, same mode):
 //   ROI #20: grid = (2 * ceil(C / 128), rows, 1), local_size_x = 64 -> one wave64 per workgroup

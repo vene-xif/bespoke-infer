@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""depth_ids.py OUTDIR — Hy4-Flash prompt token ids for the depth points (docs/plans/hy4-core.md P0.2): 8k / 32k / 128k /
+"""depth_ids.py OUTDIR — Hy4-Flash prompt token ids for the depth points (bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md P0.2): 8k / 32k / 128k /
 256k tokens of code (sim/deep200k.txt, continued with the repo's Rust sources for 256k), each wrapped in the chat
 template as one user turn ending with the assistant's generation prompt (thinking on). Writes OUTDIR/{8k,32k,128k,256k}.ids
 (whitespace-separated ids). 256k = 261,120 tokens so 512 decoded tokens fit a 262,144 context. Needs `tokenizers`."""

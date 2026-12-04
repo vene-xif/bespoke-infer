@@ -1,5 +1,5 @@
 //! The Hy4-Flash model on one GPU: weights (dense in VRAM, routed experts in a pinned host store with a VRAM-resident
-//! subset), caches, and the forward pass over a window of tokens (docs/plans/hy4-core.md P1).
+//! subset), caches, and the forward pass over a window of tokens (bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md P1).
 //!
 //! Token path (a window of T <= W rows at consecutive positions): every GEMV over int8 activations (gguf.cu's gq
 //! kernels, Maya's numerics); F32 weights (router, indexer) by an f32 GEMV. The prompt is fed through the same windows

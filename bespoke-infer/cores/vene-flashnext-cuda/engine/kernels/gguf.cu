@@ -3425,7 +3425,7 @@ extern "C" __global__ void __launch_bounds__(256) gq_route_plan(
     if (last_rec && threadIdx.x < k) last_rec[threadIdx.x] = rec[(rows - 1) * k + threadIdx.x];
 }
 
-// gg_moe_hg8 (docs/plans/expert-gemm.md step 1): the grouped expert GEMM on hg7's mainloop with warp-specialized weight
+// gg_moe_hg8 (bespoke-infer/cores/vene-flashnext-cuda/plans/expert-gemm.md step 1): the grouped expert GEMM on hg7's mainloop with warp-specialized weight
 // decode (the structure of Strata's native_ws_kernel, moe_fused_iq.cu, sized for sm_86's shared memory). 256 threads:
 // warps 0-3 consume (warp tile 64 × 64 of the 128 routed rows × 128 weight rows tile, hg7_128's fragments and MMA
 // order), warps 4-7 produce — producer p copies x row p of the item by cp.async and decodes weight row n0 + p (one

@@ -1,4 +1,4 @@
-# Ling-3.2-air bundle (docs/plans/ling32-core.md): bespoke-shell on VENE (RTX 3090) with the vene-ling32-cuda core and our
+# Ling-3.2-air bundle (bespoke-infer/cores/vene-ling32-cuda/plans/ling32-core.md): bespoke-shell on VENE (RTX 3090) with the vene-ling32-cuda core and our
 # BQ4_K_M GGUF (bartowski's Q4_K_M layout + imatrix, Q8_0 dense, BF16 embedding, softplus KDA gate; KL 0.047 vs FP8).
 # Clients use port 8095.
 # Start / stop: BESPOKE_SHELL_CONFIG=bespoke-infer/configs/shell-vene-ling32.toml tools/vene-shell.sh start|stop.

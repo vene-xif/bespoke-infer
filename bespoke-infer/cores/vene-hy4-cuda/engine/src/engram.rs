@@ -1,4 +1,4 @@
-//! The Engram table on disk (docs/plans/hy4-core.md §2: never loaded into RAM): rows of 96 FP8 values read with
+//! The Engram table on disk (bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md §2: never loaded into RAM): rows of 96 FP8 values read with
 //! O_DIRECT, page by page, on rayon's threads. A row may cross a 4 KiB page boundary; then two pages are read.
 
 use anyhow::{Context, Result};

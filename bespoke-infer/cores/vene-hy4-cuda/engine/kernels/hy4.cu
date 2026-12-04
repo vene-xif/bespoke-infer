@@ -3,7 +3,7 @@
 // what Hy4 needs on top: identity hyper-connections, MLA attention over a q8 latent cache with sinks, the compressed
 // indexer (pooling, scores, top-k selection), the sigmoid router, LatentMoE expert gate/up with the SwiGLU clamp, Engram
 // and the per-head GEMVs. Math follows the GGUF's reference graph (hy_v4_flash) as Maya's maya-hy4 implements it
-// (docs/plans/hy4-core.md §1.2); every activation is f32 [rows][width] unless noted.
+// (bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md §1.2); every activation is f32 [rows][width] unless noted.
 #include "gguf.cu"
 
 #define HY_INF __int_as_float(0x7f800000)

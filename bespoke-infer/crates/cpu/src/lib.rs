@@ -40,7 +40,7 @@ pub fn ab_feature(name: &str) -> bool {
             .any(|x| x == name)
 }
 
-/// One arm of an N-arm in-run A/B (docs/plans/draft-policy-calibration.md §2.4 / §2.6).
+/// One arm of an N-arm in-run A/B (bespoke-infer/cores/vene-flashnext-cuda/plans/draft-policy-calibration.md §2.4 / §2.6).
 pub struct AbArm {
     pub name: String,
     /// VAR=value overrides read through `ab_var` while this arm runs

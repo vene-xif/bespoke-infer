@@ -1,4 +1,4 @@
-//! The DFly2 drafter (docs/plans/hy4-core.md P4; vLLM `hy_v4/nvidia/dfly.py`, `dfly_speculator.py`, `dfly_inputs.py`).
+//! The DFly2 drafter (bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md P4; vLLM `hy_v4/nvidia/dfly.py`, `dfly_speculator.py`, `dfly_inputs.py`).
 //!
 //! Five pre-norm layers (gated MLA with sinks and a post-projection norm, a dense SwiGLU FFN), no KV cache of their own:
 //! draft layer i attends to target sparse layer `target[i]`'s latent cache at the positions that layer's indexer picked

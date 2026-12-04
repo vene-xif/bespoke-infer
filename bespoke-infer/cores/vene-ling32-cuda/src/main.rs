@@ -1,4 +1,4 @@
-//! vene-ling32-cuda: the Ling-3.2-air core on VENE (docs/plans/ling32-core.md).
+//! vene-ling32-cuda: the Ling-3.2-air core on VENE (bespoke-infer/cores/vene-ling32-cuda/plans/ling32-core.md).
 //!
 //!   vene-ling32-cuda logits --ids IDS.txt --out OUT.f32
 //!       full-vocabulary logits (f32 [n][vocab], little-endian) for every position of a token sequence (whitespace-

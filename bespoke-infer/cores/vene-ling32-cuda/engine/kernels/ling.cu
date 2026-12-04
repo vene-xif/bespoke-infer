@@ -1,4 +1,4 @@
-// Ling-3.2-air kernels (sm_86), docs/plans/ling32-core.md. The Hy4 core's hy4.cu (and through it the Flash Next core's
+// Ling-3.2-air kernels (sm_86), bespoke-infer/cores/vene-ling32-cuda/plans/ling32-core.md. The Hy4 core's hy4.cu (and through it the Flash Next core's
 // gguf.cu) is included unchanged: GGUF row decoders and float GEMVs (gg_gemv_*), the dequantizer (gg_deq_rows_*), the
 // expert plan (hy_plan), expert down GEMVs (hy_moe_dn_f_*), the expert mix (hy_moe_sum), rmsnorm, residual add, and MLA
 // attention over the q8 latent cache (hy_kv_store_q8, hy_attn, hy_attn_combine). This file adds Ling's own pieces: the

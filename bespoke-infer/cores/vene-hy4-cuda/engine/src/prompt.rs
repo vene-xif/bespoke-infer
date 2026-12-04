@@ -1,4 +1,4 @@
-//! The prompt path (docs/plans/hy4-core.md P1.5): a chunk of C tokens through every layer with GEMMs. Dense Q8_0
+//! The prompt path (bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md P1.5): a chunk of C tokens through every layer with GEMMs. Dense Q8_0
 //! weights are dequantized to f16 per use and multiplied by Flash Next's hg7 tile GEMM; routed experts by its grouped
 //! hg8 GEMM over the chunk's (expert, rows) items; attention by the token-path kernels in micro-batches. A layer's
 //! non-resident experts are copied (DMA, a copy stream) into one half of a staging pool while the previous layer

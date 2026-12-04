@@ -1,4 +1,4 @@
-# Hy4-Flash bundle (docs/plans/hy4-core.md): bespoke-shell on VENE (RTX 3090) with the vene-hy4-cuda core. Quant: Xylolabs
+# Hy4-Flash bundle (bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md): bespoke-shell on VENE (RTX 3090) with the vene-hy4-cuda core. Quant: Xylolabs
 # IQ4_XS trunk (all experts IQ4_XS, trunk Q8_0; KL vs an independent BF16 reference 0.362, Maya-M 0.545 — LOG H-019)
 # with Maya-M's FP8 Engram shard linked in. Clients use port 8095.
 # Start / stop: BESPOKE_SHELL_CONFIG=bespoke-infer/configs/shell-vene-hy4.toml tools/vene-shell.sh start|stop.

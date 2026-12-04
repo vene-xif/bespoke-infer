@@ -1,4 +1,4 @@
-// L-041: the GPU-resident QSA block VRAM cache (docs/plans/cherry-inkling2-qsa-block-cache-spec.md
+// L-041: the GPU-resident QSA block VRAM cache (bespoke-infer/cores/cherry-inkling2-vulkan/plans/cherry-inkling2-qsa-block-cache-spec.md
 // Rev 2). Shared device-side pieces of qsa_cache_enq / qsa_cache_fill / attn_qsa / attn_qsa_u.
 //
 // One 8-way set-associative pool of UNPACKED f16 K+V block cells is shared by every full-attention

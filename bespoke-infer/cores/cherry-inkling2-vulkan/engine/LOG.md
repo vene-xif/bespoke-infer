@@ -2804,7 +2804,7 @@ Q5_K / Q6_K wiring itself: A/B `CHERRY_MMV7_Q56_DOT4 = 0` vs default on `spec-ch
 
 ## L-039 · QSA deep-context quality levers: per-layer K, CHERRY_QSA_QW, K-cap 2048 (zero-GPU, pending A/B)
 
-2026-11-30 (UTC). Steps 1-4 of `docs/plans/cherry-inkling2-qsa-deep-quality-plan.md`, plumbing only;
+2026-11-30 (UTC). Steps 1-4 of `bespoke-infer/cores/cherry-inkling2-vulkan/plans/cherry-inkling2-qsa-deep-quality-plan.md`, plumbing only;
 defaults byte-identical to HEAD (uniform K, QW = 1024), the A/B (§7 of the plan) picks profiles later.
 
 ### Wiring
@@ -2975,7 +2975,7 @@ step A/B that L-039c's §4.4 measurement protocol already defines.
 
 ## L-041 · QSA block VRAM cache: 256 MiB of unpacked-f16 block cells over the --ram-kv host pool (zero-GPU, pending owner gates)
 
-Spec: `docs/plans/cherry-inkling2-qsa-block-cache-spec.md` Rev 2. One 8-way set-associative pool
+Spec: `bespoke-infer/cores/cherry-inkling2-vulkan/plans/cherry-inkling2-qsa-block-cache-spec.md` Rev 2. One 8-way set-associative pool
 (`CHERRY_QSA_CACHE_MIB`, default 256, on only with `--qsa` AND `--ram-kv`; `0` = off and byte-equivalent
 to the pre-cache engine) keeps the dequantized K+V of the 4-token pool blocks the QSA gather re-reads
 every decode step: line key `(slot_id = res * 8 + layer, block b)`, line = 16 KiB payload

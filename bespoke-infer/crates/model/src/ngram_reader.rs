@@ -1,4 +1,4 @@
-//! Strata-style on-drive reader for the paged n-gram table (WORKPLAN P0b, docs/plans/ngram-reader.md; Strata's
+//! Strata-style on-drive reader for the paged n-gram table (WORKPLAN P0b, bespoke-infer/cores/vene-flashnext-cuda/plans/ngram-reader.md; Strata's
 //! `src/ngram/ple_reader.cpp`): unbuffered (O_DIRECT) aligned 4 KiB page reads on a fixed pool of pinned I/O threads
 //! (the queue depth; callers never do I/O), pages deduplicated against the reads already in flight, `prefetch` as soon
 //! as a row id is known and `fetch` where the rows are needed, a bounded row cache (clock eviction), an SSD keep-alive

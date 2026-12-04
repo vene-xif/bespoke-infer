@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""calib_cost.py — cost curves for the draft-policy replay (docs/plans/draft-policy-calibration.md §5b) from
+"""calib_cost.py — cost curves for the draft-policy replay (bespoke-infer/cores/vene-flashnext-cuda/plans/draft-policy-calibration.md §5b) from
 BESPOKE_DEC_TIMING_DUMP files of fixed-width runs (BESPOKE_SPEC_T_CYCLE=1+2+...+8).
 
   calib_cost.py --dump copy=/path/windows.jsonl --dump dma=/path/windows.jsonl --arms cap2,s20,s35 --out cost.json

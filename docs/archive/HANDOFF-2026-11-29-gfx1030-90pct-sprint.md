@@ -91,10 +91,10 @@ At handoff time (`23:27 CET`), **4 background workers** were running (they may h
 **Already-completed draft shaders & research docs in working tree**:
 - `engine/shaders/router_dedup.comp` — passed **576/576** RX 6900 XT GPU differential dispatches bit-identical to `router.comp`, cleared by adversarial audit (`shader_audit.md`).
 - `engine/shaders/mmv6_moe_dedup.comp` — passed **66/66** RX 6900 XT GPU differential cases `0 bit-different`, `0` VGPR spills (`120 VGPRs` IQ3, `64 VGPRs` NVFP4).
-- `docs/research/2026-11-29-gfx1030-roofline-audit.md` (committed `bd9de9a`)
-- `docs/research/2026-11-29-gfx1030-90pct-prefill-playbook.md` (committed `07c05ca`)
-- `docs/research/2026-11-29-gfx1030-90pct-decode-playbook.md` (committed `07c05ca`)
-- `docs/research/2026-11-29-gemm-mmq-v5-isa-analysis.md` (untracked — full RDNA2 ISA forensics & v5 blueprint)
+- `bespoke-infer/cores/cherry-inkling2-vulkan/research/2026-11-29-gfx1030-roofline-audit.md` (committed `bd9de9a`)
+- `bespoke-infer/cores/cherry-inkling2-vulkan/research/2026-11-29-gfx1030-90pct-prefill-playbook.md` (committed `07c05ca`)
+- `bespoke-infer/cores/cherry-inkling2-vulkan/research/2026-11-29-gfx1030-90pct-decode-playbook.md` (committed `07c05ca`)
+- `bespoke-infer/cores/cherry-inkling2-vulkan/research/2026-11-29-gemm-mmq-v5-isa-analysis.md` (untracked — full RDNA2 ISA forensics & v5 blueprint)
 
 ---
 

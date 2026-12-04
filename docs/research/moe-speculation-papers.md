@@ -1,6 +1,6 @@
 # MoE speculative decoding and expert prefetching: papers (collected 2026-11-24)
 
-Collected for the Hy4 decode work (docs/plans/hy4-core.md P4; engine LOG H-017..H-021). Abstracts verbatim from arXiv.
+Collected for the Hy4 decode work (bespoke-infer/cores/vene-hy4-cuda/plans/hy4-core.md P4; engine LOG H-017..H-021). Abstracts verbatim from arXiv.
 
 ## 1. Prefetch the verify pass's experts during drafting
 
