@@ -18,7 +18,7 @@ Read §0-§4 once before starting any experiment; each experiment in §6-§10 is
   them with measured numbers in §13.
 - **Where results go** (all three, every time):
   1. this file's §13 (one row per experiment run, plus a short note);
-  2. `docs/WORKLOG.md` (a dated entry: what was tried, result, next step — owner's standing rule);
+  2. the owning core's `engine/WORKLOG-*.md` (a dated entry: what was tried, result, next step — owner's standing rule);
   3. `docs/QUANT-DESIGN.md` §6 — update the status / evidence column of the decision the experiment tests, and §4 if
      the design changes. Never delete decision rows; mark them superseded.
 - **If a result contradicts this plan,** the result wins: update the plan, note why, and continue.
